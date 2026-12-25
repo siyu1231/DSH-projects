@@ -11,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { STUB_MODEL_ID, STUB_MEMORY_TOOL_NAME, STUB_PROVIDER_ID, STUB_REPLY, STUB_TOOL_ARGS, STUB_TOOL_NAME, STUB_TOOL_REPLY } from './container/stub-model.mjs';
 import { findBrowserExecutable, launchBrowser } from './lib/browser-driver.mjs';
+import { dismissPreviewNotice } from './lib/preview-notice.mjs';
 import { OWNER, runOwnerBeforeRestart, runOwnerAfterRestart } from './lib/owner-scenario.mjs';
 import { CHAT, runChatAfterRestart, runChatBeforeRestart } from './lib/chat-scenario.mjs';
 import { runExecution } from './lib/execution-scenario.mjs';
@@ -756,6 +757,7 @@ async function main() {
       let failure = null;
       let render = null;
       let clickProbe = null;
+      let noticeAck = null;
       let clicked = null;
       let browserVersion = null;
       const actions = [];
@@ -771,7 +773,7 @@ async function main() {
           // A fresh profile shows DSH's preview notice asynchronously after mount; wait for one of the real visible controls instead of sampling once.
           await page.waitFor("(() => { const visible = (b) => b && b.getBoundingClientRect().width > 0 && b.getBoundingClientRect().height > 0; const buttons = Array.from(document.querySelectorAll('button')); return Boolean(buttons.some((b) => visible(b) && String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '继续') || buttons.some((b) => visible(b) && String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '跳过') || document.querySelector('.mp4-studio-veil')); })()", { timeoutMs: 30000, description: 'visible first-run preview/assistant notice to appear' });
           const dialogPresent = await page.evaluate("Array.from(document.querySelectorAll('button')).some((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && String(b.innerText || '').trim() === '继续'; })");
-          if (dialogPresent) { await page.clickText('继续'); actions.push('dismiss-preview-notice'); await sleep(800); }
+          if (dialogPresent) { noticeAck = await dismissPreviewNotice(page, { actions }); }
           await page.waitFor("Boolean(document.querySelector('[data-mira-entry]') && document.querySelector('.mp-workspaces, .mp-workspace-rail'))", { timeoutMs: 30000, description: 'Mira sidebar entry and workspace navigation' });
           // The plugin's own first-run assistant setup is a real modal over the shell. It opens asynchronously after the first visit, so wait for it and skip it like a new user can.
           await page.waitFor("Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '跳过' && b.getBoundingClientRect().width > 0)", { timeoutMs: 20000, description: 'plugin first-run assistant setup to open' });
@@ -821,6 +823,7 @@ async function main() {
         browser: { executable: record.browser.executable, version: browserVersion ? { product: browserVersion.product, revision: browserVersion.revision, protocol: browserVersion.protocolVersion } : null, privateProfile: 'browser/', headless: true },
         render,
         clickProbe: { clicked, probe: clickProbe },
+        previewNoticeAck: noticeAck,
         network: page ? page.network.slice(-20).map((entry) => ({ ...entry, postData: redactSecrets(String(entry.postData ?? '')).slice(0, 200) })) : [],
         interactions: actions,
         errors: { runtime: runtimeErrors, console: consoleErrors },
