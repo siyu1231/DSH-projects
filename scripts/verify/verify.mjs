@@ -14,6 +14,7 @@ import { findBrowserExecutable, launchBrowser } from './lib/browser-driver.mjs';
 import { OWNER, runOwnerBeforeRestart, runOwnerAfterRestart } from './lib/owner-scenario.mjs';
 import { CHAT, runChatAfterRestart, runChatBeforeRestart } from './lib/chat-scenario.mjs';
 import { runExecution } from './lib/execution-scenario.mjs';
+import { runModelSelection } from './lib/model-scenario.mjs';
 import { runMiraAfterRestart, runMiraBeforeRestart, runRoleIsolation } from './lib/mira-scenario.mjs';
 import { runBackgroundAfterRestart, runBackgroundBeforeRestart } from './lib/background-scenario.mjs';
 import {
@@ -54,9 +55,10 @@ const WEB_LOG_PATH = 'logs/dsh-web.log';
 const USAGE = [
   'Usage: node scripts/verify/verify.mjs',
   '',
-  'Runs the ticket #5/#10 isolated Web verification lane in a fresh unprivileged Docker container:',
+  'Runs the ticket #7 isolated Web verification lane in a fresh unprivileged Docker container (retaining the full regression lane from tickets #5/#10/#6/#11):',
   'installs the local plugin into a fresh DSH 0.3 profile, checks startup, renders the real Web UI, round-trips one plugin route, uses real UI input to create/edit a project and its tasks, then chats with the coordinator in the project conversation: the deterministic model stub scripts a real plugin tool call, streaming text and tool cards must render and persist into project messages, survive a page reload, and continue in the same coordinator session after a full DSH Web process restart.',
   'It also opens Mira personal assistant in the native 0.3 hub conversation: streams replies, runs a scripted hub_about_remember tool call with its result, shows the saved memory and a renamed assistant look in personal settings, proves later turns read the memory/look, persists history/memory/settings across reload and full Web restart, and checks role visibility (Mira sees hub tools but not project tools; coordinator/member never see hub tools).',
+  'Ticket #7: lists the real DSH 0.3 model catalog and default model via the plugin API and member/task selectors, saves reasoning effort, opens a real task session in the native model menu, switches model mid-stream (next step only), then switches model and reasoning effort mid-stream again; the next real stub requests must use the new provider/model/effort, follower avatars/tags/task controls must match actual execution, and choices must survive reload.',
   'Every run creates .verify/runs/<runId>/ (kept by default) and prints PASS/FAIL plus the run record path.',
   'Docker is required; there is no host fallback. Exit codes: 0 pass, 1 run failed, 2 usage/Node version error.',
   '',
@@ -158,12 +160,12 @@ async function main() {
   }
   const containerName = expectedContainerName(runId);
   const imageTag = expectedImageTag(runId);
-  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '5' };
+  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '7' };
   const dockerfile = [
     'FROM ' + NODE_IMAGE_DIGEST_REF,
     'LABEL mira.verify.owned="true"',
     `LABEL mira.verify.run-id="${runId}"`,
-    'LABEL mira.verify.ticket="5"',
+    'LABEL mira.verify.ticket="7"',
     "RUN sed -i 's|http://deb.debian.org|http://mirrors.aliyun.com|g; s|http://security.debian.org|http://mirrors.aliyun.com|g; s|https://mirrors.aliyun.com|http://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/* && git config --system --add safe.directory '*' && git --version",
     '',
   ].join('\n');
@@ -173,8 +175,8 @@ async function main() {
   const startedMs = Date.now();
   const record = {
     schema: 'mira.verify.run/v1',
-    ticket: 10,
-    title: 'ticket #5/#10: real DSH 0.3 coordinator project conversation (streaming, scripted plugin tool card/result, reload + full Web restart persistence) and Mira personal assistant (native hub conversation streaming, scripted hub tool call/result, memory write/use, persisted settings, restart continuation, hub/project role isolation)',
+    ticket: 7,
+    title: 'ticket #7: DSH 0.3 model catalog + reasoning effort selection in member/task selectors and the native session model menu, live mid-stream switching effective on the next step, actual-run display on avatars/tags/task controls, reload persistence, while retaining the full isolated Web regression lane (restart, background jobs, task execution, role isolation)',
     runId,
     status: 'running',
     startedAt: nowIso(),
@@ -245,6 +247,8 @@ async function main() {
       miraScreenshots: 'evidence/mira-*.png',
       miraScreenshotsAfterRestart: 'evidence/mira-restart-*.png',
       roleScreenshots: 'evidence/role-*.png',
+      modelSelection: 'evidence/model-selection.json',
+      modelSelectionScreenshots: 'evidence/model-*.png',
       webRestart: 'evidence/web-restart.json',
       stateBeforeRestart: 'evidence/state-before-restart.json',
       stateAfterRestart: 'evidence/state-after-restart.json',
@@ -359,7 +363,7 @@ async function main() {
       imageAttempted = true;
       const buildArgs = ['build', '-f', path.join(runDirs.harness, 'Dockerfile'), '-t', imageTag,
         '--network', 'host',
-        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=5',
+        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=7',
         runDirs.harness];
       const build = runDocker(buildArgs, { timeoutMs: 180000 });
       fs.writeFileSync(path.join(runDirs.logs, 'docker-build.log'), build.stdout + build.stderr);
@@ -379,7 +383,7 @@ async function main() {
       containerAttempted = true;
       const createArgs = [
         'run', '-d', '--name', containerName,
-        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=5',
+        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=7',
         '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--read-only',
         '--publish', `127.0.0.1::${WEB_CONTAINER_PORT}/tcp`,
         '--mount', `type=bind,source=${runDir},target=${VERIFY_DIR}`,
@@ -499,7 +503,7 @@ async function main() {
       const text = dump.stdout;
       const blocks = [
         ['default model uses stub provider', /- id: agent-default-model\n(?:.*\n){0,8}?\s+provider: mira-stub\n\s+model: mira-stub-model\n/],
-        ['stub provider configured', /- id: llm-pi-ai\n(?:.*\n){0,16}?\s+mira-stub:\n\s+displayName: MIRA Local Deterministic Stub\n\s+apiKeyEnv: MIRA_STUB_API_KEY\n\s+api: openai-completions\n\s+baseURL: http:\/\/127\.0\.0\.1:4010\/v1\n\s+models:\n\s+- id: mira-stub-model\n/],
+        ['stub provider configured', /- id: llm-pi-ai\n(?:.*\n){0,16}?\s+mira-stub:\n\s+displayName: MIRA Local Deterministic Stub\n\s+apiKeyEnv: MIRA_STUB_API_KEY\n\s+api: openai-completions\n\s+baseURL: http:\/\/127\.0\.0\.1:4010\/v1\n(?:\s+compat:\n\s+supportsReasoningEffort: true\n)?\s+models:\n\s+- id: mira-stub-model\n/],
         ['telemetry disabled', /- id: session-telemetry-otel\n(?:.*\n){0,8}?\s+mode: DISABLED\n/],
       ];
       const checks = {};
@@ -757,10 +761,12 @@ async function main() {
         try {
           // Wait for the real app to mount the plugin's sidebar entry and workspace navigation.
           await page.waitFor("(() => { const root = document.getElementById('root'); if (!root || root.children.length === 0) return false; const entry = document.querySelector('[data-mira-entry]'); const nav = document.querySelector('.mp-workspaces, .mp-workspace-rail'); const dialog = Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').trim() === '继续'); return Boolean((entry && nav) || dialog); })()", { timeoutMs: 60000, description: 'DSH shell with Mira navigation entry, workspace nav or first-run dialog' });
-          await sleep(800);
+          // The preview notice mounts asynchronously after the shell (and can be slow on a cold container);
+          // wait for it or for the plugin's own first-run setup instead of sampling once after a fixed sleep.
+          await page.waitFor("(() => { const visible = (b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const labels = Array.from(document.querySelectorAll('button')).filter(visible).map((b) => String(b.innerText || '').trim()); return labels.includes('继续') || labels.includes('跳过') || Boolean(document.querySelector('.mp4-studio-veil')); })()", { timeoutMs: 30000, description: 'DSH preview notice or first-run assistant setup to appear' });
           // A fresh profile shows DSH's preview notice; dismiss it with a real click when present.
-          const dialogPresent = await page.evaluate("Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').trim() === '继续')");
-          if (dialogPresent) { await page.clickText('继续'); actions.push('dismiss-preview-notice'); await sleep(500); }
+          const dialogPresent = await page.evaluate("Array.from(document.querySelectorAll('button')).some((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && String(b.innerText || '').trim() === '继续'; })");
+          if (dialogPresent) { await page.clickText('继续'); actions.push('dismiss-preview-notice'); await sleep(800); }
           await page.waitFor("Boolean(document.querySelector('[data-mira-entry]') && document.querySelector('.mp-workspaces, .mp-workspace-rail'))", { timeoutMs: 30000, description: 'Mira sidebar entry and workspace navigation' });
           // The plugin's own first-run assistant setup is a real modal over the shell. It opens asynchronously after the first visit, so wait for it and skip it like a new user can.
           await page.waitFor("Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '跳过' && b.getBoundingClientRect().width > 0)", { timeoutMs: 20000, description: 'plugin first-run assistant setup to open' });
@@ -1278,6 +1284,32 @@ async function main() {
         ],
       };
       log('isolation evidence validated: docker inspect (initial + final) and in-container env/mountinfo both pass');
+    });
+
+    await step('model-selection', async () => {
+      if (!launchUrl || !sessionCookieHeader) throw new LaneError('model-selection', 'restarted Web launch URL or session cookie is missing');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-model'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runModelSelection(page, {
+          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'model',
+          stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome,
+          scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
+        });
+        record.evidence.modelSelection = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('model-selection: real 0.3 catalog listed and member effort saved; native session menu switched model mid-stream (next step used alt model) then model+effort high mid-stream (next step used think/high); avatars/tags/task controls matched actual requests and choices survived reload; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'model-selection.json')); } catch {}
+        record.evidence.modelSelection = { status: 'failed', evidence: 'evidence/model-selection.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600), expected: truncate(JSON.stringify(check.expected ?? null), 300) })) ?? [] };
+        throw new LaneError('model-selection', 'real UI model catalog / reasoning effort verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/model-selection.json, evidence/model-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
     });
   } catch (error) {
     record.failure ??= { step: record.currentStep ?? 'unknown', kind: error?.kind ?? 'error', message: String(error?.message ?? error) };

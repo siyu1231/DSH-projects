@@ -14,7 +14,7 @@ import { ownerIcon } from './project-icons.js'
 import { EXTERNAL_PROVIDERS, RUNTIME_LABELS, runnerSlot } from './external-runtime.js'
 import { COMPUTER_PLATFORMS, HOST, placeOf } from './computers.js'
 import { normalizeGitlab } from './gitlab.js'
-import { normalizeMembers } from './members.js'
+import { normalizeMembers, reasoningEffortOf } from './members.js'
 
 const MAX_TEXT = 20_000
 const NOTIFY_COORDINATOR = new Set(['review_ready', 'failed', 'done', 'blocked'])
@@ -193,7 +193,11 @@ export class Actions {
     const selected = members.filter(m => m.active !== false && m.modelSelection).map(m => m.modelSelection)
     if (selected.length) {
       const catalog = await this.driver.modelCatalog()
-      for (const route of selected) if (!catalog.groups?.some(g => g.id === route.provider && g.models.some(m => m.id === route.model))) throw new Error(`模型不可用：${route.provider}/${route.model}；请从当前模型列表选择`)
+      for (const route of selected) {
+        const model = catalog.groups?.find(g => g.id === route.provider)?.models.find(m => m.id === route.model)
+        if (!model) throw new Error(`模型不可用：${route.provider}/${route.model}；请从当前模型列表选择`)
+        reasoningEffortOf(model, route.reasoningEffort)
+      }
     }
     checkRevision()
     const removed = project.members.filter(m => m.active !== false && !members.some(next => next.id === m.id && next.active !== false))
@@ -204,6 +208,8 @@ export class Actions {
     }
     const keys = [...project.threads.values()].filter(t => !t.resolved && t.state !== 'done').map(t => workerKey(t.id))
     const event = this.commit(project.id, { type: 'project.configured', name: title, instructions, members, by: { kind: 'human', id: 'owner' }, to: ['coordinator', MIRA, ...keys] }, 'configuration')
+    // A changed member model or reasoning level reaches the live sessions from their next step.
+    for (const thread of project.threads.values()) this.driver.syncModel?.(project.id, workerKey(thread.id))
     return { ok: true, configRevision: event.seq }
   }
 
@@ -279,17 +285,19 @@ export class Actions {
     if (fresh.length) this.store.append(projectId, { type: 'thread.read', threadId, paths: fresh })
   }
 
-  async setTaskModel({ projectId, threadId, provider, model }) {
+  async setTaskModel({ projectId, threadId, provider, model, reasoningEffort }) {
     const { thread } = this.ownedTask(projectId, threadId)
     let selection = null
     if (model !== 'default') {
       if (typeof provider !== 'string' || typeof model !== 'string' || !provider || !model) throw new Error('要选一个模型')
       const catalog = await this.driver.modelCatalog()
-      if (!catalog.groups?.some(g => g.id === provider && g.models.some(m => m.id === model))) throw new Error(`模型不可用：${provider}/${model}；请从当前模型列表选择`)
-      selection = { provider, model }
+      const offered = catalog.groups?.find(g => g.id === provider)?.models.find(m => m.id === model)
+      if (!offered) throw new Error(`模型不可用：${provider}/${model}；请从当前模型列表选择`)
+      const effort = reasoningEffortOf(offered, reasoningEffort)
+      selection = { provider, model, ...(effort ? { reasoningEffort: effort } : {}) }
     }
     const before = thread.modelSelection ?? null
-    if (before?.provider === selection?.provider && before?.model === selection?.model) return { ok: true, unchanged: true, modelSelection: before }
+    if (before?.provider === selection?.provider && before?.model === selection?.model && (before?.reasoningEffort ?? null) === (selection?.reasoningEffort ?? null)) return { ok: true, unchanged: true, modelSelection: before }
     this.store.append(projectId, { type: 'thread.model', threadId, modelSelection: selection, by: { kind: 'human', id: 'owner' } })
     this.driver.syncModel?.(projectId, workerKey(threadId))
     return { ok: true, modelSelection: selection }

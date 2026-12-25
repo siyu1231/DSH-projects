@@ -12,7 +12,7 @@ const selection = { provider: 'kth', model: 'kimi-k2.8-highspeed' }
 function setup(t) {
   const directory = mkdtempSync(join(tmpdir(), 'mira-members-'));t.after(() => rmSync(directory, { recursive: true, force: true }))
   const store = new ProjectStore(directory, { warn() {} });store.load()
-  const driver = { deliver() {}, status() { return 'idle' }, async modelCatalog() { return { groups: [{ id: 'kth', models: [{ id: selection.model }] }] } } }
+  const driver = { deliver() {}, status() { return 'idle' }, async modelCatalog() { return { groups: [{ id: 'kth', models: [{ id: selection.model, reasoning: { efforts: [{ id: 'high', name: '高' }, { id: 'xhigh', name: '更高' }] } }] }] } } }
   const actions = new Actions(store, driver), project = store.get(actions.createProject({ name: '配置项目' }).projectId)
   const members = () => project.members.filter(m => m.kind === 'assistant' && m.active !== false).map(m => ({ id: m.id, name: m.name, role: m.role, persona: m.persona, modelSelection: m.modelSelection ?? null }))
   const configure = patch => actions.configureProject({ projectId: project.id, expectedRevision: project.configRevision ?? 0, name: project.name, instructions: project.instructions, members: members(), ...patch })

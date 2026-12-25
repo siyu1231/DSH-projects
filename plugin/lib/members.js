@@ -61,13 +61,24 @@ export function findAssistant(project, ref) {
  * A model DSH offers, from its model catalog: `default` (or nothing) follows DSH's default; otherwise a model id,
  * with the provider when more than one provider offers that id. Anything else is refused, never guessed.
  */
-export function pickModel(catalog, { provider, model }) {
+export function pickModel(catalog, { provider, model, reasoningEffort }) {
   const wanted = typeof model === 'string' ? model.trim() : ''
   if (wanted === '' || wanted === 'default') return null
   const groups = (catalog?.groups ?? []).filter(g => (!provider || g.id === provider) && g.models.some(m => m.id === wanted))
   if (groups.length === 0) throw new Error(`模型不可用：${provider ? provider + '/' : ''}${wanted}；只能从 DSH 已接入的模型里选`)
   if (groups.length > 1) throw new Error(`${wanted} 在多个服务商下都有，请写明 provider：${groups.map(g => g.id).join('、')}`)
-  return { provider: groups[0].id, model: wanted }
+  const effort = reasoningEffortOf(groups[0].models.find(m => m.id === wanted), reasoningEffort)
+  return { provider: groups[0].id, model: wanted, ...(effort ? { reasoningEffort: effort } : {}) }
+}
+
+/** A reasoning level DSH offers for this model; '' / nothing means no explicit level. Refuses unknown levels. */
+export function reasoningEffortOf(model, reasoningEffort) {
+  if (reasoningEffort === undefined || reasoningEffort === null || reasoningEffort === '') return undefined
+  if (typeof reasoningEffort !== 'string' || !/^[a-z]{1,16}$/.test(reasoningEffort)) throw new Error('推理等级无效')
+  // DSH refuses an explicit effort on a model that declares no reasoning, or one it does not list.
+  const efforts = model?.reasoning?.efforts
+  if (!Array.isArray(efforts) || !efforts.some(e => e.id === reasoningEffort)) throw new Error(`推理等级不可用：${reasoningEffort}；请从当前模型支持的等级里选`)
+  return reasoningEffort
 }
 
 /** A model's display name from the catalog, falling back to its ids. */

@@ -289,13 +289,16 @@ export class Driver {
     this.watched.add(agent)
     const note = (route) => {
       if (route && typeof route.model === 'string' && route.model !== '') {
+        const next = { provider: typeof route.provider === 'string' ? route.provider : null, model: route.model, ...(typeof route.reasoningEffort === 'string' && route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}) }
         const prev = this.models.get(agent.id)
-        if (prev?.model === route.model && prev?.provider === route.provider) return
-        this.models.set(agent.id, { provider: typeof route.provider === 'string' ? route.provider : null, model: route.model })
+        if (prev?.model === next.model && prev?.provider === next.provider && (prev?.reasoningEffort ?? null) === (next.reasoningEffort ?? null)) return
+        this.models.set(agent.id, next)
         this.store.touch()
       }
     }
-    try { note(agent.session?.requestHeader?.()?.config) } catch { /* no header yet */ }
+    // 0.3 agent.model.current() knows the session's own (possibly persisted) selection; the header covers older agents.
+    try { note(agent.model?.current?.()) } catch { /* not available on this agent */ }
+    try { if (!this.models.has(agent.id)) note(agent.session?.requestHeader?.()?.config) } catch { /* no header yet */ }
     try {
       agent.ctx?.on?.('agent/status', () => this.store.touch())
       // Ticket #6: DSH's agent loop swallows a failed turn (whenIdle resolves), so remember the error for run() to record.
@@ -317,6 +320,13 @@ export class Driver {
   modelOf(sessionId) {
     const seen = sessionId ? this.models.get(sessionId) : undefined
     if (seen !== undefined) return { ...seen, source: 'session' }
+    // After a restart the map is empty until the first request: 0.3 keeps the session's own selection in the agent.
+    try {
+      const current = sessionId ? this.ctx.agents?.get?.(sessionId)?.model?.current?.() : undefined
+      if (current && typeof current.model === 'string' && current.model !== '') {
+        return { provider: typeof current.provider === 'string' ? current.provider : null, model: current.model, ...(typeof current.reasoningEffort === 'string' && current.reasoningEffort ? { reasoningEffort: current.reasoningEffort } : {}), source: 'session' }
+      }
+    } catch { /* not available on this profile */ }
     return this.defaultModel()
   }
 
@@ -324,7 +334,7 @@ export class Driver {
     try {
       const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
       if (selection && typeof selection.model === 'string' && selection.model !== '') {
-        return { provider: selection.provider ?? null, model: selection.model, source: 'default' }
+        return { provider: selection.provider ?? null, model: selection.model, ...(typeof selection.reasoningEffort === 'string' && selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}), source: 'default' }
       }
     } catch { /* not available on this profile */ }
     return null
@@ -346,8 +356,8 @@ export class Driver {
 
   /**
    * Push a changed task model (key 'w:<thread>') or member model (key = member id) into its live sessions.
-   * DSH uses the selection from the next step; a task's own pick still wins over its member's.
-   * Switching back to default cannot clear an already recorded selection in DSH 0.3, so only new sessions follow it.
+   * DSH uses the selection from the next step; a task's own pick still wins over its member's, and clearing both
+   * goes back to DSH's own default selection (agent.model.select accepts any selection; there is no clear).
    */
   syncModel(projectId, key) {
     const project = this.store.get(projectId)
@@ -355,7 +365,9 @@ export class Driver {
     for (const [bindingKey, binding] of project.sessions) {
       if (bindingKey !== key && this.assigneeOf(project, bindingKey) !== key) continue
       const agent = this.ctx.agents?.get?.(binding.sessionId)
+      const fallback = this.defaultModel()
       const desired = this.configuredSelection(projectId, bindingKey)
+        ?? (fallback ? { provider: fallback.provider, model: fallback.model, ...(fallback.reasoningEffort ? { reasoningEffort: fallback.reasoningEffort } : {}) } : undefined)
       if (agent !== undefined && desired) {
         try { agent.model?.select?.(desired) } catch (error) { this.ctx.logger.warn(`mira-projects: could not switch the model of ${agent.id}`, error) }
       }
