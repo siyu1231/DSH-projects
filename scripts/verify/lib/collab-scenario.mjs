@@ -618,8 +618,10 @@ export async function runCollab(page, options) {
     ev.check('digest.coordinatorSessionUnchanged', finalSnap.project.coordinator.sessionId === coordSid && coordBefore.sessionId === coordSid, { before: coordBefore.sessionId, after: finalSnap.project.coordinator.sessionId }, coordSid);
     const coordAcked = eventsNow().filter((e) => e.type === 'inbox.acked' && e.key === 'coordinator');
     ev.check('digest.coordinatorInboxCursorAdvanced', coordAcked.length > 0 && coordAcked.some((e) => Number(e.cursor) > 0), coordAcked.map((e) => ({ seq: e.seq, cursor: e.cursor })), 'inbox.acked cursor > 0');
-    const workerAcked = eventsNow().filter((e) => e.type === 'inbox.acked' && e.key === 'w:' + TA);
-    ev.check('digest.workerInboxCursorAdvanced', workerAcked.some((e) => Number(e.cursor) >= progressEvent.seq || Number(e.cursor) >= followupMsg.seq), workerAcked.map((e) => ({ seq: e.seq, cursor: e.cursor })), 'cursor advanced');
+    // The worker's inbox cursor is acknowledged by the driver when its turn ends, a moment after the final stream chunk.
+    const workerCursorAdvanced = (e) => Number(e.cursor) >= progressEvent.seq || Number(e.cursor) >= followupMsg.seq;
+    const workerAcked = await waitUntil(() => { const acked = eventsNow().filter((e) => e.type === 'inbox.acked' && e.key === 'w:' + TA); return acked.some(workerCursorAdvanced) ? acked : null; }, 15000, 'worker inbox.acked cursor to advance past the task progress reply', 30000).catch(() => eventsNow().filter((e) => e.type === 'inbox.acked' && e.key === 'w:' + TA));
+    ev.check('digest.workerInboxCursorAdvanced', workerAcked.some(workerCursorAdvanced), workerAcked.map((e) => ({ seq: e.seq, cursor: e.cursor })), { cursorAtLeast: progressEvent.seq });
     await enterProjectTasks(page, actions, COLLAB.projectName);
     await openTaskNative(page, TA, actions);
     await sleep(500);
