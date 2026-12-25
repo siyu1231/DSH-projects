@@ -20,3 +20,7 @@
 - id: session-telemetry-otel
   config:
     mode: DISABLED
+- id: mira-projects
+  config:
+    connectorConfigFile: /verify/config/connectors.json
+    connectorAllowLoopback: true
