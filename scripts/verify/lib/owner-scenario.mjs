@@ -2,6 +2,7 @@
 // CDP mouse/keyboard input on visible controls plus the same-origin state API for assertions.
 import fs from 'node:fs';
 import path from 'node:path';
+import { dismissPreviewNotice } from './preview-notice.mjs';
 
 export const OWNER = {
   projectName: '官网改版验收',
@@ -214,7 +215,7 @@ export async function settleShell(page, actions) {
   // DSH may mount its preview notice asynchronously on a cold profile; poll real visible controls rather than sampling once.
   const noticeDeadline = Date.now() + 8000;
   while (Date.now() < noticeDeadline) {
-    if (await hasVisibleNamed(page, '继续')) { await page.clickText('继续', { timeoutMs: 5000 }); if (actions) actions.push('ui:click:继续'); await sleep(700); break; }
+    if (await hasVisibleNamed(page, '继续')) { await dismissPreviewNotice(page, { actions, action: 'ui:click:继续' }); break; }
     if (await hasVisibleNamed(page, '跳过')) break;
     if (await page.evaluate("Boolean(document.querySelector('.mp4-studio-veil'))")) break;
     await sleep(200);
