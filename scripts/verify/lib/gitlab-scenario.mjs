@@ -220,7 +220,7 @@ export async function runGitlabScenario(page, options) {
     await gotoProjectsIndex(page, actions);
     await openOurProject();
     await clickTab(page, '项目任务', actions);
-    await waitUntil(async () => callPage(page, (id) => Boolean(document.querySelector('.mp4-trow[data-task-id="' + id + '"] button.mp4-row')), threadId), 30000, 'our task row in 项目任务');
+    await waitUntil(async () => callPage(page, (selector) => Boolean(document.querySelector(selector)), '.mp4-trow[data-task-id="' + threadId + '"] button.mp4-row'), 30000, 'our task row in 项目任务');
     await page.click('.mp4-trow[data-task-id="' + threadId + '"] button.mp4-row');
     actions.push('ui:click:task-row');
     await clickTab(page, '任务详情', actions);
