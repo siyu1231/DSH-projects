@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  REPLY_TOKEN, TITLE_A, TITLE_B, TITLE_C, PROMPT_A, PROMPT_B, PROMPT_C,
+  REPLY_TOKEN, TITLE_A, TITLE_B, TITLE_C, TITLE_D, PROMPT_A, PROMPT_B, PROMPT_C, PROMPT_D,
   RULE_READ, RULE_REPLY, buildAutomationScript, automationChatReplies, triggeredFor,
 } from './lib/automation-scenario.mjs';
 import { planWithScript, requestContext } from './container/stub-script.mjs';
@@ -89,6 +89,6 @@ test('triggeredFor selects only automation.triggered events for the requested ta
 });
 
 test('automation titles and prompts are distinct and every prompt carries the reply token', () => {
-  assert.equal(new Set([TITLE_A, TITLE_B, TITLE_C]).size, 3);
-  for (const prompt of [PROMPT_A, PROMPT_B, PROMPT_C]) assert.ok(prompt.includes(REPLY_TOKEN));
+  assert.equal(new Set([TITLE_A, TITLE_B, TITLE_C, TITLE_D]).size, 4);
+  for (const prompt of [PROMPT_A, PROMPT_B, PROMPT_C, PROMPT_D]) assert.ok(prompt.includes(REPLY_TOKEN));
 });

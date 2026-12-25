@@ -10,13 +10,16 @@ export const REPLY_TOKEN = 'MIRA_T15_AUTOMATION_REPLY_OK';
 export const TITLE_A = 't15 每分钟巡检';
 export const TITLE_B = 't15 一次投递';
 export const TITLE_C = 't15 停用不触发';
+export const TITLE_D = 't15 重启后投递';
 export const PROMPT_A = '每轮巡检结束后用固定标记回复项目会话（' + REPLY_TOKEN + '）。';
 export const PROMPT_B = '一次性提醒：执行投递检查并回复 ' + REPLY_TOKEN;
 export const PROMPT_C = '这个计划会在到期前停用；重新启用后只投递一次，回复 ' + REPLY_TOKEN;
+export const PROMPT_D = '完整重启后仍在有效期内的提醒：投递一次并回复 ' + REPLY_TOKEN;
 export const RULE_READ = 't15-automation-read';
 export const RULE_REPLY = 't15-automation-reply';
 export const B_AFTER_SECONDS = 5;
 export const C_AFTER_SECONDS = 20;
+export const D_AFTER_SECONDS = 360;
 export const GRACE_MS = 8000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -265,6 +268,7 @@ export async function runAutomationBeforeRestart(page, options) {
   let idA = null;
   let idB = null;
   let idC = null;
+  let idD = null;
   try {
     await settleShell(page, ev.data.interactions);
     await gotoProjectsIndex(page, ev.data.interactions);
@@ -451,6 +455,41 @@ export async function runAutomationBeforeRestart(page, options) {
     await ev.shot(page, 'resumed');
     ev.data.timeline.push({ at: new Date().toISOString(), value: 'A-resumed-gen2' });
 
+    // Pause A again through the real UI before restart: this keeps the rest of the E2E suite quiet and leaves A
+    // as a persisted, disabled generation-2 plan for the post-restart checks.
+    const rowABeforeHandoffPause = await waitRow(page, idA, (row) => row.buttons[0] && row.buttons[0].label === '暂停', 'resumed A row offers pause before restart', 15000);
+    const handoffPauseARequestedAt = Date.now();
+    await page.click('.mp-member-settings[data-automation-id="' + idA + '"] button');
+    ev.noteInteract('ui:pause-before-restart:' + TITLE_A);
+    const taskAHandoff = await waitTask(options, projectId, idA, (task) => task.status === 'paused' && task.enabled === false && task.epoch === 2 && task.nativeId === taskA2.nativeId, 'resumed A is paused again before restart', 30000);
+    events = readProjectEvents(options, projectId);
+    const stopsAHandoff = events.filter((event) => event.automationId === idA && (event.type === 'automation.stop.requested' || event.type === 'automation.stopped'));
+    const stopAHandoff = stopsAHandoff[stopsAHandoff.length - 1] || null;
+    const rowAHandoff = await waitRow(page, idA, (row) => row.hint.includes('已暂停') && row.buttons[0] && row.buttons[0].label === '再次启用', 'A row shows paused before restart', 30000);
+    ev.check('pausing re-enabled A from the UI before restart is a native deletion that keeps its generation-2 record', stopsAHandoff.filter((event) => event.type === 'automation.stopped').length === 2 && Boolean(stopAHandoff) && stopAHandoff.type === 'automation.stopped' && stopAHandoff.deleted === false && stopAHandoff.at >= handoffPauseARequestedAt && taskAHandoff.status === 'paused' && taskAHandoff.enabled === false && taskAHandoff.epoch === 2 && taskAHandoff.nativeId === taskA2.nativeId && taskAHandoff.schedule && taskAHandoff.schedule.kind === 'every' && taskAHandoff.schedule.everySeconds === 60 && taskAHandoff.schedule.scheduledAt === taskA2.schedule.scheduledAt && rowAHandoff.title === TITLE_A && rowAHandoff.hint.includes('已暂停') && rowAHandoff.text.includes('下次：') === false && rowAHandoff.text.includes('最近投递：'), { task: taskDigest(taskAHandoff), row: rowAHandoff, stops: stopsAHandoff.map((event) => ({ type: event.type, deleted: event.deleted, at: event.at })) }, { status: 'paused', enabled: false, epoch: 2, nativeId: taskA2.nativeId, stoppedDeletes: 2, lastDeleted: false, noNextDue: true, keepsLastDelivery: true });
+    ev.data.probes.aPausedBeforeHandoff = { requestedAt: handoffPauseARequestedAt, task: taskDigest(taskAHandoff), row: rowAHandoff };
+
+    // D: a fresh one-shot with a six-minute real delay, registered right before restart. It is still comfortably
+    // before its due when the next Web generation becomes reachable, so the restarted service itself must fire it.
+    const dRequestedAt = Date.now();
+    const createdD = await act(options, { op: 'createAutomation', projectId, title: TITLE_D, prompt: PROMPT_D, target: 'coordinator', rule: { kind: 'after', seconds: D_AFTER_SECONDS }, requestId: 't15-verify-auto-d-1' });
+    ev.check('action API registers the long-delay D plan with the native service', createdD.ok === true && typeof createdD.automationId === 'string' && createdD.status === 'active', createdD, { ok: true, status: 'active' });
+    idD = createdD.automationId;
+    const taskD0 = await waitTask(options, projectId, idD, (task) => task.status === 'active' && task.enabled === true && task.epoch === 1 && Boolean(task.nativeId) && task.nativeId !== taskA2.nativeId && task.nativeId !== taskB0.nativeId, 'D registers as a fresh active plan before restart', 30000);
+    events = readProjectEvents(options, projectId);
+    const createdEventsD = events.filter((event) => event.automationId === idD && event.type === 'automation.created');
+    const boundsD = events.filter((event) => event.automationId === idD && event.type === 'automation.bound');
+    const boundD = boundsD[0] || null;
+    const dueD = Date.parse(taskD0.schedule ? taskD0.schedule.scheduledAt : '');
+    ev.check('D is recorded as a coordinator one-shot with its own prompt and six-minute rule', createdEventsD.length === 1 && createdEventsD[0].title === TITLE_D && createdEventsD[0].prompt === PROMPT_D && createdEventsD[0].target === 'coordinator' && createdEventsD[0].epoch === 1 && createdEventsD[0].rule && createdEventsD[0].rule.kind === 'after' && createdEventsD[0].rule.seconds === D_AFTER_SECONDS, createdEventsD.map((event) => ({ title: event.title, prompt: event.prompt, target: event.target, epoch: event.epoch, rule: event.rule })), { title: TITLE_D, prompt: PROMPT_D, target: 'coordinator', epoch: 1, rule: { kind: 'after', seconds: D_AFTER_SECONDS } });
+    ev.check('D binds one native after row on the existing project courier with the generation-1 marker', boundsD.length === 1 && Boolean(boundD) && boundD.nativeId === taskD0.nativeId && boundD.sessionId === courier && taskD0.schedule && taskD0.schedule.kind === 'after' && taskD0.schedule.afterSeconds === D_AFTER_SECONDS && taskD0.schedule.status === 'active' && taskD0.schedule.target && taskD0.schedule.target.sessionId === courier && taskD0.schedule.title === '项目定时 · ' + TITLE_D && String(taskD0.schedule.prompt || '').startsWith('MIRA_PROJECTS_TIMER:' + idD + ':1') && !taskD0.lastRun, { bound: boundD ? { nativeId: boundD.nativeId, sessionId: boundD.sessionId, at: boundD.at } : null, schedule: taskD0.schedule, lastRun: taskD0.lastRun }, { nativeId: taskD0.nativeId, sessionId: courier, kind: 'after', afterSeconds: D_AFTER_SECONDS, status: 'active', title: '项目定时 · ' + TITLE_D, markerPrefix: 'MIRA_PROJECTS_TIMER:' + idD + ':1', lastRun: null });
+    ev.check('D gets a real future due about six minutes after its native registration', Number.isFinite(dueD) && Boolean(boundD) && Math.abs(dueD - boundD.at - D_AFTER_SECONDS * 1000) <= 3000 && dueD >= dRequestedAt + D_AFTER_SECONDS * 1000 - 3000 && dueD <= dRequestedAt + D_AFTER_SECONDS * 1000 + 15000 && dueD - Date.now() >= 300000, { dueD: new Date(dueD).toISOString(), requestedAt: new Date(dRequestedAt).toISOString(), boundAt: boundD ? new Date(boundD.at).toISOString() : null }, { afterSeconds: D_AFTER_SECONDS, pendingForRestartAtLeastMs: 300000 });
+    const rowD0 = await waitRow(page, idD, (row) => row.hint.includes('已启用') && row.text.includes('下次：') && row.text.includes('最近投递：') === false && row.buttons[0] && row.buttons[0].label === '暂停', 'D row shows enabled with a future next due and no delivery', 30000);
+    ev.check('automation panel shows D enabled and waiting for its persisted due', rowD0.title === TITLE_D && rowD0.hint.includes('已启用') && rowD0.text.includes('下次：') && rowD0.text.includes(PROMPT_D) && rowD0.buttons[0].label === '暂停' && rowD0.text.includes('最近投递：') === false, rowD0, { title: TITLE_D, hint: '已启用', button: '暂停', shows: ['下次：', PROMPT_D], noLastDelivery: true });
+    await ev.shot(page, 'pending-restart');
+    ev.data.probes.dPending = { requestedAt: dRequestedAt, dueD: new Date(dueD).toISOString(), task: taskDigest(taskD0), row: rowD0 };
+    ev.data.timeline.push({ at: new Date().toISOString(), value: 'A-paused-D-pending-for-restart' });
+
     const dirsAfter = sessionStoreInfo(options.dshHome, null).dirs;
     const added = dirsAfter.filter((name) => !dirsAtStart.includes(name));
     const emptyDrafts = dshNativeEmptyHubDrafts(options.dshHome);
@@ -461,18 +500,19 @@ export async function runAutomationBeforeRestart(page, options) {
     const countsAtHandoff = await deliveryCounts(options, projectId);
     const finalProject = await projectState(options, projectId);
     const chatReplies = automationChatReplies(finalProject.chat).length;
-    ev.check('handoff to the Web restart keeps A pending in generation 2 with no extra delivery', countsAtHandoff.reads === countsAfterA1.reads && countsAtHandoff.replies === countsAfterA1.replies && countsAtHandoff.chatReplies === countsAfterA1.chatReplies && dueA2 > Date.now(), { countsAfterA1, countsAtHandoff, dueA2: new Date(dueA2).toISOString(), now: new Date().toISOString() }, { unchangedSinceFirstA: true, pendingForRestart: true });
+    ev.check('handoff to the Web restart keeps counts unchanged with A paused and D still pending', countsAtHandoff.reads === countsAfterA1.reads && countsAtHandoff.replies === countsAfterA1.replies && countsAtHandoff.chatReplies === countsAfterA1.chatReplies && dueD > Date.now() && dueD - Date.now() >= 300000, { countsAfterA1, countsAtHandoff, dDue: new Date(dueD).toISOString(), now: new Date().toISOString() }, { unchangedSinceFirstA: true, pendingForRestart: true });
     shared.automation = {
       projectId, projectName, courierSessionId: courier, sessionStoreDirs: [courier],
-      a: { id: idA, title: TITLE_A, nativeId: taskA2.nativeId, previousNativeId: taskA0.nativeId, epoch: 2, scheduledAt: taskA2.schedule.scheduledAt, firstDue: new Date(dueA1).toISOString(), nextBeforePause: new Date(nextDue).toISOString(), resumedAt: resumeARequestedAt, lastRun: taskA2.lastRun || null },
+      a: { id: idA, title: TITLE_A, nativeId: taskA2.nativeId, previousNativeId: taskA0.nativeId, epoch: 2, statusAtHandoff: taskAHandoff.status, scheduledAt: taskA2.schedule.scheduledAt, firstDue: new Date(dueA1).toISOString(), nextBeforePause: new Date(nextDue).toISOString(), resumedAt: resumeARequestedAt, lastRun: taskA2.lastRun || null },
       b: { id: idB, title: TITLE_B, nativeId: taskB0.nativeId, due: new Date(dueB).toISOString(), occurrenceId: triggersB[0].occurrenceId, lastRun: taskB1.lastRun },
       c: { id: idC, title: TITLE_C, originalNativeId: originalNativeC, due: new Date(dueC).toISOString(), lastRun: null },
+      d: { id: idD, title: TITLE_D, nativeId: taskD0.nativeId, due: new Date(dueD).toISOString(), firstDue: new Date(dueD).toISOString(), afterSeconds: D_AFTER_SECONDS, createdAt: dRequestedAt },
       countsAtHandoff, chatReplies, dirsAtStart, automationDirs,
     };
     ev.data.probes.handoff = shared.automation;
     ev.data.probes.countsAtHandoff = countsAtHandoff;
     ev.save();
-    return { status: 'passed', evidence: ev.fileName(), checksPassed: ev.data.checksPassed, checksTotal: ev.data.checksTotal, screenshots: ev.data.screenshots, automations: 3, projectId, ids: { a: idA, b: idB, c: idC } };
+    return { status: 'passed', evidence: ev.fileName(), checksPassed: ev.data.checksPassed, checksTotal: ev.data.checksTotal, screenshots: ev.data.screenshots, automations: 4, projectId, ids: { a: idA, b: idB, c: idC, d: idD } };
   } catch (error) {
     ev.data.failure = { message: errorText(error).slice(0, 4000), stack: String(error && error.stack || '').slice(0, 4000) };
     ev.save();
@@ -484,34 +524,39 @@ export async function runAutomationAfterRestart(page, options) {
   const ev = new AutomationEvidence('after-restart', { ...options, prefix: options.prefix || 'automation-restart' });
   const shared = options.shared || {};
   const saved = shared.automation;
-  if (!saved || !saved.a || !saved.b || !saved.c) throw new Error('automation scenario handoff is missing from the shared verification context');
+  if (!saved || !saved.a || !saved.b || !saved.c || !saved.d) throw new Error('automation scenario handoff is missing from the shared verification context');
   const projectId = saved.projectId;
   const savedA = saved.a;
   const savedB = saved.b;
   const savedC = saved.c;
+  const savedD = saved.d;
   const courier = saved.courierSessionId;
   let idA = savedA.id;
   let idB = savedB.id;
   let idC = savedC.id;
+  let idD = savedD.id;
   try {
     const script = readScript(options.scriptPath);
     writeScript(options.scriptPath, buildAutomationScript(script));
     const startedAt = Date.now();
     const project0 = await projectState(options, projectId);
     const phaseStartCounts = await deliveryCounts(options, projectId);
-    const dueA2 = Date.parse(savedA.scheduledAt);
-    ev.data.probes.phaseStart = { startedAt: new Date(startedAt).toISOString(), aDue: savedA.scheduledAt, stillBeforeDue: startedAt < dueA2, counts: phaseStartCounts };
-    ev.check('restarted Web is reached before re-enabled A persisted due occurrence', startedAt < dueA2, { startedAt: new Date(startedAt).toISOString(), savedDue: savedA.scheduledAt }, { beforeDue: true });
+    const dueD = Date.parse(savedD.due);
+    ev.data.probes.phaseStart = { startedAt: new Date(startedAt).toISOString(), dDue: savedD.due, stillBeforeDue: startedAt < dueD, counts: phaseStartCounts };
+    ev.check('restarted Web is reached before the pending D persisted due occurrence', startedAt < dueD, { startedAt: new Date(startedAt).toISOString(), savedDue: savedD.due }, { beforeDue: true });
     const taskA = taskById(project0, idA);
     const taskB = taskById(project0, idB);
     const taskC = taskById(project0, idC);
-    ev.data.probes.reconciledAtStart = { a: taskDigest(taskA), b: taskDigest(taskB), c: taskDigest(taskC) };
-    ev.check('reconciled A after restart is the same active generation 2 plan at the persisted due', Boolean(taskA) && taskA.status === 'active' && taskA.enabled === true && taskA.epoch === 2 && taskA.nativeId === savedA.nativeId && taskA.schedule && taskA.schedule.status === 'active' && taskA.schedule.kind === 'every' && taskA.schedule.everySeconds === 60 && taskA.schedule.scheduledAt === savedA.scheduledAt && taskA.schedule.target && taskA.schedule.target.sessionId === courier && Boolean(taskA.lastRun) && taskA.lastRun.scheduledAt === savedA.lastRun.scheduledAt && taskA.lastRun.at === savedA.lastRun.at, taskDigest(taskA), { status: 'active', enabled: true, epoch: 2, nativeId: savedA.nativeId, scheduleStatus: 'active', scheduledAt: savedA.scheduledAt, lastRunScheduledAt: savedA.lastRun.scheduledAt });
+    const taskD = taskById(project0, idD);
+    ev.data.probes.reconciledAtStart = { a: taskDigest(taskA), b: taskDigest(taskB), c: taskDigest(taskC), d: taskDigest(taskD) };
+    ev.check('reconciled A after restart stays the disabled generation-2 every-minute plan without losing its record', Boolean(taskA) && taskA.status === 'paused' && taskA.enabled === false && taskA.epoch === 2 && taskA.nativeId === savedA.nativeId && taskA.schedule && taskA.schedule.kind === 'every' && taskA.schedule.everySeconds === 60 && taskA.schedule.scheduledAt === savedA.scheduledAt && taskA.schedule.target && taskA.schedule.target.sessionId === courier && Boolean(taskA.lastRun) && taskA.lastRun.scheduledAt === savedA.lastRun.scheduledAt && taskA.lastRun.at === savedA.lastRun.at && triggeredFor(readProjectEvents(options, projectId), idA).length === 1, taskDigest(taskA), { status: 'paused', enabled: false, epoch: 2, nativeId: savedA.nativeId, kind: 'every', everySeconds: 60, scheduledAt: savedA.scheduledAt, lastRunScheduledAt: savedA.lastRun.scheduledAt, triggers: 1 });
     ev.check('reconciled B keeps its completed one-shot record and last delivery', Boolean(taskB) && taskB.status === 'complete' && taskB.enabled === false && taskB.epoch === 1 && taskB.nativeId === savedB.nativeId && taskB.schedule && taskB.schedule.status === 'ended' && taskB.schedule.scheduledAt === savedB.due && Boolean(taskB.lastRun) && taskB.lastRun.scheduledAt === savedB.due, taskDigest(taskB), { status: 'complete', enabled: false, epoch: 1, nativeId: savedB.nativeId, scheduleStatus: 'ended', scheduledAt: savedB.due, lastRun: savedB.lastRun });
     ev.check('reconciled C stays paused with its original native id and never delivered', Boolean(taskC) && taskC.status === 'paused' && taskC.enabled === false && taskC.epoch === 1 && taskC.nativeId === savedC.originalNativeId && taskC.schedule && Date.parse(taskC.schedule.scheduledAt) === Date.parse(savedC.due) && !taskC.lastRun, taskDigest(taskC), { status: 'paused', enabled: false, epoch: 1, nativeId: savedC.originalNativeId, due: savedC.due, lastRun: null });
+    ev.check('reconciled D is still an active, never-delivered native one-shot at its persisted due', Boolean(taskD) && taskD.status === 'active' && taskD.enabled === true && taskD.epoch === 1 && taskD.nativeId === savedD.nativeId && !taskD.lastRun && taskD.schedule && taskD.schedule.status === 'active' && taskD.schedule.kind === 'after' && taskD.schedule.afterSeconds === savedD.afterSeconds && taskD.schedule.scheduledAt === savedD.due && taskD.schedule.target && taskD.schedule.target.sessionId === courier && taskD.schedule.title === '项目定时 · ' + TITLE_D && String(taskD.schedule.prompt || '').startsWith('MIRA_PROJECTS_TIMER:' + idD + ':1'), taskDigest(taskD), { status: 'active', enabled: true, epoch: 1, nativeId: savedD.nativeId, noLastRun: true, scheduleStatus: 'active', kind: 'after', afterSeconds: savedD.afterSeconds, scheduledAt: savedD.due, target: courier, title: '项目定时 · ' + TITLE_D, promptPrefix: 'MIRA_PROJECTS_TIMER:' + idD + ':1' });
     let events = readProjectEvents(options, projectId);
-    ev.check('restart reconciliation neither replays nor adds automation trigger events', triggeredFor(events, idA).length === 1 && triggeredFor(events, idB).length === 1 && triggeredFor(events, idC).length === 0, { a: triggeredFor(events, idA).length, b: triggeredFor(events, idB).length, c: triggeredFor(events, idC).length }, { a: 1, b: 1, c: 0 });
+    ev.check('restart reconciliation neither replays nor adds automation trigger events', triggeredFor(events, idA).length === 1 && triggeredFor(events, idB).length === 1 && triggeredFor(events, idC).length === 0 && triggeredFor(events, idD).length === 0, { a: triggeredFor(events, idA).length, b: triggeredFor(events, idB).length, c: triggeredFor(events, idC).length, d: triggeredFor(events, idD).length }, { a: 1, b: 1, c: 0, d: 0 });
     ev.check('restart reconciliation does not call the model', phaseStartCounts.reads === saved.countsAtHandoff.reads && phaseStartCounts.replies === saved.countsAtHandoff.replies && phaseStartCounts.chatReplies === saved.countsAtHandoff.chatReplies, { phaseStart: phaseStartCounts, handoff: saved.countsAtHandoff }, saved.countsAtHandoff);
+    ev.data.timeline.push({ at: new Date().toISOString(), value: 'restart-state-reconciled' });
 
     // Inspect the reconciled plans through the real automation panel in a fresh browser profile.
     await settleShell(page, ev.data.interactions);
@@ -520,33 +565,35 @@ export async function runAutomationAfterRestart(page, options) {
     await clickTab(page, '自动任务', ev.data.interactions);
     await page.waitFor('Boolean(Array.from(document.querySelectorAll(\'section[aria-label="自动任务"]\')).find((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }))', { timeoutMs: 30000, description: 'automation panel is visible after restart' });
     const text0 = await sectionText(page);
-    ev.check('automation panel after restart is the persisted project automation view', text0.includes(TITLE_A) && text0.includes(TITLE_B) && text0.includes(TITLE_C) && text0.includes('新建任务'), text0.slice(0, 700), { includes: [TITLE_A, TITLE_B, TITLE_C, '新建任务'] });
-    const rowA = await waitRow(page, idA, (row) => row.hint.includes('已启用') && row.text.includes('下次：') && row.text.includes('最近投递：') && row.buttons[0] && row.buttons[0].label === '暂停', 'A reconciled row shows enabled, next due and last delivery', 30000);
+    ev.check('automation panel after restart is the persisted project automation view with all four plans', text0.includes(TITLE_A) && text0.includes(TITLE_B) && text0.includes(TITLE_C) && text0.includes(TITLE_D) && text0.includes('新建任务'), text0.slice(0, 900), { includes: [TITLE_A, TITLE_B, TITLE_C, TITLE_D, '新建任务'] });
+    const rowA = await waitRow(page, idA, (row) => row.hint.includes('已暂停') && row.buttons[0] && row.buttons[0].label === '再次启用', 'A reconciled row shows paused with re-enable', 30000);
     const rowB = await waitRow(page, idB, (row) => row.hint.includes('已结束') && row.text.includes('最近投递：'), 'B reconciled row shows completed and last delivery', 30000);
     const rowC = await waitRow(page, idC, (row) => row.hint.includes('已暂停') && row.buttons[0] && row.buttons[0].label === '再次启用', 'C reconciled row shows paused with re-enable', 30000);
-    ev.check('fresh-browser automation panel reconciles A active, B completed, C paused with persisted receipts', rowA.title === TITLE_A && rowB.title === TITLE_B && rowC.title === TITLE_C && rowB.buttons[0] && rowB.buttons[0].label === '再次启用' && rowB.text.includes('下次：') === false && rowC.text.includes('下次：') === false && rowC.text.includes('最近投递：') === false, { a: rowA, b: rowB, c: rowC }, { a: { hint: '已启用', button: '暂停', shows: ['下次：', '最近投递：'] }, b: { hint: '已结束', shows: '最近投递：' }, c: { hint: '已暂停', button: '再次启用', noDue: true } });
+    const rowD = await waitRow(page, idD, (row) => row.hint.includes('已启用') && row.text.includes('下次：') && row.buttons[0] && row.buttons[0].label === '暂停', 'D reconciled row shows enabled and its future due', 30000);
+    ev.check('fresh-browser automation panel reconciles A disabled generation 2, B completed, C paused and D active pending', rowA.title === TITLE_A && rowA.hint.includes('已暂停') && rowA.buttons[0].label === '再次启用' && rowA.text.includes('下次：') === false && rowA.text.includes('最近投递：') && rowB.title === TITLE_B && rowB.hint.includes('已结束') && rowB.buttons[0].label === '再次启用' && rowB.text.includes('下次：') === false && rowB.text.includes('最近投递：') && rowC.title === TITLE_C && rowC.hint.includes('已暂停') && rowC.buttons[0].label === '再次启用' && rowC.text.includes('下次：') === false && rowC.text.includes('最近投递：') === false && rowD.title === TITLE_D && rowD.hint.includes('已启用') && rowD.buttons[0].label === '暂停' && rowD.text.includes('下次：') && rowD.text.includes(PROMPT_D) && rowD.text.includes('最近投递：') === false, { a: rowA, b: rowB, c: rowC, d: rowD }, { a: { hint: '已暂停', button: '再次启用', noDue: true, keepsLastDelivery: true }, b: { hint: '已结束', button: '再次启用', noDue: true, keepsLastDelivery: true }, c: { hint: '已暂停', button: '再次启用', noDue: true, noLastDelivery: true }, d: { hint: '已启用', button: '暂停', shows: ['下次：', PROMPT_D], noLastDelivery: true } });
     await ev.shot(page, 'reconciled');
-    ev.data.probes.uiReconciled = { a: rowA, b: rowB, c: rowC };
+    ev.data.probes.uiReconciled = { a: rowA, b: rowB, c: rowC, d: rowD };
     ev.data.timeline.push({ at: new Date().toISOString(), value: 'restart-reconciled-in-panel' });
 
-    // Wait for the persisted generation-2 every-minute due. The restarted DSH schedule service must fire it.
-    ev.data.timeline.push({ at: new Date().toISOString(), value: 'wait-A-after-restart-due' });
-    const baseA2 = phaseStartCounts;
-    const taskA2 = await waitTask(options, projectId, idA, (task) => task.enabled === true && task.status === 'active' && task.epoch === 2 && Boolean(task.lastRun) && Date.parse(task.lastRun.scheduledAt) === dueA2, 'persisted generation 2 every-minute plan fires after restart', Math.max(30000, dueA2 - Date.now() + 90000));
+    // Wait for D's persisted one-shot due. The restarted DSH 0.3 schedule service itself must fire it,
+    // while the plans that were already completed or disabled before the restart stay untouched.
+    ev.data.timeline.push({ at: new Date().toISOString(), value: 'wait-D-after-restart-due' });
+    const baseD2 = phaseStartCounts;
+    const taskD1 = await waitTask(options, projectId, idD, (task) => task.status === 'complete' && task.enabled === false && task.epoch === 1 && Boolean(task.lastRun) && Date.parse(task.lastRun.scheduledAt) === dueD, 'persisted D one-shot fires at its real due after restart and completes', Math.max(30000, dueD - Date.now() + 90000));
     events = readProjectEvents(options, projectId);
-    const triggersA2 = triggeredFor(events, idA);
-    const triggerA2 = triggersA2[triggersA2.length - 1] || null;
-    ev.check('after restart A fires its persisted due exactly on time and advances the next due without re-registering', triggersA2.length === 2 && Boolean(triggerA2) && Date.parse(triggerA2.scheduledAt) === dueA2 && triggerA2.nativeId === savedA.nativeId && triggerA2.title === TITLE_A && triggerA2.prompt === PROMPT_A && triggerA2.target === 'coordinator' && Array.isArray(triggerA2.to) && triggerA2.to.includes('coordinator') && triggerA2.occurrenceId === savedA.nativeId + '|' + taskA2.lastRun.scheduledAt && Date.parse(taskA2.lastRun.scheduledAt) === dueA2 && taskA2.lastRun.at >= dueA2 && taskA2.schedule && taskA2.schedule.status === 'active' && Date.parse(taskA2.schedule.scheduledAt) === dueA2 + 60000 && taskA2.nativeId === savedA.nativeId && taskA2.epoch === 2, { triggers: triggersA2.map((t) => ({ scheduledAt: t.scheduledAt, nativeId: t.nativeId, title: t.title })), lastRun: taskA2.lastRun, next: taskA2.schedule ? taskA2.schedule.scheduledAt : null, dueA2: new Date(dueA2).toISOString() }, { triggers: 2, due: new Date(dueA2).toISOString(), next: new Date(dueA2 + 60000).toISOString(), nativeId: savedA.nativeId });
-    ev.data.probes.aRestartDelivery = { dueA2: new Date(dueA2).toISOString(), deliveredAt: new Date(taskA2.lastRun.at).toISOString(), nextDue: taskA2.schedule.scheduledAt, trigger: triggerA2 };
-    const countsAfterA2 = await waitCounts(options, projectId, (c) => c.reads === baseA2.reads + 1 && c.replies === baseA2.replies + 1 && c.chatReplies === baseA2.chatReplies + 1, 'restarted A wake reaches coordinator through inbox and mirrors one reply', 90000);
-    const projectAfterA2 = await projectState(options, projectId);
-    const replyA2 = automationChatReplies(projectAfterA2.chat)[baseA2.chatReplies] || null;
-    ev.check('the restarted due delivery wakes the real coordinator once and mirrors its reply to project chat', countsAfterA2.reads === baseA2.reads + 1 && countsAfterA2.replies === baseA2.replies + 1 && countsAfterA2.chatReplies === baseA2.chatReplies + 1 && replyOk(replyA2), { baseline: baseA2, after: countsAfterA2, reply: replyShape(replyA2) }, { reads: baseA2.reads + 1, replies: baseA2.replies + 1, chatReplies: baseA2.chatReplies + 1, reply: REPLY_TOKEN });
-    const rowA2 = await waitRow(page, idA, (row) => row.hint.includes('已启用') && row.text.includes('下次：') && row.text.includes('最近投递：'), 'A row updates with the restarted delivery', 30000);
-    ev.check('automation panel after the restarted trigger still shows A enabled with an updated last delivery and next due', rowA2.text !== rowA.text && rowA2.title === TITLE_A && rowA2.hint.includes('已启用') && rowA2.text.includes('最近投递：') && rowA2.text.includes('下次：'), { before: rowA.text, after: rowA2.text }, { changed: true, hint: '已启用', shows: ['最近投递：', '下次：'] });
+    const triggersD = triggeredFor(events, idD);
+    const triggerD = triggersD[0] || null;
+    ev.check('after restart D fires its persisted due exactly once and completes under its original native id', triggersD.length === 1 && Boolean(triggerD) && Date.parse(triggerD.scheduledAt) === dueD && triggerD.nativeId === savedD.nativeId && triggerD.title === TITLE_D && triggerD.prompt === PROMPT_D && triggerD.target === 'coordinator' && Array.isArray(triggerD.to) && triggerD.to.includes('coordinator') && triggerD.occurrenceId === savedD.nativeId + '|' + taskD1.lastRun.scheduledAt && Date.parse(taskD1.lastRun.scheduledAt) === dueD && taskD1.lastRun.at >= dueD && taskD1.schedule && taskD1.schedule.status === 'ended' && Date.parse(taskD1.schedule.scheduledAt) === dueD && taskD1.nativeId === savedD.nativeId && taskD1.epoch === 1 && taskD1.schedule.kind === 'after' && taskD1.schedule.afterSeconds === savedD.afterSeconds && triggeredFor(events, idA).length === 1 && triggeredFor(events, idB).length === 1 && triggeredFor(events, idC).length === 0, { triggers: triggersD.map((t) => ({ scheduledAt: t.scheduledAt, nativeId: t.nativeId, title: t.title, to: t.to })), lastRun: taskD1.lastRun, schedule: taskD1.schedule ? { kind: taskD1.schedule.kind, afterSeconds: taskD1.schedule.afterSeconds, status: taskD1.schedule.status, scheduledAt: taskD1.schedule.scheduledAt } : null, dueD: new Date(dueD).toISOString(), otherTriggers: { a: triggeredFor(events, idA).length, b: triggeredFor(events, idB).length, c: triggeredFor(events, idC).length } }, { triggers: 1, due: new Date(dueD).toISOString(), title: TITLE_D, prompt: PROMPT_D, nativeId: savedD.nativeId, scheduleStatus: 'ended', otherTriggers: { a: 1, b: 1, c: 0 } });
+    ev.data.probes.dRestartDelivery = { dueD: new Date(dueD).toISOString(), deliveredAt: new Date(taskD1.lastRun.at).toISOString(), trigger: triggerD };
+    const countsAfterD = await waitCounts(options, projectId, (c) => c.reads === baseD2.reads + 1 && c.replies === baseD2.replies + 1 && c.chatReplies === baseD2.chatReplies + 1, 'restarted D wake reaches coordinator through inbox and mirrors one reply', 90000);
+    const projectAfterD = await projectState(options, projectId);
+    const replyD = automationChatReplies(projectAfterD.chat)[baseD2.chatReplies] || null;
+    ev.check('the restarted D due delivery wakes the real coordinator once and mirrors its reply to project chat', countsAfterD.reads === baseD2.reads + 1 && countsAfterD.replies === baseD2.replies + 1 && countsAfterD.chatReplies === baseD2.chatReplies + 1 && replyOk(replyD), { baseline: baseD2, after: countsAfterD, reply: replyShape(replyD) }, { reads: baseD2.reads + 1, replies: baseD2.replies + 1, chatReplies: baseD2.chatReplies + 1, reply: REPLY_TOKEN });
+    const rowD1 = await waitRow(page, idD, (row) => row.hint.includes('已结束') && row.text.includes('最近投递：'), 'D row updates to completed with its restarted delivery', 30000);
+    ev.check('automation panel after the restarted trigger shows D ended with a last delivery and no next due', rowD1.text !== rowD.text && rowD1.title === TITLE_D && rowD1.hint.includes('已结束') && rowD1.buttons[0] && rowD1.buttons[0].label === '再次启用' && rowD1.text.includes('最近投递：') && rowD1.text.includes('下次：') === false && rowD1.text.includes(PROMPT_D), { before: rowD.text, after: rowD1.text }, { changed: true, hint: '已结束', button: '再次启用', shows: '最近投递：', noNextDue: true });
     await ev.shot(page, 'triggered');
-    ev.data.timeline.push({ at: new Date().toISOString(), value: 'A-restart-delivery-verified' });
-    ev.data.probes.aRestartCounts = { baseline: baseA2, after: countsAfterA2, reply: replyShape(replyA2) };
+    ev.data.timeline.push({ at: new Date().toISOString(), value: 'D-restart-delivery-verified' });
+    ev.data.probes.dRestartCounts = { baseline: baseD2, after: countsAfterD, reply: replyShape(replyD) };
 
     // Re-enable the plan that stayed paused across the restart, from the real UI.
     const beforeCRestore = await deliveryCounts(options, projectId);
@@ -576,35 +623,30 @@ export async function runAutomationAfterRestart(page, options) {
     const triggerC2 = triggersC2[0] || null;
     ev.check('newly registered C one-shot completes at its real due with the saved plan and generation-2 native id', triggersC2.length === 1 && Boolean(triggerC2) && Date.parse(triggerC2.scheduledAt) === dueC2 && triggerC2.nativeId === taskC2.nativeId && triggerC2.title === TITLE_C && triggerC2.prompt === PROMPT_C && triggerC2.target === 'coordinator' && Array.isArray(triggerC2.to) && triggerC2.to.includes('coordinator') && triggerC2.occurrenceId === taskC2.nativeId + '|' + taskC3.lastRun.scheduledAt && Date.parse(taskC3.lastRun.scheduledAt) === dueC2 && taskC3.lastRun.at >= dueC2 && taskC3.schedule && taskC3.schedule.status === 'ended' && Date.parse(taskC3.schedule.scheduledAt) === dueC2 && taskC3.nativeId === taskC2.nativeId && taskC3.schedule.kind === 'after' && taskC3.schedule.afterSeconds === C_AFTER_SECONDS, { triggers: triggersC2.map((t) => ({ scheduledAt: t.scheduledAt, nativeId: t.nativeId, title: t.title })), lastRun: taskC3.lastRun, schedule: taskC3.schedule ? { kind: taskC3.schedule.kind, status: taskC3.schedule.status, scheduledAt: taskC3.schedule.scheduledAt } : null, dueC2: new Date(dueC2).toISOString() }, { triggers: 1, scheduledAt: new Date(dueC2).toISOString(), title: TITLE_C, nativeId: taskC2.nativeId });
     ev.data.probes.cRestoredDelivery = { dueC2: new Date(dueC2).toISOString(), deliveredAt: new Date(taskC3.lastRun.at).toISOString(), trigger: triggerC2 };
-    const countsAfterC = await waitCounts(options, projectId, (c) => c.reads >= beforeCRestore.reads + 1 && c.replies >= beforeCRestore.replies + 1 && c.chatReplies >= beforeCRestore.chatReplies + 1, 're-enabled C delivers its wake and mirrored reply after restart', 90000);
-    ev.check('re-enabled C adds a real coordinator wake and reply to the project conversation', countsAfterC.reads >= beforeCRestore.reads + 1 && countsAfterC.replies >= beforeCRestore.replies + 1 && countsAfterC.chatReplies >= beforeCRestore.chatReplies + 1, { before: beforeCRestore, after: countsAfterC }, { reads: '>=' + (beforeCRestore.reads + 1), replies: '>=' + (beforeCRestore.replies + 1), chatReplies: '>=' + (beforeCRestore.chatReplies + 1) });
+    const countsAfterC = await waitCounts(options, projectId, (c) => c.reads === beforeCRestore.reads + 1 && c.replies === beforeCRestore.replies + 1 && c.chatReplies === beforeCRestore.chatReplies + 1, 're-enabled C delivers exactly one wake and mirrored reply after restart', 90000);
+    const projectAfterC = await projectState(options, projectId);
+    const replyC2 = automationChatReplies(projectAfterC.chat)[beforeCRestore.chatReplies] || null;
+    ev.check('re-enabled C adds a real coordinator wake and reply to the project conversation', countsAfterC.reads === beforeCRestore.reads + 1 && countsAfterC.replies === beforeCRestore.replies + 1 && countsAfterC.chatReplies === beforeCRestore.chatReplies + 1 && replyOk(replyC2), { before: beforeCRestore, after: countsAfterC, reply: replyShape(replyC2) }, { reads: beforeCRestore.reads + 1, replies: beforeCRestore.replies + 1, chatReplies: beforeCRestore.chatReplies + 1, reply: REPLY_TOKEN });
     const rowC3 = await waitRow(page, idC, (row) => row.hint.includes('已结束') && row.text.includes('最近投递：'), 'C row shows completed with the restored delivery', 30000);
     ev.check('automation panel shows restored C ended with its last delivery and no next due', rowC3.title === TITLE_C && rowC3.hint.includes('已结束') && rowC3.buttons[0] && rowC3.buttons[0].label === '再次启用' && rowC3.text.includes('下次：') === false && rowC3.text.includes('最近投递：'), rowC3, { title: TITLE_C, hint: '已结束', button: '再次启用', shows: '最近投递：' });
     await ev.shot(page, 'completed');
     ev.data.timeline.push({ at: new Date().toISOString(), value: 'C-completed-after-restart' });
-    ev.data.probes.cRestoreCounts = { before: beforeCRestore, after: countsAfterC };
+    ev.data.probes.cRestoreCounts = { before: beforeCRestore, after: countsAfterC, reply: replyShape(replyC2) };
 
     const projectFinal = await projectState(options, projectId);
     const aStill = taskById(projectFinal, idA);
     const bStill = taskById(projectFinal, idB);
     const cStill = taskById(projectFinal, idC);
-    ev.check('after C completes, A still runs as active generation 2 and B/C keep their completed records', Boolean(aStill) && aStill.enabled === true && aStill.status === 'active' && aStill.epoch === 2 && aStill.nativeId === savedA.nativeId && Boolean(bStill) && bStill.status === 'complete' && Boolean(cStill) && cStill.status === 'complete' && cStill.epoch === 2, { a: taskDigest(aStill), b: taskDigest(bStill), c: taskDigest(cStill) }, { a: { status: 'active', enabled: true, epoch: 2 }, b: { status: 'complete' }, c: { status: 'complete', epoch: 2 } });
+    const dStill = taskById(projectFinal, idD);
+    events = readProjectEvents(options, projectId);
+    const resumesA = events.filter((event) => event.automationId === idA && event.type === 'automation.resumed');
+    ev.check('after D and C deliveries, A remains the persisted paused generation-2 plan with its single pre-restart trigger and no later wake', Boolean(aStill) && aStill.status === 'paused' && aStill.enabled === false && aStill.epoch === 2 && aStill.nativeId === savedA.nativeId && aStill.schedule && aStill.schedule.kind === 'every' && aStill.schedule.everySeconds === 60 && aStill.schedule.scheduledAt === savedA.scheduledAt && triggeredFor(events, idA).length === 1 && resumesA.length === 1 && resumesA[0].epoch === 2, { a: taskDigest(aStill), aTriggers: triggeredFor(events, idA).length, aResumes: resumesA.map((event) => event.epoch) }, { status: 'paused', enabled: false, epoch: 2, nativeId: savedA.nativeId, scheduledAt: savedA.scheduledAt, triggers: 1, resumes: 1 });
+    ev.check('after C completes, B, C and D keep their completed records and each one-shot fired exactly once', Boolean(bStill) && bStill.status === 'complete' && bStill.enabled === false && bStill.epoch === 1 && bStill.nativeId === savedB.nativeId && triggeredFor(events, idB).length === 1 && Boolean(dStill) && dStill.status === 'complete' && dStill.enabled === false && dStill.epoch === 1 && dStill.nativeId === savedD.nativeId && triggeredFor(events, idD).length === 1 && Boolean(cStill) && cStill.status === 'complete' && cStill.enabled === false && cStill.epoch === 2 && cStill.nativeId === taskC2.nativeId && triggeredFor(events, idC).length === 1, { b: taskDigest(bStill), c: taskDigest(cStill), d: taskDigest(dStill), triggers: { a: triggeredFor(events, idA).length, b: triggeredFor(events, idB).length, c: triggeredFor(events, idC).length, d: triggeredFor(events, idD).length } }, { b: { status: 'complete', epoch: 1, triggers: 1 }, c: { status: 'complete', epoch: 2, triggers: 1 }, d: { status: 'complete', epoch: 1, triggers: 1 } });
 
-    // Stop the remaining every-minute plan before the rest of the E2E suite runs, so no legitimate periodic
-    // wake leaks into the later background/chat assertions. This is a final UI pause, not part of the restart proof.
-    const rowABeforeStop = await waitRow(page, idA, (row) => row.buttons[0] && row.buttons[0].label === '暂停', 'A row offers pause for final cleanup', 15000);
-    const finalPauseAt = Date.now();
-    await page.click('.mp-member-settings[data-automation-id="' + idA + '"] button');
-    ev.noteInteract('ui:pause-final:' + TITLE_A);
-    const taskAPaused = await waitTask(options, projectId, idA, (task) => task.status === 'paused' && task.enabled === false, 'final UI pause stops A for the remaining E2E suite', 30000);
-    const rowAFinal = await waitRow(page, idA, (row) => row.hint.includes('已暂停') && row.buttons[0] && row.buttons[0].label === '再次启用', 'A row shows paused after final cleanup', 30000);
-    ev.check('final UI pause of A is recorded and the panel shows it paused', taskAPaused.status === 'paused' && taskAPaused.enabled === false && taskAPaused.nativeId === savedA.nativeId && rowAFinal.hint.includes('已暂停') && rowAFinal.text.includes('下次：') === false, { task: taskDigest(taskAPaused), row: rowAFinal, previousRow: rowABeforeStop }, { status: 'paused', enabled: false, hint: '已暂停', noNextDue: true });
-    await ev.shot(page, 'final-paused');
-    ev.data.probes.finalPause = { at: new Date(finalPauseAt).toISOString(), status: taskAPaused.status, nativeId: taskAPaused.nativeId, nextDueBeforePause: aStill.schedule ? aStill.schedule.scheduledAt : null };
-    shared.automation.afterRestart = { restoreDue: new Date(dueC2).toISOString(), finalPauseAt: new Date(finalPauseAt).toISOString(), finalAStatus: taskAPaused.status };
-    ev.data.probes.finalStates = { a: taskDigest(taskAPaused), b: taskDigest(bStill), c: taskDigest(cStill) };
+    shared.automation.afterRestart = { restoreDue: new Date(dueC2).toISOString(), dDue: savedD.due, dDeliveredAt: new Date(taskD1.lastRun.at).toISOString(), finalAStatus: aStill.status };
+    ev.data.probes.finalStates = { a: taskDigest(aStill), b: taskDigest(bStill), c: taskDigest(cStill), d: taskDigest(dStill) };
     ev.save();
-    return { status: 'passed', evidence: ev.fileName(), checksPassed: ev.data.checksPassed, checksTotal: ev.data.checksTotal, screenshots: ev.data.screenshots, projectId, ids: { a: idA, b: idB, c: idC } };
+    return { status: 'passed', evidence: ev.fileName(), checksPassed: ev.data.checksPassed, checksTotal: ev.data.checksTotal, screenshots: ev.data.screenshots, projectId, ids: { a: idA, b: idB, c: idC, d: idD } };
   } catch (error) {
     ev.data.failure = { message: errorText(error).slice(0, 4000), stack: String(error && error.stack || '').slice(0, 4000) };
     ev.save();
