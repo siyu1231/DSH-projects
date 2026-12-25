@@ -5,7 +5,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { settleShell, gotoProjectsIndex, openProjectRow, clickTab } from './owner-scenario.mjs';
+import { settleShell, gotoProjectsIndex, clickTab } from './owner-scenario.mjs';
 
 export const GITLAB_MOCK_TOKEN = 'gitlab-local-mock-not-a-secret';
 const GITLAB_BASE = 'http://127.0.0.1:4020';
@@ -194,12 +194,31 @@ export async function runGitlabScenario(page, options) {
     await page.click('[data-gitlab-sync]');
     actions.push('ui:click:同步 GitLab');
   };
+  // The index holds projects from earlier lane steps too, so click this ticket's row by its exact visible name.
+  const openOurProject = async () => {
+    const point = await callPage(page, (wanted) => {
+      const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+      const rows = Array.from(document.querySelectorAll('.mp4-index .mp4-prow')).filter(vis);
+      const row = rows.find((r) => { const n = r.querySelector('.mp4-prow-name'); return (n ? String(n.innerText || '').trim() : String(r.innerText || '').trim()) === wanted; });
+      if (!row) return null;
+      row.scrollIntoView({ block: 'center' });
+      const r = row.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    }, PROJECT_NAME);
+    if (!point) throw new Error('project row not found: ' + PROJECT_NAME);
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
+    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', buttons: 1, clickCount: 1 });
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', buttons: 0, clickCount: 1 });
+    actions.push('ui:click:project-row:' + PROJECT_NAME);
+    await page.waitFor("Boolean(document.querySelector('.mp4-tabpane') || document.querySelector('.mp4-frame'))", { timeoutMs: 30000, intervalMs: 200, description: 'our project opens after clicking its row' });
+    await sleep(700);
+  };
   const reopenTask = async () => {
     await page.reload({ timeoutMs: 45000 });
     await sleep(350);
     await settleShell(page, actions);
     await gotoProjectsIndex(page, actions);
-    await openProjectRow(page, PROJECT_NAME, actions);
+    await openOurProject();
     await clickTab(page, '项目任务', actions);
     await waitUntil(async () => callPage(page, (id) => Boolean(document.querySelector('.mp4-trow[data-task-id="' + id + '"] button.mp4-row')), threadId), 30000, 'our task row in 项目任务');
     await page.click('.mp4-trow[data-task-id="' + threadId + '"] button.mp4-row');
@@ -389,7 +408,7 @@ export async function runGitlabScenario(page, options) {
     await sleep(350);
     await settleShell(page, actions);
     await gotoProjectsIndex(page, actions);
-    await openProjectRow(page, PROJECT_NAME, actions);
+    await openOurProject();
     await waitUntil(async () => callPage(page, (markers) => { const text = String(document.body.innerText || ''); return markers.every((m) => text.includes(m)); }, [summary.note, summary.issue, summary.mr]), 30000, 'persisted coordinator summaries visible after Web refresh');
     const finalUi = await uiState(page);
     ev.check('Web UI shows all coordinator GitLab summaries after refresh', [summary.note, summary.issue, summary.mr].every((marker) => finalUi.bodyText.includes(marker)), [summary.note, summary.issue, summary.mr].map((marker) => ({ marker, visible: finalUi.bodyText.includes(marker) })), 'three summaries visible in project conversation');
