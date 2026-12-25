@@ -66,8 +66,10 @@ export class Driver {
     this.errors = new Map()
     this.installModelSelection = text.installModelSelection
     this.handoffMs = text.handoffMs ?? HANDOFF_MS
-    /** Replacement sessions made by opening the project conversation; their first wake still carries the continuity notice. */
+    /** Replacement sessions whose first wake still has to carry the continuity notice. */
     this.pendingContinuity = new Set()
+    /** project id + inbox key → the one in-flight creation/resume, shared by opening a conversation and its wakes. */
+    this.opening = new Map()
     /** project id → the digest waiting to wake the project assistant: { first, timer } */
     this.digests = new Map()
     this.digestQuietMs = text.digestQuietMs ?? DIGEST_QUIET_MS
@@ -415,6 +417,20 @@ export class Driver {
   }
 
   async ensureAgent(project, key) {
+    const id = `${project.id}|${key}`
+    const inFlight = this.opening.get(id)
+    if (inFlight !== undefined) return inFlight
+    const opening = this.ensureAgentNow(project, key)
+    this.opening.set(id, opening)
+    try {
+      return await opening
+    } finally {
+      // A failed creation must be retryable; a later call may already own the next attempt.
+      if (this.opening.get(id) === opening) this.opening.delete(id)
+    }
+  }
+
+  async ensureAgentNow(project, key) {
     const controller = this.controller
     const thread = key.startsWith('w:') ? project.threads.get(key.slice(2)) : undefined
     if (thread !== undefined && !(this.repositories && await this.repositories.ensureThread(project, thread))) this.workspaces.ensure(project, thread)
@@ -473,7 +489,10 @@ export class Driver {
     const resolved = await controller.resolveAgent(created.sessionId)
     if ('error' in resolved) throw resolved.error
     this.nameSession(resolved.agent, project, thread, member)
-    return { agent: resolved.agent, continuity: binding !== undefined }
+    const continuity = binding !== undefined
+    // Recorded once before any concurrent opener or wake resumes, so its first wake gets one notice.
+    if (continuity) this.pendingContinuity.add(resolved.agent.id)
+    return { agent: resolved.agent, continuity }
   }
 
   /**
@@ -481,9 +500,8 @@ export class Driver {
    * project, Mira's for the hub. Returns that Session, making it when there is none yet or the configuration changed since.
    */
   async openChat(project, key = COORDINATOR) {
-    const { agent, continuity } = await this.ensureAgent(project, key)
+    const { agent } = await this.ensureAgent(project, key)
     this.registerScoped(agent)
-    if (continuity) this.pendingContinuity.add(agent.id)
     return agent.id
   }
 

@@ -933,9 +933,10 @@ window.__ModuleLoader__.load({
 				event.preventDefault(); setBusy(true); setError(null);
 				try {
 					await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members });
-					// Saving binds the project assistant to a fresh Session; follow it so the right-panel tabs stay on this project.
+					// Saving binds the project assistant to a fresh Session; openProject follows it and reveals the project tabs there.
+					// The old tab's onClose still reveals tabs for the pre-save session, so only the legacy fallback without a workspace uses it.
 					if (shell.workspace) await openProject(project.id);
-					onClose();
+					else onClose();
 				}
 				catch (e) { setError(e.message); }
 				finally { setBusy(false); }
