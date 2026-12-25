@@ -16,6 +16,7 @@ import { CHAT, runChatAfterRestart, runChatBeforeRestart } from './lib/chat-scen
 import { runExecution } from './lib/execution-scenario.mjs';
 import { runMiraAfterRestart, runMiraBeforeRestart, runRoleIsolation } from './lib/mira-scenario.mjs';
 import { runBackgroundAfterRestart, runBackgroundBeforeRestart } from './lib/background-scenario.mjs';
+import { runFilesBeforeRestart, runFilesAfterRestart } from './lib/files-scenario.mjs';
 import {
   REQUIRED_CONTAINER_ENV,
   VERIFY_DIR,
@@ -54,9 +55,10 @@ const WEB_LOG_PATH = 'logs/dsh-web.log';
 const USAGE = [
   'Usage: node scripts/verify/verify.mjs',
   '',
-  'Runs the ticket #5/#10 isolated Web verification lane in a fresh unprivileged Docker container:',
+  'Runs the ticket #9 isolated Web verification lane in a fresh unprivileged Docker container:',
   'installs the local plugin into a fresh DSH 0.3 profile, checks startup, renders the real Web UI, round-trips one plugin route, uses real UI input to create/edit a project and its tasks, then chats with the coordinator in the project conversation: the deterministic model stub scripts a real plugin tool call, streaming text and tool cards must render and persist into project messages, survive a page reload, and continue in the same coordinator session after a full DSH Web process restart.',
   'It also opens Mira personal assistant in the native 0.3 hub conversation: streams replies, runs a scripted hub_about_remember tool call with its result, shows the saved memory and a renamed assistant look in personal settings, proves later turns read the memory/look, persists history/memory/settings across reload and full Web restart, and checks role visibility (Mira sees hub tools but not project tools; coordinator/member never see hub tools).',
+  'Ticket #9 adds files and deliverables: uploads an image and a Markdown file through the real native composer file input, checks the native message card name/type/size and loaded thumbnail, project-file registration, the shared files list, inline previews, real browser downloads matching stored bytes, task deliverables collected from the worker workspace, and the same after a page refresh and a full Web process restart; storage is inside this profile data directory under /verify.',
   'Every run creates .verify/runs/<runId>/ (kept by default) and prints PASS/FAIL plus the run record path.',
   'Docker is required; there is no host fallback. Exit codes: 0 pass, 1 run failed, 2 usage/Node version error.',
   '',
@@ -158,12 +160,12 @@ async function main() {
   }
   const containerName = expectedContainerName(runId);
   const imageTag = expectedImageTag(runId);
-  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '5' };
+  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '9' };
   const dockerfile = [
     'FROM ' + NODE_IMAGE_DIGEST_REF,
     'LABEL mira.verify.owned="true"',
     `LABEL mira.verify.run-id="${runId}"`,
-    'LABEL mira.verify.ticket="5"',
+    'LABEL mira.verify.ticket="9"',
     "RUN sed -i 's|http://deb.debian.org|http://mirrors.aliyun.com|g; s|http://security.debian.org|http://mirrors.aliyun.com|g; s|https://mirrors.aliyun.com|http://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/* && git config --system --add safe.directory '*' && git --version",
     '',
   ].join('\n');
@@ -173,8 +175,8 @@ async function main() {
   const startedMs = Date.now();
   const record = {
     schema: 'mira.verify.run/v1',
-    ticket: 10,
-    title: 'ticket #5/#10: real DSH 0.3 coordinator project conversation (streaming, scripted plugin tool card/result, reload + full Web restart persistence) and Mira personal assistant (native hub conversation streaming, scripted hub tool call/result, memory write/use, persisted settings, restart continuation, hub/project role isolation)',
+    ticket: 9,
+    title: 'ticket #9: real DSH 0.3 Web files, native composer attachments, project file registration/list/preview/download, worker task deliverables, and persisted profile storage across page refresh and full Web restart (alongside owner flow, project chat, Mira personal assistant, background jobs, task execution, role isolation and the isolation evidence)',
     runId,
     status: 'running',
     startedAt: nowIso(),
@@ -234,6 +236,12 @@ async function main() {
       chatScreenshotsAfterRestart: 'evidence/chat-restart-*.png',
       taskExecution: 'evidence/task-execution.json',
       taskExecutionScreenshots: 'evidence/exec-*.png',
+      filesAttachments: 'evidence/files-attachments.json',
+      filesAttachmentsAfterRestart: 'evidence/files-attachments-after-restart.json',
+      filesScreenshots: 'evidence/files-*.png',
+      filesDownloads: 'downloads/files',
+      filesDownloadsAfterRestart: 'downloads/files-restart',
+      filesWebRestart: 'evidence/files-web-restart.json',
       stubScript: 'config/stub-script.json',
       miraAssistant: 'evidence/mira-assistant.json',
       miraAssistantAfterRestart: 'evidence/mira-assistant-after-restart.json',
@@ -359,7 +367,7 @@ async function main() {
       imageAttempted = true;
       const buildArgs = ['build', '-f', path.join(runDirs.harness, 'Dockerfile'), '-t', imageTag,
         '--network', 'host',
-        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=5',
+        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=9',
         runDirs.harness];
       const build = runDocker(buildArgs, { timeoutMs: 180000 });
       fs.writeFileSync(path.join(runDirs.logs, 'docker-build.log'), build.stdout + build.stderr);
@@ -379,7 +387,7 @@ async function main() {
       containerAttempted = true;
       const createArgs = [
         'run', '-d', '--name', containerName,
-        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=5',
+        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=9',
         '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--read-only',
         '--publish', `127.0.0.1::${WEB_CONTAINER_PORT}/tcp`,
         '--mount', `type=bind,source=${runDir},target=${VERIFY_DIR}`,
@@ -757,10 +765,12 @@ async function main() {
         try {
           // Wait for the real app to mount the plugin's sidebar entry and workspace navigation.
           await page.waitFor("(() => { const root = document.getElementById('root'); if (!root || root.children.length === 0) return false; const entry = document.querySelector('[data-mira-entry]'); const nav = document.querySelector('.mp-workspaces, .mp-workspace-rail'); const dialog = Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').trim() === '继续'); return Boolean((entry && nav) || dialog); })()", { timeoutMs: 60000, description: 'DSH shell with Mira navigation entry, workspace nav or first-run dialog' });
-          await sleep(800);
+          // The preview notice mounts asynchronously after the shell (and can be slow on a cold container);
+          // wait for it or for the plugin's own first-run setup instead of sampling once after a fixed sleep.
+          await page.waitFor("(() => { const visible = (b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const labels = Array.from(document.querySelectorAll('button')).filter(visible).map((b) => String(b.innerText || '').trim()); return labels.includes('继续') || labels.includes('跳过') || Boolean(document.querySelector('.mp4-studio-veil')); })()", { timeoutMs: 30000, description: 'DSH preview notice or first-run assistant setup to appear' });
           // A fresh profile shows DSH's preview notice; dismiss it with a real click when present.
-          const dialogPresent = await page.evaluate("Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').trim() === '继续')");
-          if (dialogPresent) { await page.clickText('继续'); actions.push('dismiss-preview-notice'); await sleep(500); }
+          const dialogPresent = await page.evaluate("Array.from(document.querySelectorAll('button')).some((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && String(b.innerText || '').trim() === '继续'; })");
+          if (dialogPresent) { await page.clickText('继续'); actions.push('dismiss-preview-notice'); await sleep(800); }
           await page.waitFor("Boolean(document.querySelector('[data-mira-entry]') && document.querySelector('.mp-workspaces, .mp-workspace-rail'))", { timeoutMs: 30000, description: 'Mira sidebar entry and workspace navigation' });
           // The plugin's own first-run assistant setup is a real modal over the shell. It opens asynchronously after the first visit, so wait for it and skip it like a new user can.
           await page.waitFor("Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '跳过' && b.getBoundingClientRect().width > 0)", { timeoutMs: 20000, description: 'plugin first-run assistant setup to open' });
@@ -845,6 +855,7 @@ async function main() {
 
     const ownerShared = { projectId: null, taskId: null, workerIds: {} };
     let previousOwnerView = null;
+    let filesShared = null;
 
     await step('owner-flow', async () => {
       if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('owner-flow', 'Web origin, launch URL or session cookie is missing before owner flow');
@@ -1168,6 +1179,68 @@ async function main() {
         try { saved = readJsonFile(path.join(runDirs.evidence, 'task-execution.json')); } catch {}
         record.evidence.taskExecution = { status: 'failed', evidence: 'evidence/task-execution.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, restarts, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 500) })) ?? [] };
         throw new LaneError('task-execution', `real DSH Web task execution verification failed: ${truncate(String(error?.message ?? error), 900)} (evidence/task-execution.json, evidence/exec-failure.png)`);
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
+
+    await step('files-attachments', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('files-attachments', 'Web origin, launch URL or session cookie is missing');
+      const execution = record.evidence.taskExecution;
+      if (!execution || execution.status !== 'passed' || !execution.projectId || !execution.threadId) throw new LaneError('files-attachments', 'task-execution did not record a project and task id for deliverable verification');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-files'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runFilesBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'files', dshHome: runDirs.dshHome, runDir, projectId: execution.projectId, taskId: execution.threadId });
+        filesShared = result;
+        record.evidence.filesAttachments = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('files-attachments: native composer image+Markdown upload imported and registered, message card shows name/type/size with loaded thumbnail, shared files + task deliverables preview/download from real storage; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'files-attachments.json')); } catch {}
+        record.evidence.filesAttachments = { status: 'failed', evidence: 'evidence/files-attachments.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('files-attachments', 'real Web native attachments / files / deliverables verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/files-attachments.json, evidence/files-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
+
+    await step('files-web-restart', async () => {
+      if (!filesShared) throw new LaneError('files-web-restart', 'files flow did not complete before the full Web restart');
+      try {
+        const evidence = await restartWeb(undefined, 'files-web-restart.json');
+        record.evidence.filesWebRestart = { status: 'passed', ...evidence, evidence: 'evidence/files-web-restart.json' };
+        log('files-web-restart: stopped and relaunched the real DSH Web process for files persistence (generation ' + evidence.generation + ', pid ' + evidence.oldPid + ' -> ' + evidence.newPid + ', same container ' + evidence.sameContainer + '); evidence evidence/files-web-restart.json');
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'files-web-restart.json')); } catch {}
+        record.evidence.filesWebRestart = { status: 'failed', evidence: 'evidence/files-web-restart.json', failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500) };
+        throw new LaneError('files-web-restart', 'full DSH Web restart before files persistence check failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/files-web-restart.json)');
+      }
+    });
+
+    await step('files-attachments-after-restart', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('files-attachments-after-restart', 'restarted Web launch URL or session cookie is missing');
+      if (!filesShared) throw new LaneError('files-attachments-after-restart', 'files flow did not complete before the full Web restart');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-files-after-restart'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runFilesAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'files-restart', dshHome: runDirs.dshHome, runDir, shared: filesShared });
+        record.evidence.filesAttachmentsAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('files-attachments-after-restart: new browser on the restarted Web shows the native attachments, shared files list, task deliverables, previews and downloads; after page refresh the same bytes are still served from the profile; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'files-attachments-after-restart.json')); } catch {}
+        record.evidence.filesAttachmentsAfterRestart = { status: 'failed', evidence: 'evidence/files-attachments-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('files-attachments-after-restart', 'real Web files/deliverables persistence after full Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/files-attachments-after-restart.json, evidence/files-restart-*.png)');
       } finally {
         try { if (page) await page.close(); } catch {}
         try { if (browser) await browser.close(); } catch {}
