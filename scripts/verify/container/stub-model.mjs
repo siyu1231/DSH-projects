@@ -369,6 +369,7 @@ async function streamCompletion(res, model, usage, includeUsage, plan) {
   const send = (payload) => { if (!closed && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`); };
   const pause = async (ms) => { if (!closed) await sleep(ms); };
   const finish = (reason) => {
+    plan.finished = true;
     if (includeUsage) {
       send({ ...base, choices: [{ index: 0, delta: {}, logprobs: null, finish_reason: reason }] });
       send({ ...base, choices: [], usage });
@@ -463,8 +464,10 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
           else if (scenario === 'slow') { plan.slow = true; decision = 'background_slow'; }
           else scenario = 'success';
         }
+        const lastUserMessage = (Array.isArray(body.messages) ? body.messages : []).filter((message) => message?.role === 'user').at(-1);
+        const lastUserText = typeof lastUserMessage?.content === 'string' ? lastUserMessage.content : JSON.stringify(lastUserMessage?.content ?? '');
         log({
-          event: 'chat.completions', requestId, model, stream: body.stream === true, messages: Array.isArray(body.messages) ? body.messages.length : 0,
+          event: 'chat.completions', requestId, startedAt, lastUser: lastUserText.slice(0, 8000), model, stream: body.stream === true, messages: Array.isArray(body.messages) ? body.messages.length : 0,
           roles: (Array.isArray(body.messages) ? body.messages : []).map((message) => message?.role ?? null),
           tools: plan.tools, lastRole: plan.lastRole, decision, ruleId: plan.ruleId ?? null, toolCall: plan.tool ?? null, toolResults: plan.toolResults,
           prompt: plan.prompt,
@@ -479,7 +482,7 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
         log({
           event: 'chat.completions.end', requestId, ruleId: plan.ruleId ?? null, decision,
           roleKind: plan.prompt?.roleKind ?? null, workerThreadId: plan.prompt?.workerThreadId ?? null,
-          durationMs: Date.now() - startedAt,
+          durationMs: Date.now() - startedAt, finishedAt: Date.now(), aborted: body.stream === true && plan.finished !== true,
         });
         return;
       }

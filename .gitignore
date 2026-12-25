@@ -1,3 +1,4 @@
+# Local verification lane runs (ticket #2): fresh profiles, installs, logs and evidence.
 .verify/
 .worktrees/
 node_modules/

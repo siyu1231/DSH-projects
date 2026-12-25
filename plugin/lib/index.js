@@ -79,7 +79,11 @@ export function apply(ctx, config = {}) {
   // Every plugin tool and who may see it. DSH's tools.register has no visibility option, so a project Session masks the
   // ones that are not its role's when it is set up (Mira's Session keeps her own allow-list).
   const pluginTools = []
-  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, debounceMs: config.debounceMs, liveContext: (_project, key) => key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : '', toolPolicy: agent => {
+  // Ticket #8: how long tasks must be quiet before the project assistant gets one digest wake (and the longest one can wait).
+  const positiveMs = value => { const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value; return typeof number === 'number' && Number.isFinite(number) && number >= 0 ? number : undefined }
+  const digestQuietMs = positiveMs(config.digestQuietMs ?? process.env.MIRA_DIGEST_QUIET_MS)
+  const digestMaxMs = positiveMs(config.digestMaxMs ?? process.env.MIRA_DIGEST_MAX_MS)
+  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, digestQuietMs, digestMaxMs, debounceMs: config.debounceMs, liveContext: (_project, key) => key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : '', toolPolicy: agent => {
     try { maskPluginTools(agent, pluginTools) } catch (error) { ctx.logger.warn(`mira-projects: could not hide other roles' tools from ${agent.id}`, error) }
   } })
   const blobs = new FileBlobs(join(root, '_files'), { quotaBytes: config.fileQuotaBytes })
@@ -271,6 +275,17 @@ export function apply(ctx, config = {}) {
     hub?.driver.registerScoped(agent)
   })
 
+  // Ticket #8: a steer's receipt follows the real DSH session: claimed = the step that carries it started, discarded = the
+  // session dropped it from its inbox, so the wake loop gives those words back.
+  ctx.on('agent/inbox/claimed', ({ agent, message }) => {
+    driver.steerClaimed(agent, message)
+    hub?.driver.steerClaimed(agent, message)
+  })
+  ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+    driver.steerDiscarded(agent, message)
+    hub?.driver.steerDiscarded(agent, message)
+  })
+
   // v4 harness (E2E #12): Sessions whose typed words were just passed on to the task's current executor (see below).
   const passedOn = new WeakMap()
   ctx.on('agent/pre-step', (payload, next) => {
@@ -310,8 +325,10 @@ export function apply(ctx, config = {}) {
     // The project conversation is the project assistant's own Session; a task is its executor's.
     const mirror = (attachments = []) => {
       const said = body || '（发了附件）'
-      if (binding.key === COORDINATOR) actions.mirrorNativeChat({ projectId: binding.projectId, text: said, attachments })
-      else actions.mirrorNativeMessage({ projectId: binding.projectId, threadId: binding.key.slice(2), text: said, attachments })
+      if (binding.key === COORDINATOR) { actions.mirrorNativeChat({ projectId: binding.projectId, text: said, attachments }); return }
+      const recorded = actions.mirrorNativeMessage({ projectId: binding.projectId, threadId: binding.key.slice(2), text: said, attachments })
+      // Ticket #8: typed mid-round, DSH steers the task's executor directly; its receipt follows DSH's real inbox claim.
+      if (recorded && agent.status === 'running') driver.trackTypedSteer(agent, message, { projectId: binding.projectId, key: binding.key, messageId: recorded.messageId, seq: recorded.seq })
     }
     if (!carried) {
       try { mirror() } catch (error) { ctx.logger.warn('mira-projects: recording a typed message failed', error) }

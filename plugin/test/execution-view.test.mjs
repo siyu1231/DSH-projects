@@ -34,3 +34,19 @@ test('execution view excludes tool-private meta and masks credential fields', ()
   assert.match(rows[0].code, /notes.md/)
   assert.doesNotMatch(JSON.stringify(rows), /fixture-key|fixture-token|fixture-header|fixture-bearer|fixture-meta/)
 })
+
+test('a task sub-agent shows its owning member and distinguishes running, stopped and persisted states', () => {
+  assert.equal(JSON.stringify(client.agentChildState({ status: 'stopping', running: true })), JSON.stringify({ key: 'stopping', label: '正在停止', detail: '正在停止', tone: 'idle' }))
+  assert.equal(client.agentChildState({ status: 'running', running: true }).label, '运行中')
+  const saved = client.agentChildState({ status: 'not_loaded', running: false })
+  assert.equal(saved.key, 'persisted'); assert.equal(saved.label, '已保存'); assert.doesNotMatch(saved.detail, /已结束/)
+  assert.equal(client.agentChildState({ status: 'idle', running: false }).key, 'ended')
+  assert.equal(client.agentChildOwner({ name: '小陈' }, { assignee: 'w1' }), '小陈')
+  assert.equal(client.agentChildOwner(null, { assignee: 'w1', assigneeName: '编码助手' }), '编码助手')
+})
+
+test('an owner message with a steer receipt renders delivered, processed and discarded wording', () => {
+  assert.equal(client.steerReceiptLabel('delivered'), '已送达执行者')
+  assert.equal(client.steerReceiptLabel('processed'), '已处理')
+  assert.match(client.steerReceiptLabel('discarded'), /重新投递/)
+})
