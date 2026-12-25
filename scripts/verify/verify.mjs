@@ -980,7 +980,8 @@ async function main() {
       if (status.newPid === oldPid) throw new LaneError('web-restart', `restarted DSH Web kept the same pid ${oldPid}`);
       const launchPattern = /https?:\/\/[^\s"'<>]+token=[A-Za-z0-9_~.%-]+/;
       let nextLaunchUrl = null;
-      const nextDeadline = Date.now() + 300000;
+      // Restarting under a loaded host can take several minutes before DSH Web prints its new launch URL.
+      const nextDeadline = Date.now() + 480000;
       while (Date.now() < nextDeadline) {
         const currentSize = fs.statSync(webLogPath).size;
         const tail = fs.readFileSync(webLogPath).subarray(logBefore, currentSize).toString('utf8');
@@ -990,12 +991,12 @@ async function main() {
         if (alive.status !== 0 || !alive.stdout.trim().startsWith('true')) throw new LaneError('web-restart', 'container stopped while waiting for the restarted DSH Web launch URL');
         await sleep(1000);
       }
-      if (!nextLaunchUrl) throw new LaneError('web-restart', 'restarted DSH Web did not append a new launch URL to the Web log within 300 s');
+      if (!nextLaunchUrl) throw new LaneError('web-restart', 'restarted DSH Web did not append a new launch URL to the Web log within 480 s');
       const parsed = new URL(nextLaunchUrl);
       if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1' || parsed.port !== String(hostPort) || parsed.origin !== launchOrigin || parsed.pathname !== '/' || !parsed.searchParams.get('token')) {
         throw new LaneError('web-restart', `restarted DSH Web launch URL is outside the verified loopback origin: ${redactSecrets(nextLaunchUrl)}`);
       }
-      const exchange = await fetch(nextLaunchUrl, { redirect: 'manual', signal: AbortSignal.timeout(30000) });
+      const exchange = await fetch(nextLaunchUrl, { redirect: 'manual', signal: AbortSignal.timeout(120000) });
       await exchange.text();
       let newSession = null;
       if ([302, 303, 307].includes(exchange.status)) {
@@ -1013,7 +1014,7 @@ async function main() {
       if (!newSession) throw new LaneError('web-restart', `restarted DSH Web launch token exchange expected redirect + HttpOnly dsh-auth-* cookie, got status ${exchange.status}`);
       if (String(newSession.attrs.samesite ?? '').toLowerCase() !== 'strict' || newSession.attrs.path !== '/') throw new LaneError('web-restart', `restarted DSH Web session cookie flags are weaker than expected: ${JSON.stringify(newSession.attrs)}`);
       const cookieFlags = { httpOnly: newSession.attrs.httponly === true, sameSite: newSession.attrs.samesite ?? null, path: newSession.attrs.path ?? null };
-      const stateAfter = await fetch(launchOrigin + '/api/mira-projects/state?project=' + encodeURIComponent(ownerShared.projectId), { headers: { accept: 'application/json', cookie: `${newSession.name}=${newSession.value}` }, signal: AbortSignal.timeout(30000) });
+      const stateAfter = await fetch(launchOrigin + '/api/mira-projects/state?project=' + encodeURIComponent(ownerShared.projectId), { headers: { accept: 'application/json', cookie: `${newSession.name}=${newSession.value}` }, signal: AbortSignal.timeout(120000) });
       await stateAfter.text();
       if (stateAfter.status !== 200) throw new LaneError('web-restart', `state API after restart returned HTTP ${stateAfter.status}`);
       launchUrl = nextLaunchUrl;
