@@ -190,6 +190,19 @@ async function clickSourceButton(page, ev, source, verb) {
   await sleep(250)
 }
 
+async function waitSourceButton(page, name, verb, timeoutMs = 15000) {
+  const expected = verb + '同步'
+  const label = verb + '来源：' + name
+  let last = null
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    last = await page.evaluate('(() => { const b = document.querySelector(' + JSON.stringify('dialog.mp-connectors-dialog button[aria-label="' + label + '"]') + '); return b ? String(b.innerText || "") : null })()')
+    if (typeof last === 'string' && last.includes(expected)) return last
+    await sleep(200)
+  }
+  throw new Error('timed out after ' + timeoutMs + 'ms waiting for source button aria-label ' + label + ' to read ' + expected + '; last=' + JSON.stringify(last))
+}
+
 async function waitSourcePanel(page, needle, timeoutMs = 20000) {
   return waitUntil(async () => { const texts = await pageVisibleTexts(page, '.mp4-source-text'); return texts.some((t) => t.includes(needle)) ? texts : null }, timeoutMs, 'read-only source panel shows ' + needle.slice(0, 28), 250)
 }
@@ -265,8 +278,9 @@ export async function runConnectorsBeforeRestart(page, options) {
     // Real UI: Assistant settings -> 邮件与飞书来源 native dialog.
     await openConnectors(page, ev)
     ev.check('assistant settings row opens the existing 邮件与飞书来源 dialog', await connectorsDialogOpen(page), await connectorsDialogOpen(page), true)
-    await waitSection(page, FEISHU.name, ['已暂停', '飞书会话，只读', '已保存 0 条', '开启同步', '开启来源：' + FEISHU.name], 'initial Feishu paused state in dialog')
-    await waitSection(page, MAIL.name, ['已暂停', 'Microsoft 365 邮箱，只读', '已保存 0 条', '开启同步', '开启来源：' + MAIL.name], 'initial mail paused state in dialog')
+    await waitSection(page, FEISHU.name, ['已暂停', '飞书会话，只读', '已保存 0 条', '开启同步'], 'initial Feishu paused state in dialog')
+    await waitSection(page, MAIL.name, ['已暂停', 'Microsoft 365 邮箱，只读', '已保存 0 条', '开启同步'], 'initial mail paused state in dialog')
+    ev.check('paused source buttons carry the existing accessible labels', (await waitSourceButton(page, FEISHU.name, '开启')).includes('开启同步') && (await waitSourceButton(page, MAIL.name, '开启')).includes('开启同步'), '开启来源：飞书验收群 / 开启来源：工作邮箱', 'aria-label 开启来源：<name>')
     ev.check('recent material list is empty initially', (await pageVisibleTexts(page, '.mp-connector-record')).length === 0, (await pageVisibleTexts(page, '.mp-connector-record')).length, 0)
     await ev.shot(page, 'initial')
 
@@ -443,13 +457,13 @@ export async function runConnectorsBeforeRestart(page, options) {
     await ev.shot(page, 'recovered')
 
     // 9. Pause / resume / pause mail through the existing UI buttons; observations are retained and no duplicates appear.
-    const activeBeforePause = activityOf(snap).map((a) => ({ ref: a.ref, title: a.title, name: a.name, preview: a.preview }))
+    const activeBeforePause = activityOf(snap)
     await clickSourceButton(page, ev, MAIL, '暂停')
     const mailPausedSection = await waitSection(page, MAIL.name, ['已暂停', '已保存 1 条', '开启同步', '已暂停，已经保存的资料保留。'], 'mail paused via UI retaining saved records', 20000)
     snap = await waitPersonal(options, 'mail paused with one saved record and Feishu still enabled', 20000, (s) => { const m = connectorById(s, MAIL.id); const f = connectorById(s, FEISHU.id); return m && m.enabled === false && m.state === 'paused' && m.records === 1 && f && f.enabled === true && f.state === 'ready' && f.records === 2 })
     ev.check('pausing mail via UI keeps its observation and last sync, does not affect Feishu', itemBrief(snap, MAIL.id).enabled === false && itemBrief(snap, MAIL.id).state === 'paused' && itemBrief(snap, MAIL.id).records === 1 && typeof itemBrief(snap, MAIL.id).lastSyncAt === 'number' && itemBrief(snap, FEISHU.id).enabled === true && itemBrief(snap, FEISHU.id).state === 'ready' && itemBrief(snap, FEISHU.id).records === 2 && mailPausedSection.includes('已暂停，已经保存的资料保留。'), { mail: itemBrief(snap, MAIL.id), feishu: itemBrief(snap, FEISHU.id) }, { mail: 'paused/1', feishu: 'ready/2' })
     ev.check('pausing records a connector.policy with mail disabled', policyHistory(options, MAIL.id).join(',') === 'true,false' && policyHistory(options, FEISHU.id).join(',') === 'true', { mail: policyHistory(options, MAIL.id), feishu: policyHistory(options, FEISHU.id) }, { mail: [true, false], feishu: [true] })
-    ev.check('activity refs and content are unchanged by pausing mail', JSON.stringify(activityOf(snap)) === JSON.stringify(activeBeforePause), activityOf(snap).map((a) => ({ ref: a.ref, title: a.title })), activeBeforePause.map((a) => ({ ref: a.ref, title: a.title })))
+    ev.check('activity refs and content are unchanged by pausing mail', JSON.stringify(activityOf(snap)) === JSON.stringify(activeBeforePause), activityOf(snap).map((a) => ({ ref: a.ref, title: a.title, name: a.name, preview: a.preview, happenedAt: a.happenedAt, receivedAt: a.receivedAt })), activeBeforePause.map((a) => ({ ref: a.ref, title: a.title, name: a.name, preview: a.preview, happenedAt: a.happenedAt, receivedAt: a.receivedAt })))
     ev.check('record events unchanged by pause', recordCounts(options)['mail-verify|mail_verify_visit_2|active'] === 1 && recordEvents(options).length === 5, { total: recordEvents(options).length, counts: recordCounts(options) }, { total: 5 })
 
     const mockBeforeResume = readMockRequests(options).length
