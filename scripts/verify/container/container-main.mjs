@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startStub, STUB_MODEL_ID } from './stub-model.mjs';
+import { startMockGitlab, MOCK_GITLAB_PORT } from './mock-gitlab.mjs';
 import { REQUIRED_CONTAINER_ENV, STUB_PORT, VERIFY_DIR, WEB_CONTAINER_PORT, inContainerProblems } from '../lib/safety.mjs';
 
 const logsDir = path.join(VERIFY_DIR, 'logs');
@@ -51,6 +52,9 @@ try {
   fs.mkdirSync(controlDir, { recursive: true });
   const stub = await startStub({ port: STUB_PORT, host: '127.0.0.1', logPath: path.join(logsDir, 'model-stub.log'), controlPath: path.join(controlDir, 'stub-scenario.json'), scriptPath: path.join(VERIFY_DIR, 'config', 'stub-script.json') });
   log(`model stub listening on 127.0.0.1:${stub.port} model=${STUB_MODEL_ID}`);
+  // Ticket #13: local deterministic GitLab stub; only loopback inside this run's container.
+  const mockGitlab = await startMockGitlab({ root: path.join(VERIFY_DIR, 'mock-gitlab'), token: process.env.GITLAB_TOKEN });
+  log(`mock GitLab listening on 127.0.0.1:${mockGitlab.port} (expected ${MOCK_GITLAB_PORT}, local deterministic stub)`);
 
   // The host writes runtime.json only after it has inspected the container,
   // finished npm install and dumped the composed config.
@@ -114,6 +118,7 @@ try {
       // A supervised restart owns this exit; the watcher below starts the next generation.
       if (stopping || restarting) return;
       try { await stub.close(); } catch {}
+      try { await mockGitlab.close(); } catch {}
       webLog.end(() => process.exit(code ?? 1));
     });
     return child;
@@ -165,8 +170,9 @@ try {
   const stop = (signal) => {
     if (stopping) return;
     stopping = true;
-    log(`received ${signal}; stopping DSH and model stub`);
+    log(`received ${signal}; stopping DSH, model stub and mock GitLab`);
     try { current?.kill('SIGTERM'); } catch {}
+    try { mockGitlab.close(); } catch {}
     setTimeout(() => { try { current?.kill('SIGKILL'); } catch {} process.exit(0); }, 8000).unref();
   };
   process.on('SIGTERM', () => stop('SIGTERM'));

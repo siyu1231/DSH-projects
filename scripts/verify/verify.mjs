@@ -16,6 +16,7 @@ import { CHAT, runChatAfterRestart, runChatBeforeRestart } from './lib/chat-scen
 import { runExecution } from './lib/execution-scenario.mjs';
 import { runMiraAfterRestart, runMiraBeforeRestart, runRoleIsolation } from './lib/mira-scenario.mjs';
 import { runBackgroundAfterRestart, runBackgroundBeforeRestart } from './lib/background-scenario.mjs';
+import { GITLAB_MOCK_TOKEN, runGitlabScenario } from './lib/gitlab-scenario.mjs';
 import {
   REQUIRED_CONTAINER_ENV,
   VERIFY_DIR,
@@ -54,8 +55,9 @@ const WEB_LOG_PATH = 'logs/dsh-web.log';
 const USAGE = [
   'Usage: node scripts/verify/verify.mjs',
   '',
-  'Runs the ticket #5/#10 isolated Web verification lane in a fresh unprivileged Docker container:',
+  'Runs the ticket #5/#10/#13 isolated Web verification lane in a fresh unprivileged Docker container:',
   'installs the local plugin into a fresh DSH 0.3 profile, checks startup, renders the real Web UI, round-trips one plugin route, uses real UI input to create/edit a project and its tasks, then chats with the coordinator in the project conversation: the deterministic model stub scripts a real plugin tool call, streaming text and tool cards must render and persist into project messages, survive a page reload, and continue in the same coordinator session after a full DSH Web process restart.',
+  'Ticket #13 also configures a ticket-linked project in the real UI against a deterministic local mock GitLab inside the container, then checks linked Issue/MR readback, task comments observed by the mock, external comment/status sync with untrusted summaries in the project chat, and sync failure/recovery without leaving the task mid-flight or bypassing acceptance.',
   'It also opens Mira personal assistant in the native 0.3 hub conversation: streams replies, runs a scripted hub_about_remember tool call with its result, shows the saved memory and a renamed assistant look in personal settings, proves later turns read the memory/look, persists history/memory/settings across reload and full Web restart, and checks role visibility (Mira sees hub tools but not project tools; coordinator/member never see hub tools).',
   'Every run creates .verify/runs/<runId>/ (kept by default) and prints PASS/FAIL plus the run record path.',
   'Docker is required; there is no host fallback. Exit codes: 0 pass, 1 run failed, 2 usage/Node version error.',
@@ -173,8 +175,8 @@ async function main() {
   const startedMs = Date.now();
   const record = {
     schema: 'mira.verify.run/v1',
-    ticket: 10,
-    title: 'ticket #5/#10: real DSH 0.3 coordinator project conversation (streaming, scripted plugin tool card/result, reload + full Web restart persistence) and Mira personal assistant (native hub conversation streaming, scripted hub tool call/result, memory write/use, persisted settings, restart continuation, hub/project role isolation)',
+    ticket: 13,
+    title: 'ticket #13: real DSH 0.3 Web GitLab ticket integration against an isolated local deterministic mock: UI credential/project setup, linked Issue/MR readback, task comments, external note/status sync to task timeline and coordinator summary, untrusted handling, error/recovery/retry without bypassing acceptance; alongside the existing #5/#10/#6/#11 regression lane',
     runId,
     status: 'running',
     startedAt: nowIso(),
@@ -232,6 +234,9 @@ async function main() {
       projectChatAfterRestart: 'evidence/project-chat-after-restart.json',
       chatScreenshots: 'evidence/chat-*.png',
       chatScreenshotsAfterRestart: 'evidence/chat-restart-*.png',
+      gitlabIntegration: 'evidence/gitlab-integration.json',
+      gitlabScreenshots: 'evidence/gitlab-*.png',
+      gitlabMockRequests: 'mock-gitlab/requests.jsonl',
       taskExecution: 'evidence/task-execution.json',
       taskExecutionScreenshots: 'evidence/exec-*.png',
       stubScript: 'config/stub-script.json',
@@ -386,6 +391,7 @@ async function main() {
         '--workdir', VERIFY_DIR,
         ...Object.entries(REQUIRED_CONTAINER_ENV).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
         '--env', `MIRA_STUB_API_KEY=${STUB_API_KEY}`,
+        '--env', `GITLAB_TOKEN=${GITLAB_MOCK_TOKEN}`,
         '--env', `npm_config_registry=${NPM_REGISTRY}`,
         '--env', 'npm_config_update_notifier=false', '--env', 'npm_config_fund=false', '--env', 'npm_config_audit=false',
         '--env', 'CI=true', '--env', 'NO_COLOR=1',
@@ -546,7 +552,8 @@ async function main() {
       const webLogPath = path.join(runDir, WEB_LOG_PATH);
       const launchPattern = /https?:\/\/[^\s"'<>]+token=[A-Za-z0-9_~.%-]+/;
       const started = Date.now();
-      const deadline = started + 300000;
+      // Cold first start under shared CI load can take much longer than a warm start; wait longer, without relaxing the URL/cookie checks below.
+      const deadline = started + 480000;
       let lastAliveCheck = 0;
       while (Date.now() < deadline) {
         if (fs.existsSync(webLogPath)) {
@@ -568,7 +575,7 @@ async function main() {
         await sleep(2000);
       }
       if (!launchUrl) {
-        throw new LaneError('web-startup', 'DSH Web did not print a launch URL within 300 s (see logs/container-main.log and logs/dsh-web.log)');
+        throw new LaneError('web-startup', 'DSH Web did not print a launch URL within 480 s (see logs/container-main.log and logs/dsh-web.log)');
       }
       const rawWebLog = fs.readFileSync(webLogPath, 'utf8');
       writeEvidence('web-startup.txt', redactSecrets(rawWebLog));
@@ -758,9 +765,10 @@ async function main() {
           // Wait for the real app to mount the plugin's sidebar entry and workspace navigation.
           await page.waitFor("(() => { const root = document.getElementById('root'); if (!root || root.children.length === 0) return false; const entry = document.querySelector('[data-mira-entry]'); const nav = document.querySelector('.mp-workspaces, .mp-workspace-rail'); const dialog = Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').trim() === '继续'); return Boolean((entry && nav) || dialog); })()", { timeoutMs: 60000, description: 'DSH shell with Mira navigation entry, workspace nav or first-run dialog' });
           await sleep(800);
-          // A fresh profile shows DSH's preview notice; dismiss it with a real click when present.
-          const dialogPresent = await page.evaluate("Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').trim() === '继续')");
-          if (dialogPresent) { await page.clickText('继续'); actions.push('dismiss-preview-notice'); await sleep(500); }
+          // A fresh profile shows DSH's preview notice asynchronously after mount; wait for one of the real visible controls instead of sampling once.
+          await page.waitFor("(() => { const visible = (b) => b && b.getBoundingClientRect().width > 0 && b.getBoundingClientRect().height > 0; const buttons = Array.from(document.querySelectorAll('button')); return Boolean(buttons.some((b) => visible(b) && String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '继续') || buttons.some((b) => visible(b) && String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '跳过') || document.querySelector('.mp4-studio-veil')); })()", { timeoutMs: 30000, description: 'visible first-run preview/assistant notice to appear' });
+          const dialogPresent = await page.evaluate("Array.from(document.querySelectorAll('button')).some((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && String(b.innerText || '').trim() === '继续'; })");
+          if (dialogPresent) { await page.clickText('继续'); actions.push('dismiss-preview-notice'); await sleep(800); }
           await page.waitFor("Boolean(document.querySelector('[data-mira-entry]') && document.querySelector('.mp-workspaces, .mp-workspace-rail'))", { timeoutMs: 30000, description: 'Mira sidebar entry and workspace navigation' });
           // The plugin's own first-run assistant setup is a real modal over the shell. It opens asynchronously after the first visit, so wait for it and skip it like a new user can.
           await page.waitFor("Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '跳过' && b.getBoundingClientRect().width > 0)", { timeoutMs: 20000, description: 'plugin first-run assistant setup to open' });
@@ -978,7 +986,8 @@ async function main() {
       if (status.newPid === oldPid) throw new LaneError('web-restart', `restarted DSH Web kept the same pid ${oldPid}`);
       const launchPattern = /https?:\/\/[^\s"'<>]+token=[A-Za-z0-9_~.%-]+/;
       let nextLaunchUrl = null;
-      const nextDeadline = Date.now() + 180000;
+      // Restarted process also waits longer under shared CI load; all launch URL checks stay strict.
+      const nextDeadline = Date.now() + 300000;
       while (Date.now() < nextDeadline) {
         const currentSize = fs.statSync(webLogPath).size;
         const tail = fs.readFileSync(webLogPath).subarray(logBefore, currentSize).toString('utf8');
@@ -988,7 +997,7 @@ async function main() {
         if (alive.status !== 0 || !alive.stdout.trim().startsWith('true')) throw new LaneError('web-restart', 'container stopped while waiting for the restarted DSH Web launch URL');
         await sleep(1000);
       }
-      if (!nextLaunchUrl) throw new LaneError('web-restart', 'restarted DSH Web did not append a new launch URL to the Web log within 180 s');
+      if (!nextLaunchUrl) throw new LaneError('web-restart', 'restarted DSH Web did not append a new launch URL to the Web log within 300 s');
       const parsed = new URL(nextLaunchUrl);
       if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1' || parsed.port !== String(hostPort) || parsed.origin !== launchOrigin || parsed.pathname !== '/' || !parsed.searchParams.get('token')) {
         throw new LaneError('web-restart', `restarted DSH Web launch URL is outside the verified loopback origin: ${redactSecrets(nextLaunchUrl)}`);

@@ -1092,12 +1092,16 @@ window.__ModuleLoader__.load({
 					h("span", { className: "mp-mono mp-hint" }, c.mode === "continuable" ? "可续" : c.mode === "one-shot" ? "一次性" : c.mode))));
 		}
 
+		const GITLAB_STATE_LABEL = { opened: "打开", closed: "已关闭", merged: "已合并", locked: "已锁定" };
+
 		/** Task details the product keeps on the task page: status, checklist, handoff, accept. Folded under the original message. */
 		function TaskDetails({ project, thread }) {
 			const [open, setOpen] = useState(() => thread.state === "review_ready");
 			const [actionError, setActionError] = useState(null);
 			const [acting, setActing] = useState(false);
-			const run = async (op, body) => { setActing(true); setActionError(null); try { await act(op, body); } catch (error) { setActionError(error.message); } finally { setActing(false); } };
+			const [commentText, setCommentText] = useState("");
+			const [issueIid, setIssueIid] = useState("");
+			const run = async (op, body) => { setActing(true); setActionError(null); try { await act(op, body); return true; } catch (error) { setActionError(error.message); return false; } finally { setActing(false); } };
 			const turn = thread.lastTurn;
 			const assignee = project.members.find((m) => m.id === thread.assignee) || { kind: "assistant", id: thread.assignee, name: thread.assigneeName };
 			const done = thread.checklist.filter((c) => c.done).length;
@@ -1115,6 +1119,22 @@ window.__ModuleLoader__.load({
 					project.gitlab ? h("div", { className: "mp-notice", style: { overflowWrap: "anywhere" } },
 						h("b", null, ({ publishing: "正在创建或更新 MR", ready: "MR 已就绪", publish_error: "MR 发布失败", merging: "正在合并已验收的提交", merge_error: "MR 合并失败，线程保持待验收", merged: "MR 已合并", closing: "正在关闭 MR", closed: "MR 已关闭", cancelled: "MR 发布已取消", close_error: "MR 关闭失败" })[thread.gitlab?.status] || "交付后自动创建 MR"),
 						thread.gitlab?.url ? h("div", null, h("a", { href: thread.gitlab.url, target: "_blank", rel: "noopener" }, "打开 GitLab MR"), thread.gitlab.sha ? `，${thread.gitlab.sha.slice(0, 8)}` : "") : null,
+						thread.gitlab?.remote ? h("div", { "data-gitlab-remote": thread.gitlab.remote.state || "", }, `GitLab 上 MR：${GITLAB_STATE_LABEL[thread.gitlab.remote.state] || thread.gitlab.remote.state || "未知"}，提交 ${thread.gitlab.remote.sha ? thread.gitlab.remote.sha.slice(0, 8) : "无"}（不等于验收状态）`) : null,
+						thread.gitlab?.issue
+							? h("div", { "data-gitlab-issue": thread.gitlab.issue.iid, "data-gitlab-issue-state": thread.gitlab.issue.state || "" },
+								`Issue #${thread.gitlab.issue.iid}「${thread.gitlab.issue.title}」· ${GITLAB_STATE_LABEL[thread.gitlab.issue.state] || thread.gitlab.issue.state}`,
+								thread.gitlab.issue.labels?.length ? ` · 标签：${thread.gitlab.issue.labels.join("、")}` : "", " ",
+								thread.gitlab.issue.webUrl ? h("a", { href: thread.gitlab.issue.webUrl, target: "_blank", rel: "noopener" }, "打开 Issue") : null)
+							: h("div", { style: { display: "flex", gap: "6px", alignItems: "center" } },
+								h("input", { "data-gitlab-issue-input": "", value: issueIid, onChange: (e) => setIssueIid(e.target.value), placeholder: "关联 Issue，例如 #13", "aria-label": "GitLab Issue 编号" }),
+								h(Btn, { "data-gitlab-issue-link": "", disabled: acting || !issueIid.trim(), onClick: () => run("linkIssue", { projectId: project.id, threadId: thread.id, iid: issueIid }) }, "关联 Issue")),
+						thread.gitlab?.sync?.error ? h("div", { className: "mp-error", "data-gitlab-sync-error": "" }, `GitLab 同步失败：${thread.gitlab.sync.error}`) : null,
+						h("div", { style: { display: "flex", gap: "6px", marginTop: "4px" } },
+							h(Btn, { "data-gitlab-sync": "", disabled: acting, onClick: () => run("syncGitlab", { projectId: project.id, threadId: thread.id }) }, thread.gitlab?.sync?.error ? "重试同步" : "同步 GitLab")),
+						thread.gitlab?.issue || thread.gitlab?.iid ? h("div", { style: { marginTop: "6px" } },
+							h("div", { className: "mp-k" }, "GitLab 评论"),
+							h("textarea", { "data-gitlab-comment-input": "", rows: 2, value: commentText, onChange: (e) => setCommentText(e.target.value), placeholder: "在 GitLab 上评论这个 Issue 或 MR", "aria-label": "GitLab 评论" }),
+							h(Btn, { "data-gitlab-comment-send": "", disabled: acting || !commentText.trim(), onClick: async () => { if (await run("commentThread", { projectId: project.id, threadId: thread.id, text: commentText })) setCommentText(""); } }, "发表 GitLab 评论")) : null,
 						thread.gitlab?.error ? h("div", { className: "mp-error" }, thread.gitlab.error) : null,
 						thread.gitlab?.status === "publish_error" ? h(Btn, { disabled: acting, onClick: () => run("publishThread", { projectId: project.id, threadId: thread.id }) }, "重试发布 MR") : null) : null,
 					h(HandoffCard, { thread }),
@@ -4423,6 +4443,8 @@ window.__ModuleLoader__.load({
 			return h("div", { className: "mp4-tabpane" },
 				h("h3", { className: "mp4-tab-title" }, thread.title),
 				h(TaskSummary, { project, thread, inTask: owner.t.sessionId === sessionId }),
+				// The right-dock task page is what the current workspace shows; keep the GitLab controls reachable there too.
+				h(TaskDetails, { project, thread }),
 				owner.t.sessionId !== sessionId ? h("button", { type: "button", className: "mp4-link-btn", onClick: () => openTask(project.id, thread) }, "回到这个任务的对话 ›") : null,
 				h("button", { type: "button", className: "mp4-link-btn", onClick: () => openProject(project.id) }, `回到「${project.name}」的对话 ›`));
 		}
