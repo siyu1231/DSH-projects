@@ -2058,6 +2058,7 @@ window.__ModuleLoader__.load({
 			if (t.state === "review_ready") return ["待验收", "wait"];
 			if (t.state === "blocked") return [t.experience?.reason || "等你", "wait"];
 			if (t.state === "failed") return ["失败", "fail"];
+			if (isOutside(t) && t.lastTurn?.failed) return ["失败", "fail"];
 			if (t.experience?.execution?.phase === "queued") return ["排队中", "run"];
 			return ["进行中", "run"];
 		}
@@ -2077,6 +2078,7 @@ window.__ModuleLoader__.load({
 			if (t.state === "review_ready") return "review";
 			if (t.state === "blocked") return "decision";
 			if (t.state === "failed") return "failed";
+			if (isOutside(t) && t.lastTurn?.failed) return "failed";
 			if (t.experience?.execution?.phase === "queued") return "queued";
 			return "working";
 		}
@@ -2960,7 +2962,7 @@ window.__ModuleLoader__.load({
 			if (thread.state === "review_ready") return ["已交付，待验收", files.length ? `${when} 交付了 ${files.length} 个文件` : `${when} 交付`];
 			// The head already says it waits on the owner; the detail says what about, not the same words again.
 			if (thread.state === "blocked") return ["待拍板", [exp.reason, summary.progress, summary.next].find(x => x && !/^等你(拍板|回答)/.test(x)) || ""];
-			if (thread.state === "failed") return ["执行失败", summary.next || ""];
+			if (thread.state === "failed" || (isOutside(thread) && thread.lastTurn?.failed)) return ["执行失败", summary.next || ""];
 			return [taskPill(thread)[0], (exp.execution?.active ? exp.execution.label : summary.next) || ""];
 		}
 

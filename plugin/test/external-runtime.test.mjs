@@ -142,6 +142,7 @@ for (const provider of ['claude', 'codex']) {
     assert.equal(view.runtime.externalSessionId, nativeId)
     assert.equal(view.runtime.takeoverCommand, binding.takeoverCommand)
     assert.equal(view.timeline.some(row => row.text?.startsWith('外部执行：')), true)
+    assert.equal(view.timeline.some(row => row.text === '执行输出：最终回答'), true, 'the final words of the turn are shown in the task timeline')
 
     const replay = new ProjectStore(join(root, 'data'), { warn() {} })
     replay.load()

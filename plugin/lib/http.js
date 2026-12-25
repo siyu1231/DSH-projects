@@ -218,15 +218,30 @@ function eventLine(project, thread, event) {
     case 'turn.failed':
       if (event.key !== workerKey(thread.id)) return undefined
       // E2E #17: an outside runner that is installed but not signed in fails with its own raw error; say what to do next.
-      if (thread.runner === 'claude' || thread.runner === 'codex') {
-        const name = thread.runner === 'claude' ? 'Claude Code' : 'Codex'
+      // The task's explicit pick, or the runner its bound session really runs on (a member's own runtimeSelection need not write thread.runner).
+      const runner = thread.runner ?? project.sessions.get(workerKey(thread.id))?.runtime
+      if (runner === 'claude' || runner === 'codex') {
+        const name = runner === 'claude' ? 'Claude Code' : 'Codex'
         // A sign-in failure already says the way out (external-runtime.js signInError); anything else gets one.
         const error = String(event.error ?? '未知错误').replace(/[。.]\s*$/, '')
         return { text: `${name} 这一轮没跑起来：${error}。${/换回/.test(error) ? '' : '可以在「执行」里换回 DeepSeek Harness。'}`, tone: 'error' }
       }
       return { text: `这一轮没跑起来：${event.error ?? '未知错误'}`, tone: 'error' }
     case 'runtime.event': {
-      if (event.key !== workerKey(thread.id) || event.kind !== 'tool') return undefined
+      if (event.key !== workerKey(thread.id)) return undefined
+      // Ticket #14: an outside runner's final words (its last stream-json result / Codex agent message) are a visible row
+      // unless the same words were already posted into the task as the runner's message.
+      if (event.kind === 'result') {
+        const output = String(event.text ?? '').trim()
+        if (!output) return undefined
+        const mirrored = thread.messageIds.some(id => {
+          const m = project.messages.get(id)
+          return m?.author?.kind === 'assistant' && String(m.text ?? '').trim() === output
+        })
+        if (mirrored) return undefined
+        return { text: `执行输出：${output.length > 400 ? `${output.slice(0, 400)}…` : output}`, tone: 'neutral' }
+      }
+      if (event.kind !== 'tool') return undefined
       let label = event.text
       try {
         const value = JSON.parse(event.text)
