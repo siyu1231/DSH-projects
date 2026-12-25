@@ -73,6 +73,7 @@ export function ruleMatches(match, context) {
   if (match.toolsExclude !== undefined && !list(match.toolsExclude).every((name) => !context.tools.includes(name))) return false;
   if (match.lastUserIncludes !== undefined && !everyIncluded(context.lastUser, match.lastUserIncludes)) return false;
   if (match.lastUserExcludes !== undefined && !noneIncluded(context.lastUser, match.lastUserExcludes)) return false;
+  if (match.wakeReason !== undefined && !list(match.wakeReason).includes(context.wakeReason)) return false;
   if (match.toolResultIncludes !== undefined && !everyIncluded(context.toolTextAfterUser, match.toolResultIncludes)) return false;
   if (match.toolResultExcludes !== undefined && !noneIncluded(context.toolTextAfterUser, match.toolResultExcludes)) return false;
   if (match.calledTools !== undefined && !list(match.calledTools).every((name) => context.calledToolsAfterUser.includes(name))) return false;
@@ -117,6 +118,8 @@ export function planWithScript(body, script) {
       lastUserSnippet: context.lastUser.slice(0, 240),
       lastUserTail: context.lastUser.slice(-300),
       lastUserLength: context.lastUser.length,
+      // Ticket #8: full joined wake/steer text for evidence; DSH 0.3 may append user-role reminders after it.
+      lastUserFull: context.lastUser.slice(0, 8000),
       chatTrigger: false,
     },
   };
