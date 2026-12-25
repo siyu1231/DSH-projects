@@ -273,6 +273,14 @@ export class ProjectStore {
     return [...project.decisions.values()].filter(d => d.chosen === null && !d.withdrawn && (threadId === undefined || d.threadId === threadId))
   }
 
+  /** Ticket #8: a settled cursor proves the steered words that were handed in before it were taken up. */
+  markSteers(project, key, cursor, at) {
+    if (project.steers === undefined || !Number.isSafeInteger(cursor) || cursor <= 0) return
+    for (const [id, receipt] of project.steers) {
+      if ((receipt.state === 'delivered' || receipt.state === 'discarded') && receipt.key === key && receipt.seq <= cursor) project.steers.set(id, { ...receipt, state: 'processed', at })
+    }
+  }
+
   // ---------------------------------------------------------------- projection
 
   apply(event) {
@@ -312,6 +320,8 @@ export class ProjectStore {
         sessions: new Map(),
         cursors: new Map(),
         turns: new Map(),
+        // Ticket #8: owner messages handed into a running turn, messageId → { state, at, key, seq, sessionId }.
+        steers: new Map(),
         // Ticket #6: the woken turn a session is in the middle of (key → { key, sessionId, through, at, replied }), persisted so a restart can adopt or resume it.
         inflight: new Map(),
         activity: new Map(),
@@ -791,6 +801,16 @@ export class ProjectStore {
       case 'inbox.acked': {
         const current = project.cursors.get(event.key) ?? 0
         project.cursors.set(event.key, Math.max(current, event.cursor))
+        this.markSteers(project, event.key, event.cursor, event.at)
+        break
+      }
+      case 'steer.delivered':
+      case 'steer.processed':
+      case 'steer.discarded': {
+        // Ticket #8: a steer's receipt. delivered = handed to the running session, processed = DSH claimed the step
+        // that carried it, discarded = DSH dropped it from the inbox (it is given back to the wake loop).
+        const receipt = project.steers.get(event.messageId) ?? {}
+        project.steers.set(event.messageId, { ...receipt, state: event.type.slice(6), at: event.at, key: event.key, seq: event.seq, sessionId: event.sessionId })
         break
       }
       case 'tool.called': {
@@ -822,6 +842,7 @@ export class ProjectStore {
         // One event both acknowledges what the answered turn saw and closes it: a crash can no longer leave items acked with no ending.
         if (Number.isSafeInteger(event.cursor) && event.cursor > 0) {
           project.cursors.set(event.key, Math.max(project.cursors.get(event.key) ?? 0, event.cursor))
+          this.markSteers(project, event.key, event.cursor, event.at)
         }
         project.inflight.delete(event.key)
         break

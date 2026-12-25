@@ -105,9 +105,12 @@ try {
   };
   let current = null;
   let restarting = false;
+  // Ticket #8: host-selected, whitelisted runtime knobs carried across supervised restarts.
+  const webEnv = {};
+  const ENV_ALLOW = { MIRA_DIGEST_QUIET_MS: /^\d+$/, MIRA_DIGEST_MAX_MS: /^\d+$/ };
   const spawnWeb = (gen) => {
     log(`starting DSH Web generation=${gen}: node ${args.join(' ')}`);
-    const child = spawn(process.execPath, args, { cwd: VERIFY_DIR, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, args, { cwd: VERIFY_DIR, env: { ...process.env, ...webEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
     current = child;
     log(`DSH Web generation=${gen} spawned pid=${child.pid}`);
     child.stdout.on('data', (chunk) => { webLog.write(chunk); process.stdout.write(chunk); });
@@ -140,6 +143,12 @@ try {
     const gen = Number(request.generation);
     if (!Number.isInteger(gen) || gen <= handled) return;
     handled = gen;
+    if (request.env && typeof request.env === 'object') {
+      for (const [key, value] of Object.entries(ENV_ALLOW)) {
+        if (typeof request.env[key] === 'string' && value.test(request.env[key])) webEnv[key] = request.env[key];
+      }
+      log(`restart env overrides: ${JSON.stringify(webEnv)}`);
+    }
     restarting = true;
     const old = current;
     const oldPid = old?.pid ?? null;
