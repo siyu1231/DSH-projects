@@ -2268,12 +2268,32 @@ window.__ModuleLoader__.load({
 		 * Open a project the DSH way: the project conversation is the project assistant's own Session (made on first open),
 		 * with the project's tabs on the right. Falls back to the plugin's project page.
 		 */
+		/** The server can create a Session before its added frame reaches the native browser list; openSession then rejects that id as unknown. Wait for the list (refreshing if needed), never hide a real error for a listed Session. */
+		async function openNativeSession(workspace, sessions, sessionId) {
+			const signal = workspace?.lifetime?.signal;
+			const stopped = () => signal?.reason ?? new Error('opening the native session was cancelled');
+			let unknown;
+			for (let attempt = 0; attempt < 200; attempt++) {
+				if (signal?.aborted) throw unknown ?? stopped();
+				try { workspace.openSession(sessionId); return; }
+				catch (error) {
+					if (error?.message !== `sessions.retain: unknown session ${sessionId}` || sessions?.list?.getSnapshot?.()?.byId?.[sessionId]) throw error;
+					unknown = error;
+					if (signal?.aborted) throw stopped();
+					if (attempt % 4 === 0) await sessions?.refresh?.();
+					if (signal?.aborted) throw stopped();
+					await new Promise(resolve => setTimeout(resolve, 25));
+				}
+			}
+			throw unknown;
+		}
+
 		async function openProject(projectId) {
 			writePref("project", projectId);
 			if (shell.workspace) {
 				try {
 					const { sessionId } = await act("openChat", { projectId });
-					shell.workspace.openSession(sessionId);
+					await openNativeSession(shell.workspace, shell.sessions, sessionId);
 					revealTabs(sessionId, [PROJECT_TASKS_KIND]);
 					return sessionId;
 				} catch (_e) { /* fall through to the project page */ }
@@ -2334,14 +2354,14 @@ window.__ModuleLoader__.load({
 			if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => done("已复制"), select); else select();
 		}
 		/** Open a task the DSH way: its bound Session, with the plugin's tabs on the right. Falls back to the project. */
-		function openTask(projectId, thread) {
+		async function openTask(projectId, thread) {
 			if (projectId) writePref("project", projectId);
 			// E2E #27: a task handed to Claude Code or Codex keeps the DSH conversation it had. Opening the task stays in that
 			// conversation (its panel shows the progress, its composer passes words on) instead of the plugin's older page.
 			const sessionId = thread && (isOutside(thread) ? thread.dshSessionId : thread.sessionId);
 			if (sessionId && shell.workspace) {
 				try {
-					shell.workspace.openSession(sessionId);
+					await openNativeSession(shell.workspace, shell.sessions, sessionId);
 					revealTabs(sessionId, thread.state === "review_ready" ? [TASK_TAB_KIND, CHANGES_TAB_KIND] : [TASK_TAB_KIND]);
 					return;
 				} catch (_e) { /* fall through to the project page */ }
@@ -3991,7 +4011,7 @@ window.__ModuleLoader__.load({
 					// While the chat opens the owner may have picked another panel (Projects, say); never steal that choice.
 					const panel = shell.layout?.panelInfo?.getSnapshot?.()?.activePanelId;
 					if ((panel && panel !== HOME_ID) || readRoute() || isIndexRoute()) return sessionId;
-					shell.workspace.openSession(sessionId);
+					await openNativeSession(shell.workspace, shell.sessions, sessionId);
 					if (!(options && options.keep)) revealTabs(sessionId, [MIRA_TABS[0].kind]);
 					miraFellBackAt = 0;
 					// A stale fallback address would bring the page back on reload: drop it (a source link keeps it).
@@ -6662,6 +6682,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelInfo = modelInfo; exports.modelDefaultSelection = modelDefaultSelection; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.agentChildState = agentChildState; exports.agentChildOwner = agentChildOwner; exports.steerReceiptLabel = steerReceiptLabel;
+		exports.openNativeSession = openNativeSession;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;
