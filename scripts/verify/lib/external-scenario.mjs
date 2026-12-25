@@ -419,7 +419,8 @@ export async function runExternalRunners(page, options) {
   }, timeoutMs, description);
 
   const rowText = (card, kind, text) => (card.timeline || []).some((r) => r.kind === kind && String(r.text || '') === text);
-  const eventRow = (card, includes) => (card.timeline || []).find((r) => r.kind === 'event' && String(r.text || '').includes(includes)) || null;
+  // A card keeps every failed turn, so the same prefix can appear more than once; checks about the latest turn read the last row.
+  const eventRow = (card, includes) => (card.timeline || []).filter((r) => r.kind === 'event' && String(r.text || '').includes(includes)).at(-1) || null;
   const assistantRow = (card, text) => (card.timeline || []).find((r) => r.kind === 'message' && r.author && r.author.kind === 'assistant' && String(r.text || '') === text) || null;
   const humanRow = (card, text) => (card.timeline || []).find((r) => r.kind === 'message' && r.author && r.author.kind === 'human' && String(r.text || '') === text) || null;
   const idleAfter = (card) => card.status !== 'running' && card.lastTurn && card.lastTurn.failed === false;
