@@ -68,10 +68,13 @@ function memberName(project, author) {
 
 function message(project, id) {
   const m = project.messages.get(id)
+  const receipt = project.steers?.get(m.id)
   return {
     id: m.id, seq: m.seq, at: m.at, threadId: m.threadId, trust: m.trust, text: m.text, native: m.native === true,
     author: { ...m.author, name: m.via === 'personal' ? PERSONAL_NAME : memberName(project, m.author) },
     mentions: m.mentions, card: m.card ?? null, reactions: m.reactions,
+    // Ticket #8: only owner words handed into a running turn carry a receipt (delivered / processed / discarded).
+    ...(receipt ? { receipt: { state: receipt.state, at: receipt.at, key: receipt.key } } : {}),
     ...(m.about ? { about: m.about, aboutTitle: m.aboutTitle } : {}),
     ...(m.handoff ? { handoff: { id: m.handoff.id, sourceRef: m.handoff.sourceRef, sourceMessageId: m.handoff.sourceMessageId, ...(m.handoff.note ? { note: m.handoff.note } : {}) } } : {}),
     attachments: m.attachments.map(item => {

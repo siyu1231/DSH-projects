@@ -599,7 +599,7 @@ export class Actions {
       author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions: [], to: [], native: true, digest: true,
       ...(attachments.length ? { attachments } : {}),
     }, 'message')
-    return { messageId: event.messageId }
+    return { messageId: event.messageId, seq: event.seq }
   }
 
   /**
