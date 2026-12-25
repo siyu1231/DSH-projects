@@ -1151,6 +1151,33 @@ async function main() {
       }
     });
 
+    await step('gitlab-integration', async () => {
+      if (!launchUrl || !sessionCookieHeader) throw new LaneError('gitlab-integration', 'restarted Web launch URL or session cookie is missing');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-gitlab'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runGitlabScenario(page, {
+          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'gitlab',
+          stubLogPath: path.join(runDirs.logs, 'model-stub.log'),
+          scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
+        });
+        record.evidence.gitlabIntegration = { status: 'passed', ...result };
+        log(`gitlab-integration: local mock GitLab configured through the real project form; Issue/MR read-back, task comment, external comment/status sync with coordinator summaries, offline error and retry recovery; ${result.checksPassed}/${result.checksTotal} checks passed; evidence ${result.evidence}`);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'gitlab-integration.json')); } catch {}
+        const failure = typeof saved?.failure === 'string' ? saved.failure : saved?.failure?.message ?? String(error?.message ?? error);
+        record.evidence.gitlabIntegration = { status: 'failed', evidence: 'evidence/gitlab-integration.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(failure, 2500), screenshots: saved?.screenshots ?? [], failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('gitlab-integration', 'GitLab integration verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/gitlab-integration.json, evidence/gitlab-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
+
     await step('task-execution', async () => {
       if (!launchUrl || !sessionCookieHeader) throw new LaneError('task-execution', 'restarted Web launch URL or session cookie is missing');
       let browser = null;
