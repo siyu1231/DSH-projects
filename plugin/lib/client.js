@@ -687,6 +687,16 @@ window.__ModuleLoader__.load({
 			return files?.length ? h("div", { className: "mp-file-links" }, files.map(file => h("a", { key: file.fileId, href: fileURL(project.id, file.fileId), download: true }, file.path, `，v${file.latestRevision ?? file.revision}`))) : null;
 		}
 
+		/** Ticket #8: a steer receipt shown under the owner's words: delivered to the executor, processed, or dropped. */
+		function steerReceiptLabel(state) {
+			return state === "processed" ? "已处理" : state === "discarded" ? "未处理，正在重新投递" : "已送达执行者";
+		}
+
+		function SteerReceipt({ receipt }) {
+			if (!receipt) return null;
+			return h("div", { className: "mp-hint mp-msg-receipt", role: "status", "data-receipt": receipt.state }, steerReceiptLabel(receipt.state));
+		}
+
 		function MessageBody({ message, project, onOpenThread, activeThreadId, onAnswer, showThreadLabel }) {
 			const card = message.card;
 			let body = null;
@@ -708,6 +718,7 @@ window.__ModuleLoader__.load({
 			const hideText = card && card.kind === "decision";
 			return h(React.Fragment, null,
 				hideText ? null : h("div", { className: "mp-msg-text" }, h(RichText, { text: message.text, members: project.members })),
+				h(SteerReceipt, { receipt: message.receipt }),
 				message.handoff && message.handoff.note ? h("div", { className: "mp-hint" }, `助理补充：${message.handoff.note}`) : null,
 				message.handoff ? h("button", { type: "button", className: "mp-source-link", onClick: () => navigateHome(message.handoff.sourceRef) }, "来自个人助理，查看原话") : null,
 				body,
@@ -1081,15 +1092,35 @@ window.__ModuleLoader__.load({
 				h("i", null, item.done ? h(Icon, { name: "check", size: 10 }) : null), h("span", null, item.text))));
 		}
 
+		/**
+		 * Ticket #8: how a task's DSH sub-agent reads. DSH only reports a persisted sub-agent (not loaded in this host)
+		 * as 'not_loaded': that is saved, not finished, so it must not be shown as ended.
+		 */
+		function agentChildState(c) {
+			if (c?.status === "stopping") return { key: "stopping", label: "正在停止", detail: "正在停止", tone: "idle" };
+			if (c?.running || c?.status === "running") return { key: "running", label: "运行中", detail: "正在执行", tone: "run" };
+			if (c?.status === "not_loaded") return { key: "persisted", label: "已保存", detail: "已保存，点开恢复", tone: "idle" };
+			return { key: "ended", label: "已结束", detail: "已结束", tone: "done" };
+		}
+
+		/** The member a task's sub-agents belong to: the task's assignee. */
+		function agentChildOwner(member, thread) {
+			return thread?.assigneeName || member?.name || thread?.assignee || "";
+		}
+
 		/** DSH sub-agents of this member's session: part of the member, not of the project. */
-		function Children({ children }) {
+		function Children({ children, owner }) {
 			if (!children || !children.length) return null;
 			return h("div", { className: "mp-children" },
 				h("div", { className: "mp-k" }, "子代理", h("span", { className: "mp-hint" }, "，这位助理用 DSH 的 subagent 工具开的，不在群聊里，结果由它汇总")),
-				children.map((c) => h("div", { key: c.id, className: "mp-child" },
-					h(Light, { tone: c.running ? "yellow" : "stone" }),
-					h("span", { className: "mp-ellipsis" }, c.label || c.id),
-					h("span", { className: "mp-mono mp-hint" }, c.mode === "continuable" ? "可续" : c.mode === "one-shot" ? "一次性" : c.mode))));
+				children.map((c) => {
+					const state = agentChildState(c);
+					return h("div", { key: c.id, className: "mp-child" },
+						h(Light, { tone: c.running ? "yellow" : "stone" }),
+						h("span", { className: "mp-ellipsis" }, c.label || c.id),
+						h("span", { className: "mp-mono mp-hint", "data-child-state": state.key }, state.detail),
+						h("span", { className: "mp-hint" }, [owner ? `成员 ${owner}` : "", c.mode === "continuable" ? "可续" : c.mode === "one-shot" ? "一次性" : c.mode].filter(Boolean).join(" · ")));
+				}));
 		}
 
 		/** Task details the product keeps on the task page: status, checklist, handoff, accept. Folded under the original message. */
@@ -1118,7 +1149,7 @@ window.__ModuleLoader__.load({
 						thread.gitlab?.error ? h("div", { className: "mp-error" }, thread.gitlab.error) : null,
 						thread.gitlab?.status === "publish_error" ? h(Btn, { disabled: acting, onClick: () => run("publishThread", { projectId: project.id, threadId: thread.id }) }, "重试发布 MR") : null) : null,
 					h(HandoffCard, { thread }),
-					h(Children, { children: thread.children }),
+					h(Children, { children: thread.children, owner: agentChildOwner(project.members.find((m) => m.id === thread.assignee), thread) }),
 					thread.generation > 1 ? h("div", { className: "mp-notice" }, `会话已重建（第 ${thread.generation} 代），助理按记录续上。`) : null,
 					turn && turn.silent && !turn.failed ? h("div", { className: "mp-notice mp-warn" }, "上一轮助理没有通过工具发出任何东西。") : null,
 					turn && turn.failed ? h("div", { className: "mp-notice mp-warn" }, `唤醒失败：${turn.error || "未知错误"}`) : null,
@@ -1154,7 +1185,7 @@ window.__ModuleLoader__.load({
 				open ? h("div", { className: "mp-execution-body" },
 					(execution?.devices || []).map(d => h("div", { key: d.requestId, className: "mp-execution-row" }, h("b", null, project.devices?.devices.find(item => item.id === d.deviceId)?.name || "设备操作"), h("span", { className: "mp-hint" }, d.stopped && d.outcome === "unknown" ? "已确认停止，结果待确认" : ({ queued: "排队中", waiting_device: "等待连接", starting: "准备执行", running: "正在执行", stopping: "正在停止，等待回执", unconfirmed: "等待停止确认" })[d.phase] || "等待确认"))),
 					sessions.length ? sessions.map(s => h("div", { key: s.id, className: "mp-execution-row" }, h("div", null, h("b", null, s.current ? "当前会话" : "历史会话"), h("div", { className: "mp-hint" }, `第 ${s.generation} 代，${s.node}，${ago(s.boundAt)}`)), h(Btn, { quiet: true, onClick: () => openSession(s.id) }, "查看会话记录"))) : h("p", { className: "mp-hint" }, "还没有执行会话"),
-					children.map(c => h("div", { key: c.id, className: "mp-execution-row" }, h("div", null, h("b", null, c.label || "子执行者"), h("div", { className: "mp-hint" }, `${c.status === "stopping" ? "正在停止" : c.running ? "正在执行" : c.status === "not_loaded" ? "当前未加载" : "当前空闲"}，${sessions.find(s => s.id === (c.rootSessionId || c.parentId))?.current === false ? "历史主会话下的执行者" : "当前任务的子执行者"}`)), h(Btn, { quiet: true, onClick: () => openSession({ parentSessionId: c.parentId, childSessionId: c.id, mode: c.mode }) }, "查看子执行记录"))),
+					children.map(c => { const state = agentChildState(c); const owner = agentChildOwner(project.members.find(m => m.id === thread.assignee), thread); return h("div", { key: c.id, className: "mp-execution-row", "data-child-state": state.key }, h("div", null, h("b", null, c.label || "子执行者"), h("div", { className: "mp-hint" }, `${state.detail}${owner ? `，成员 ${owner}` : ""}，${sessions.find(s => s.id === (c.rootSessionId || c.parentId))?.current === false ? "历史主会话下的执行者" : "当前任务的子执行者"}`)), h(Btn, { quiet: true, onClick: () => openSession({ parentSessionId: c.parentId, childSessionId: c.id, mode: c.mode }) }, "查看子执行记录")); }),
 					h("p", { className: "mp-hint" }, "在会话记录中查看已记录的输入、工具操作和结果。子执行结果由主会话汇总到本线程。")) : null);
 		}
 
@@ -2900,7 +2931,7 @@ window.__ModuleLoader__.load({
 					: x.kind === "message" ? `${human ? "你" : x.author?.name || "执行者"}：${said}` : STATE_EVENT[x.state] || x.text || "";
 				const last = rows[rows.length - 1];
 				if (x.kind === "event" && last && last.kind === "event" && last.text === text.trim()) continue;
-				rows.push({ id: String(x.id ?? x.seq ?? rows.length), at: x.at, kind: x.kind, human: human || (x.kind === "relay" && !x.fromThread), status: STATE_STATUS[x.state] || (x.tone === "closed" || /归档/.test(x.kind === "event" ? x.text || "" : "") ? "archived" : null), text: text.trim() });
+				rows.push({ id: String(x.id ?? x.seq ?? rows.length), at: x.at, kind: x.kind, human: human || (x.kind === "relay" && !x.fromThread), status: STATE_STATUS[x.state] || (x.tone === "closed" || /归档/.test(x.kind === "event" ? x.text || "" : "") ? "archived" : null), text: text.trim(), receipt: x.receipt || null });
 			}
 			return rows;
 		}
@@ -2920,6 +2951,7 @@ window.__ModuleLoader__.load({
 				h("ol", { className: "mp4-tline" }, shown.map(r => h("li", { key: r.id, className: r.kind === "event" ? "mp4-tline-event" : "mp4-tline-said" + (r.human ? " mp4-tline-you" : "") },
 					h("span", { className: "mp4-tline-mark", "aria-hidden": true }, r.status ? h(StatusIcon, { status: r.status, size: 12 }) : h("i", null)),
 					h("span", { className: "mp4-tline-text" }, r.kind === "event" ? r.text : h(Clamp, { text: P.extractMarkdownPlainText ? P.extractMarkdownPlainText(r.text) : r.text })),
+					r.receipt ? h(SteerReceipt, { receipt: r.receipt }) : null,
 					r.at ? h("time", { dateTime: new Date(r.at).toISOString() }, `${dayLabel(r.at)} ${clock(r.at)}`) : null))));
 		}
 
@@ -4542,11 +4574,11 @@ window.__ModuleLoader__.load({
 		}
 
 		function AgentsTab({ sessionId }) {
-			const { owner, thread } = useTaskOf(useRootSession(sessionId));
+			const { owner, project, thread } = useTaskOf(useRootSession(sessionId));
 			if (!thread) return h("div", { className: "mp4-tabpane" }, h("p", { className: "mp4-muted" }, owner ? "正在读取…" : "这个会话不是项目里的任务。"));
 			const exec = thread.experience?.execution || {};
 			const children = thread.children || [];
-			const tone = c => c.running ? "run" : c.status === "idle" || c.status === "not_loaded" ? "done" : "idle";
+			const memberName = agentChildOwner(project?.members?.find(m => m.id === thread.assignee), thread);
 			// The same list in the task and in each of its sub-agents: the row on screen is marked, the others switch to it
 			// and keep this list in front.
 			const main = owner.t.sessionId;
@@ -4555,9 +4587,9 @@ window.__ModuleLoader__.load({
 			return h("div", { className: "mp4-tabpane" },
 				sessionId === main ? h("div", { className: "mp4-row mp4-row-static mp4-row-on", "aria-current": "true" }, mainRow) : h("button", { type: "button", className: "mp4-row", onClick: () => go(main) }, mainRow),
 				children.length === 0 ? h("p", { className: "mp4-muted" }, "这个任务没有另外派出去并行做的事。") : null,
-				children.map(c => h("button", { key: c.id, type: "button", className: "mp4-row mp4-row-child" + (c.id === sessionId ? " mp4-row-on" : ""), "aria-current": c.id === sessionId ? "true" : undefined, style: { paddingLeft: 10 + 16 * Math.max(1, c.depth || 1) }, onClick: () => go(c.id) },
-					h(Dot, { tone: tone(c) }),
-					h("span", { className: "mp4-row-body" }, h("span", { className: "mp4-row-top" }, h("b", { className: "mp4-ell" }, c.label || "子智能体"), h("span", { className: "mp4-muted" }, c.running ? "运行中" : "已结束")), h("span", { className: "mp4-muted" }, c.mode || "")))));
+				children.map(c => { const state = agentChildState(c); return h("button", { key: c.id, type: "button", className: "mp4-row mp4-row-child" + (c.id === sessionId ? " mp4-row-on" : ""), "aria-current": c.id === sessionId ? "true" : undefined, style: { paddingLeft: 10 + 16 * Math.max(1, c.depth || 1) }, onClick: () => go(c.id), "data-child-state": state.key, "data-child-id": c.id },
+					h(Dot, { tone: state.tone }),
+					h("span", { className: "mp4-row-body" }, h("span", { className: "mp4-row-top" }, h("b", { className: "mp4-ell" }, c.label || "子智能体"), h("span", { className: "mp4-muted" }, state.label)), h("span", { className: "mp4-muted" }, [memberName ? `成员 ${memberName}` : "", c.mode || ""].filter(Boolean).join(" · ")))); }));
 		}
 
 		// ---------------------------------------------------------------- the plugin's tools inside a native conversation
@@ -6590,6 +6622,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.boardColumn = boardColumn; exports.boardColumns = boardColumns; exports.assigneeChoices = assigneeChoices; exports.TASK_STATE_OPTIONS = TASK_STATE_OPTIONS; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow; exports.taskBrief = taskBrief; exports.waitsOnYou = waitsOnYou;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
+		exports.agentChildState = agentChildState; exports.agentChildOwner = agentChildOwner; exports.steerReceiptLabel = steerReceiptLabel;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;

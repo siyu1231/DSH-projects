@@ -27,6 +27,8 @@ const DEBOUNCE_MS = 250
 /** A change of executor goes out after a moment, so the model or computer picked right after it counts from the first round. */
 const HANDOFF_MS = 5_000
 const MAX_ROUNDS = 6
+/** Ticket #8: how many times a failed wake gives its batch back before leaving it unread for the next schedule. */
+const MAX_WAKE_RETRIES = 3
 const CHILDREN_TTL_MS = 8_000
 /** Ticket #6: how long a wake of an interrupted turn waits at start-up for DSH's own auto-resume to pick the session up. */
 const ADOPT_WAIT_MS = 15_000
@@ -66,12 +68,16 @@ export class Driver {
     this.errors = new Map()
     this.installModelSelection = text.installModelSelection
     this.handoffMs = text.handoffMs ?? HANDOFF_MS
+    /** How long a pending wake stays visible as queued; the isolated verification profile widens this window to observe the real UI. */
+    this.debounceMs = text.debounceMs ?? DEBOUNCE_MS
     /** Replacement sessions made by opening the project conversation; their first wake still carries the continuity notice. */
     this.pendingContinuity = new Set()
     /** project id → the digest waiting to wake the project assistant: { first, timer } */
     this.digests = new Map()
     this.digestQuietMs = text.digestQuietMs ?? DIGEST_QUIET_MS
     this.digestMaxMs = text.digestMaxMs ?? DIGEST_MAX_MS
+    /** Ticket #8: DSH message id → the owner message that steer became: { projectId, key, messageId, seq, sessionId } */
+    this.pendingSteers = new Map()
   }
 
   setController(controller) {
@@ -155,7 +161,7 @@ export class Driver {
       this.ctx.agents.withoutInitiator(() => this.run(projectId, key, slot)).catch((error) => {
         this.ctx.logger.warn(`mira-projects: wake for ${key} failed`, error)
       })
-    }, reason === 'handoff' ? this.handoffMs : DEBOUNCE_MS))
+    }, reason === 'handoff' ? this.handoffMs : this.debounceMs))
     this.store.touch()
   }
 
@@ -630,6 +636,8 @@ export class Driver {
 
   async run(projectId, key, slot) {
     slot.running = true
+    if (slot.reason !== 'retry') slot.failures = 0
+    let before
     this.store.touch()
     try {
       for (let round = 0; round < MAX_ROUNDS && !this.stopped; round++) {
@@ -652,7 +660,7 @@ export class Driver {
         let unread = this.store.unread(project, key)
         let newest = unread.at(-1)?.seq ?? 0
         if (unread.length === 0 || newest <= slot.wokenThrough) break
-        const before = slot.wokenThrough
+        before = slot.wokenThrough
         if (this.external?.handles(project, key)) {
           // The task's DSH session may still be finishing a turn from before the switch (or one the owner typed into
           // it). Two executors never work on one task at once: wait, then look at everything again.
@@ -732,6 +740,15 @@ export class Driver {
             this.errors?.delete(agent.id)
             this.replies.delete(agent.id)
             this.store.append(projectId, { type: 'turn.failed', key, sessionId: agent.id, error: failure })
+            // Ticket #8 (at-least-once): a failed model call must not swallow the wake. Give the same batch back and try
+            // again a bounded number of times; after that it stays unread for the next schedule.
+            slot.failures = (slot.failures ?? 0) + 1
+            if (slot.failures <= MAX_WAKE_RETRIES) {
+              slot.wokenThrough = before
+              slot.again = true
+              slot.reason = 'retry'
+              continue
+            }
             break
           }
           await this.devices?.assertStopped(projectId, key)
@@ -742,14 +759,19 @@ export class Driver {
             break
           }
           slot.lost = 0
+          slot.failures = 0
           // Ticket #6: files the member produced in its own work folder/turn become task deliveries through the existing file store.
           if (key.startsWith('w:')) await this.collectFiles(projectId, key, { before: filesBefore })
-          // Words handed to this round in the middle, which it ended without answering: let them wake it properly.
-          if (turn.steered && !turn.replied && turn.steeredFrom !== undefined) slot.wokenThrough = turn.steeredFrom
+          // Ticket #8: words handed to this round that it ended without answering, or that DSH never claimed (a steer
+          // arriving as the turn closed), stay unacknowledged and wake the executor again.
+          const unclaimed = (turn.steers ?? []).some(item => item.state !== 'claimed')
+          const giveBack = turn.steeredFrom !== undefined && ((turn.steered && !turn.replied) || unclaimed)
+          if (giveBack) slot.wokenThrough = turn.steeredFrom
           // Ticket #6: one event both acknowledges an answered turn and closes it (no window where items are acked but the turn never ended).
-          const cursor = turn.replied ? Math.max(newest, slot.wokenThrough ?? 0) : (turn.readThrough > 0 ? turn.readThrough : 0)
+          const cursor = (turn.replied && !unclaimed) ? Math.max(newest, slot.wokenThrough ?? 0) : (turn.readThrough > 0 ? Math.min(turn.readThrough, slot.wokenThrough ?? turn.readThrough) : 0)
           this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged, ...(unanswered ? { unanswered: true } : {}), ...(cursor > 0 ? { cursor } : {}) })
-          if (turn.readThrough > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: turn.readThrough })
+          const acked = giveBack ? cursor : turn.readThrough
+          if (acked > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: acked })
         } finally {
           this.turns.delete(agent.id)
         }
@@ -763,6 +785,8 @@ export class Driver {
         this.store.append(projectId, { type: cut ? 'turn.cut' : 'turn.failed', key, error: String(error?.message ?? error) })
       } catch { /* the project may be gone */ }
       if (cut) { slot.undo?.(); slot.again = true; slot.reason = 'computer' }
+      // Ticket #8: any other delivery failure is retried with the same batch, bounded like a failed turn.
+      else if (before !== undefined && (slot.failures = (slot.failures ?? 0) + 1) <= MAX_WAKE_RETRIES) { slot.wokenThrough = before; slot.again = true; slot.reason = 'retry' }
     } finally {
       slot.running = false
       this.store.touch()
@@ -791,12 +815,82 @@ export class Driver {
     if (agent?.status !== 'running') return false
     const turn = this.turns.get(agent.id)
     if (turn === undefined || turn.key !== key) return false
-    try { agent.steer(this.makeMessage([{ type: 'text', text: this.text.steerText(project, key, event) }])) }
-    catch (error) { this.ctx.logger.warn(`mira-projects: could not hand ${key} the owner's words mid-round`, error); return false }
+    const message = this.makeMessage([{ type: 'text', text: this.text.steerText(project, key, event) }])
+    // Ticket #8: DSH gives the user message its own id and emits it back on agent/inbox/claimed (processed) or
+    // agent/inbox/discarded (dropped). Remember that id so the receipt follows the real session, not a hope.
+    const dshId = typeof message?.id === 'string' && message.id ? message.id : undefined
+    const receipt = event.messageId === undefined ? undefined : { key, messageId: event.messageId, seq: event.seq }
+    const row = { seq: event.seq, dshId, state: dshId === undefined ? 'claimed' : 'queued' }
+    if (dshId !== undefined && receipt !== undefined) this.pendingSteers.set(dshId, { projectId, ...receipt, sessionId: agent.id })
+    turn.steers = [...(turn.steers ?? []), row]
+    try { agent.steer(message) }
+    catch (error) {
+      turn.steers = turn.steers.filter(item => item !== row)
+      if (dshId !== undefined) this.pendingSteers.delete(dshId)
+      this.ctx.logger.warn(`mira-projects: could not hand ${key} the owner's words mid-round`, error)
+      return false
+    }
     turn.steered = Math.max(turn.steered ?? 0, event.seq)
     const slot = this.slots.get(`${projectId}|${key}`)
     // That round now carries these words: no second round for them, unless it ends without answering him.
     if (slot) { turn.steeredFrom ??= slot.wokenThrough; slot.wokenThrough = Math.max(slot.wokenThrough, event.seq) }
+    if (receipt !== undefined) {
+      this.receipt(projectId, 'steer.delivered', { ...receipt, sessionId: agent.id })
+      // A message without an id (test doubles, older providers) is taken as read at once; with an id, only DSH's
+      // claim marks it processed (or a claim that happened synchronously inside agent.steer).
+      if (row.state === 'claimed') this.receipt(projectId, 'steer.processed', { ...receipt, sessionId: agent.id })
+      else if (row.state === 'discarded') this.receipt(projectId, 'steer.discarded', { ...receipt, sessionId: agent.id })
+    }
+    this.store.touch()
+    return true
+  }
+
+  /** Append a steer receipt; a store that cannot keep it never breaks the running turn. */
+  receipt(projectId, type, payload) {
+    try { this.store.append(projectId, { type, ...payload }) }
+    catch (error) { this.ctx.logger.warn(`mira-projects: could not record ${type}`, error) }
+  }
+
+  /** DSH claimed the inbox message a steer became: the model's next step reads it. */
+  steerClaimed(agent, message) {
+    return this.settleSteer(agent, message, 'processed')
+  }
+
+  /** DSH dropped a steered message from its inbox (turn cancelled): mark it, and let the wake loop give its words back. */
+  steerDiscarded(agent, message) {
+    return this.settleSteer(agent, message, 'discarded')
+  }
+
+  settleSteer(agent, message, state) {
+    const id = message?.id
+    const entry = id === undefined ? undefined : this.pendingSteers.get(id)
+    if (entry === undefined) return false
+    this.pendingSteers.delete(id)
+    const row = this.turns.get(agent?.id ?? entry.sessionId)?.steers?.find(item => item.dshId === id)
+    if (row) row.state = state === 'processed' ? 'claimed' : 'discarded'
+    this.receipt(entry.projectId, state === 'processed' ? 'steer.processed' : 'steer.discarded', { key: entry.key, messageId: entry.messageId, seq: entry.seq, sessionId: agent?.id ?? entry.sessionId })
+    this.store.touch()
+    return true
+  }
+
+  /**
+   * Ticket #8: the owner typed straight into a task's DSH Session while its executor was mid-round. The Web sends that
+   * as a native steer (agent.steer), not through ownerPost, so the wake loop never saw it. Follow DSH's own message id:
+   * delivered now, processed when DSH claims it for a step, discarded when DSH drops it (the round tail gives it back).
+   */
+  trackTypedSteer(agent, message, receipt) {
+    const dshId = typeof message?.id === 'string' && message.id ? message.id : undefined
+    if (dshId === undefined || message?.source?.kind !== 'user' || !receipt || !Number.isSafeInteger(receipt.seq)) return false
+    const { projectId, key, messageId, seq } = receipt
+    if (this.pendingSteers.has(dshId)) return false
+    const turn = this.turns.get(agent?.id)
+    if (turn === undefined || turn.key !== key) return false
+    this.pendingSteers.set(dshId, { projectId, key, messageId, seq, sessionId: agent.id })
+    turn.steers = [...(turn.steers ?? []), { seq, dshId, state: 'queued' }]
+    const slot = this.slots.get(`${projectId}|${key}`)
+    // Never a second round for words this round already heard; if it ends without claiming them, the wake loop gives them back.
+    if (slot) turn.steeredFrom ??= slot.wokenThrough
+    this.receipt(projectId, 'steer.delivered', { key, messageId, seq, sessionId: agent.id })
     this.store.touch()
     return true
   }
