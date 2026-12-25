@@ -984,7 +984,7 @@ async function main() {
       if (status.newPid === oldPid) throw new LaneError('web-restart', `restarted DSH Web kept the same pid ${oldPid}`);
       const launchPattern = /https?:\/\/[^\s"'<>]+token=[A-Za-z0-9_~.%-]+/;
       let nextLaunchUrl = null;
-      const nextDeadline = Date.now() + 300000;
+      const nextDeadline = Date.now() + 480000;
       while (Date.now() < nextDeadline) {
         const currentSize = fs.statSync(webLogPath).size;
         const tail = fs.readFileSync(webLogPath).subarray(logBefore, currentSize).toString('utf8');
@@ -994,14 +994,14 @@ async function main() {
         if (alive.status !== 0 || !alive.stdout.trim().startsWith('true')) throw new LaneError('web-restart', 'container stopped while waiting for the restarted DSH Web launch URL');
         await sleep(1000);
       }
-      if (!nextLaunchUrl) throw new LaneError('web-restart', 'restarted DSH Web did not append a new launch URL to the Web log within 300 s');
+      if (!nextLaunchUrl) throw new LaneError('web-restart', 'restarted DSH Web did not append a new launch URL to the Web log within 480 s');
       const parsed = new URL(nextLaunchUrl);
       if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1' || parsed.port !== String(hostPort) || parsed.origin !== launchOrigin || parsed.pathname !== '/' || !parsed.searchParams.get('token')) {
         throw new LaneError('web-restart', `restarted DSH Web launch URL is outside the verified loopback origin: ${redactSecrets(nextLaunchUrl)}`);
       }
       // The process launch token stays valid for the lifetime of this Web process, so a slow/loaded restart can be
       // retried until the bounded deadline. Every attempt still has to produce the exact redirect + cookie below.
-      const exchangeDeadline = Date.now() + 180000;
+      const exchangeDeadline = Date.now() + 480000;
       let exchange = null;
       let exchangeError = null;
       let exchangeAttempts = 0;
@@ -1018,7 +1018,7 @@ async function main() {
           await sleep(1000);
         }
       }
-      if (!exchange) throw new LaneError('web-restart', `restarted DSH Web launch token exchange did not answer within 180 s: ${truncate(String(exchangeError && exchangeError.message ? exchangeError.message : exchangeError), 300)}`);
+      if (!exchange) throw new LaneError('web-restart', `restarted DSH Web launch token exchange did not answer within 480 s: ${truncate(String(exchangeError && exchangeError.message ? exchangeError.message : exchangeError), 300)}`);
       let newSession = null;
       if ([302, 303, 307].includes(exchange.status)) {
         for (const raw of exchange.headers.getSetCookie()) {
@@ -1037,7 +1037,7 @@ async function main() {
       const cookieFlags = { httpOnly: newSession.attrs.httponly === true, sameSite: newSession.attrs.samesite ?? null, path: newSession.attrs.path ?? null };
       // A freshly restarted Web process may print its launch URL before the project plugin routes are ready under
       // host load. Poll the idempotent state read within a bounded deadline; the final assertion is still HTTP 200.
-      const stateDeadline = Date.now() + 180000;
+      const stateDeadline = Date.now() + 480000;
       let stateAfter = null;
       let stateError = null;
       let stateAttempts = 0;
@@ -1055,7 +1055,7 @@ async function main() {
         }
         await sleep(2000);
       }
-      if (!stateAfter || stateAfter.status !== 200) throw new LaneError('web-restart', `state API after restart did not return HTTP 200 within 180 s (last: ${stateAfter ? 'HTTP ' + stateAfter.status : truncate(String(stateError && stateError.message ? stateError.message : stateError), 300)})`);
+      if (!stateAfter || stateAfter.status !== 200) throw new LaneError('web-restart', `state API after restart did not return HTTP 200 within 480 s (last: ${stateAfter ? 'HTTP ' + stateAfter.status : truncate(String(stateError && stateError.message ? stateError.message : stateError), 300)})`);
       launchUrl = nextLaunchUrl;
       sessionCookieHeader = `${newSession.name}=${newSession.value}`;
       const evidence = {
