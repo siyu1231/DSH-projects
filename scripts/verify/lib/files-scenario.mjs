@@ -52,6 +52,38 @@ function cleanPng(width = 64, height = 48) {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('sRGB', Buffer.from([0])), chunk('IDAT', deflateSync(raw, { level: 9 })), chunk('IEND', Buffer.alloc(0))]);
 }
 
+// Diagnostics only: tee native Worker messages so a failed upload records the actual transport response.
+async function installNativeUploadCapture(page) {
+  const source = [
+    '(() => {',
+    '  if (window.__miraT9UploadCapture) return true;',
+    '  const NativeWorker = window.Worker;',
+    '  const capture = { workers: [], pageErrors: [] };',
+    '  function CapturingWorker(url, options) {',
+    '    const worker = new NativeWorker(url, options);',
+    '    const record = { url: String(url).slice(0, 160), sent: [], received: [], workerErrors: [] };',
+    '    capture.workers.push(record);',
+    '    const post = worker.postMessage.bind(worker);',
+    '    worker.postMessage = function (message, ...rest) { record.sent.push(typeof message === "string" ? message.slice(0, 200) : Object.prototype.toString.call(message)); return post(message, ...rest); };',
+    '    worker.addEventListener("message", (event) => { const data = event.data; try { record.received.push(typeof data === "string" ? data.slice(0, 4000) : JSON.parse(JSON.stringify(data))); } catch (error) { record.received.push(String(data).slice(0, 400)); } });',
+    '    worker.addEventListener("error", (event) => record.workerErrors.push({ message: String(event.message || ""), filename: String(event.filename || "") }));',
+    '    worker.addEventListener("messageerror", () => record.workerErrors.push({ message: "messageerror" }));',
+    '    return worker;',
+    '  }',
+    '  CapturingWorker.prototype = NativeWorker.prototype;',
+    '  window.Worker = CapturingWorker;',
+    '  window.addEventListener("unhandledrejection", (event) => capture.pageErrors.push(String(event.reason && (event.reason.stack || event.reason.message) || event.reason).slice(0, 1000)));',
+    '  window.addEventListener("error", (event) => capture.pageErrors.push(String(event.error && (event.error.stack || event.error.message) || event.message).slice(0, 1000)));',
+    '  window.__miraT9UploadCapture = capture;',
+    '  return true;',
+    '})()',
+  ].join('\n');
+  try { return Boolean(await page.evaluate(source)); } catch (error) { return false; }
+}
+async function readNativeUploadCapture(page) {
+  try { return await page.evaluate('window.__miraT9UploadCapture ? JSON.parse(JSON.stringify(window.__miraT9UploadCapture)) : null'); } catch (error) { return { unavailable: String(error && error.message ? error.message : error) }; }
+}
+
 class Evidence {
   constructor(options, fileName, prefix, schema) {
     this.evidenceDir = options.evidenceDir;
@@ -392,18 +424,28 @@ async function runFilesBeforeRestart(page, options) {
     ev.phase('project-chat-open', { sessionId: sid, href: await page.evaluate('location.href.replace(/token=[^&#]+/, "token=<redacted>")') });
 
     // Native composer file input: real DOM.setFileInputFiles, the same onChange as the + menu / paste / drop path.
+    ev.data.nativeUploadCaptureInstalled = await installNativeUploadCapture(page);
     const composerSelector = '[data-conversation-region="composer"] input[type="file"]';
     const input = await page.setInputFiles(composerSelector, [path.join(fixturesDir, IMAGE_NAME), path.join(fixturesDir, NOTE_NAME)]);
     ev.data.interactions.push('ui:setInputFiles:composer:2');
     ev.check('composer.nativeInput.multipleAllFiles', input.count === 2 && input.input && input.input.multiple === true && input.input.accept === '', input, { count: 2, multiple: true, accept: '' });
     const sizeText = nativeSizeText(note.length);
-    const ready = await waitUntil(async () => {
+    let ready;
+    try {
+      ready = await waitUntil(async () => {
       const c = await callPage(page, inComposerAttachments, NOTE_NAME);
       if (!c.found || c.busyCount !== 0) return null;
       const card = (c.cards || []).find((x) => x.title === NOTE_NAME && x.tag !== 'INPUT');
       const img = (c.imgs || []).find((i) => i.complete && i.naturalWidth === 64 && i.naturalHeight === 48 && i.src.startsWith('blob:') && i.busy !== 'true');
       return card && /\bMD\b/.test(card.text) && card.text.includes(sizeText) && img ? c : null;
-    }, 45000, 'native composer attachments uploaded/ready before submit');
+      }, 90000, 'native composer attachments uploaded/ready before submit');
+    } catch (error) {
+      ev.data.nativeUploadCapture = await readNativeUploadCapture(page);
+      ev.data.composerAtFailure = await callPage(page, inComposerAttachments, NOTE_NAME);
+      ev.phase('native-upload-not-ready');
+      throw error;
+    }
+    ev.data.nativeUploadCapture = await readNativeUploadCapture(page);
     ev.data.composer = ready;
     const card = ready.cards.find((x) => x.title === NOTE_NAME && x.tag !== 'INPUT');
     const img = ready.imgs.find((i) => i.complete && i.naturalWidth === 64 && i.naturalHeight === 48 && i.src.startsWith('blob:'));

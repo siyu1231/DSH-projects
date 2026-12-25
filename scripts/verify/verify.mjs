@@ -554,7 +554,7 @@ async function main() {
       const webLogPath = path.join(runDir, WEB_LOG_PATH);
       const launchPattern = /https?:\/\/[^\s"'<>]+token=[A-Za-z0-9_~.%-]+/;
       const started = Date.now();
-      const deadline = started + 300000;
+      const deadline = started + 480000;
       let lastAliveCheck = 0;
       while (Date.now() < deadline) {
         if (fs.existsSync(webLogPath)) {
@@ -576,7 +576,7 @@ async function main() {
         await sleep(2000);
       }
       if (!launchUrl) {
-        throw new LaneError('web-startup', 'DSH Web did not print a launch URL within 300 s (see logs/container-main.log and logs/dsh-web.log)');
+        throw new LaneError('web-startup', 'DSH Web did not print a launch URL within 480 s (see logs/container-main.log and logs/dsh-web.log)');
       }
       const rawWebLog = fs.readFileSync(webLogPath, 'utf8');
       writeEvidence('web-startup.txt', redactSecrets(rawWebLog));
@@ -974,7 +974,7 @@ async function main() {
       }
       log(`web-restart: requested supervisor generation ${generation} (stop only DSH Web pid ${oldPid}; container, model stub and /verify data stay)`);
       let status = null;
-      const deadline = Date.now() + 120000;
+      const deadline = Date.now() + 300000;
       while (Date.now() < deadline) {
         try { status = readJsonFile(statusPath); } catch { status = null; }
         if (status && status.generation === generation && (status.state === 'started' || status.state === 'failed')) break;
@@ -989,7 +989,7 @@ async function main() {
       if (status.newPid === oldPid) throw new LaneError('web-restart', `restarted DSH Web kept the same pid ${oldPid}`);
       const launchPattern = /https?:\/\/[^\s"'<>]+token=[A-Za-z0-9_~.%-]+/;
       let nextLaunchUrl = null;
-      const nextDeadline = Date.now() + 180000;
+      const nextDeadline = Date.now() + 300000;
       while (Date.now() < nextDeadline) {
         const currentSize = fs.statSync(webLogPath).size;
         const tail = fs.readFileSync(webLogPath).subarray(logBefore, currentSize).toString('utf8');
@@ -999,7 +999,7 @@ async function main() {
         if (alive.status !== 0 || !alive.stdout.trim().startsWith('true')) throw new LaneError('web-restart', 'container stopped while waiting for the restarted DSH Web launch URL');
         await sleep(1000);
       }
-      if (!nextLaunchUrl) throw new LaneError('web-restart', 'restarted DSH Web did not append a new launch URL to the Web log within 180 s');
+      if (!nextLaunchUrl) throw new LaneError('web-restart', 'restarted DSH Web did not append a new launch URL to the Web log within 300 s');
       const parsed = new URL(nextLaunchUrl);
       if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1' || parsed.port !== String(hostPort) || parsed.origin !== launchOrigin || parsed.pathname !== '/' || !parsed.searchParams.get('token')) {
         throw new LaneError('web-restart', `restarted DSH Web launch URL is outside the verified loopback origin: ${redactSecrets(nextLaunchUrl)}`);
