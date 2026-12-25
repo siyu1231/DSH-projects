@@ -1222,8 +1222,14 @@ async function main() {
     });
 
     await step('connectors-restart', async () => {
+      let mockRequestsBeforeRestart = 0;
+      try {
+        mockRequestsBeforeRestart = fs.readFileSync(path.join(runDirs.logs, 'connector-mock.log'), 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((entry) => entry && entry.event === 'connector.mock.request').length;
+      } catch { /* the post-restart step requires fresh mock requests in the log */ }
+      ownerShared.connectorRestart = { requestedAt: Date.now(), mockRequestsBeforeRestart };
       const evidence = await restartWeb(undefined, 'connectors-restart.json');
       evidence.connectorMockKeptRunning = true;
+      evidence.connectorRestartWatermark = ownerShared.connectorRestart;
       fs.writeFileSync(path.join(runDirs.evidence, 'connectors-restart.json'), JSON.stringify(evidence, null, 2) + '\n');
       record.evidence.connectorsRestart = { ...evidence, evidence: 'evidence/connectors-restart.json', note: 'Full DSH Web process restart only: the container (PID 1), local connector mocks and /verify data stay running.' };
       log('connectors-restart: restarted DSH Web generation ' + evidence.generation + ' (old pid ' + evidence.oldPid + ' -> new pid ' + evidence.newPid + '); local connector mocks and /verify kept running; evidence evidence/connectors-restart.json');
