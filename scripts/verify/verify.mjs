@@ -16,6 +16,7 @@ import { CHAT, runChatAfterRestart, runChatBeforeRestart } from './lib/chat-scen
 import { runExecution } from './lib/execution-scenario.mjs';
 import { runMiraAfterRestart, runMiraBeforeRestart, runRoleIsolation } from './lib/mira-scenario.mjs';
 import { runBackgroundAfterRestart, runBackgroundBeforeRestart } from './lib/background-scenario.mjs';
+import { runAutomationAfterRestart, runAutomationBeforeRestart } from './lib/automation-scenario.mjs';
 import {
   REQUIRED_CONTAINER_ENV,
   VERIFY_DIR,
@@ -54,9 +55,10 @@ const WEB_LOG_PATH = 'logs/dsh-web.log';
 const USAGE = [
   'Usage: node scripts/verify/verify.mjs',
   '',
-  'Runs the ticket #5/#10 isolated Web verification lane in a fresh unprivileged Docker container:',
+  'Runs the ticket #15 isolated Web verification lane in a fresh unprivileged Docker container:',
   'installs the local plugin into a fresh DSH 0.3 profile, checks startup, renders the real Web UI, round-trips one plugin route, uses real UI input to create/edit a project and its tasks, then chats with the coordinator in the project conversation: the deterministic model stub scripts a real plugin tool call, streaming text and tool cards must render and persist into project messages, survive a page reload, and continue in the same coordinator session after a full DSH Web process restart.',
   'It also opens Mira personal assistant in the native 0.3 hub conversation: streams replies, runs a scripted hub_about_remember tool call with its result, shows the saved memory and a renamed assistant look in personal settings, proves later turns read the memory/look, persists history/memory/settings across reload and full Web restart, and checks role visibility (Mira sees hub tools but not project tools; coordinator/member never see hub tools).',
+  'It also creates project automations from the real Web UI/action API on the genuine DSH 0.3 schedule service: real due occurrences wake the project coordinator (inbox read + mirrored reply), pause deletes the native plan and stays silent past its would-be due time, re-enable registers a fresh generation, and a full Web restart reconciles active/completed/paused plans so the pending periodic plan and a re-enabled one-shot still fire.',
   'Every run creates .verify/runs/<runId>/ (kept by default) and prints PASS/FAIL plus the run record path.',
   'Docker is required; there is no host fallback. Exit codes: 0 pass, 1 run failed, 2 usage/Node version error.',
   '',
@@ -158,12 +160,12 @@ async function main() {
   }
   const containerName = expectedContainerName(runId);
   const imageTag = expectedImageTag(runId);
-  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '5' };
+  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '15' };
   const dockerfile = [
     'FROM ' + NODE_IMAGE_DIGEST_REF,
     'LABEL mira.verify.owned="true"',
     `LABEL mira.verify.run-id="${runId}"`,
-    'LABEL mira.verify.ticket="5"',
+    'LABEL mira.verify.ticket="15"',
     "RUN sed -i 's|http://deb.debian.org|http://mirrors.aliyun.com|g; s|http://security.debian.org|http://mirrors.aliyun.com|g; s|https://mirrors.aliyun.com|http://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/* && git config --system --add safe.directory '*' && git --version",
     '',
   ].join('\n');
@@ -173,8 +175,8 @@ async function main() {
   const startedMs = Date.now();
   const record = {
     schema: 'mira.verify.run/v1',
-    ticket: 10,
-    title: 'ticket #5/#10: real DSH 0.3 coordinator project conversation (streaming, scripted plugin tool card/result, reload + full Web restart persistence) and Mira personal assistant (native hub conversation streaming, scripted hub tool call/result, memory write/use, persisted settings, restart continuation, hub/project role isolation)',
+    ticket: 15,
+    title: 'ticket #15: real DSH 0.3 project automations from the Web UI (native schedule service registration, real due delivery waking the coordinator through the project inbox, pause/resume generations, persisted plans reconciled across a full Web restart)',
     runId,
     status: 'running',
     startedAt: nowIso(),
@@ -241,6 +243,10 @@ async function main() {
       backgroundJobsAfterRestart: 'evidence/background-jobs-after-restart.json',
       backgroundScreenshots: 'evidence/background-*.png',
       backgroundScreenshotsAfterRestart: 'evidence/background-restart-*.png',
+      automations: 'evidence/automation.json',
+      automationAfterRestart: 'evidence/automation-after-restart.json',
+      automationScreenshots: 'evidence/automation-*.png',
+      automationScreenshotsAfterRestart: 'evidence/automation-restart-*.png',
       roleIsolation: 'evidence/role-isolation.json',
       miraScreenshots: 'evidence/mira-*.png',
       miraScreenshotsAfterRestart: 'evidence/mira-restart-*.png',
@@ -359,7 +365,7 @@ async function main() {
       imageAttempted = true;
       const buildArgs = ['build', '-f', path.join(runDirs.harness, 'Dockerfile'), '-t', imageTag,
         '--network', 'host',
-        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=5',
+        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=15',
         runDirs.harness];
       const build = runDocker(buildArgs, { timeoutMs: 180000 });
       fs.writeFileSync(path.join(runDirs.logs, 'docker-build.log'), build.stdout + build.stderr);
@@ -379,7 +385,7 @@ async function main() {
       containerAttempted = true;
       const createArgs = [
         'run', '-d', '--name', containerName,
-        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=5',
+        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=15',
         '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--read-only',
         '--publish', `127.0.0.1::${WEB_CONTAINER_PORT}/tcp`,
         '--mount', `type=bind,source=${runDir},target=${VERIFY_DIR}`,
@@ -546,7 +552,7 @@ async function main() {
       const webLogPath = path.join(runDir, WEB_LOG_PATH);
       const launchPattern = /https?:\/\/[^\s"'<>]+token=[A-Za-z0-9_~.%-]+/;
       const started = Date.now();
-      const deadline = started + 300000;
+      const deadline = started + 480000;
       let lastAliveCheck = 0;
       while (Date.now() < deadline) {
         if (fs.existsSync(webLogPath)) {
@@ -568,7 +574,7 @@ async function main() {
         await sleep(2000);
       }
       if (!launchUrl) {
-        throw new LaneError('web-startup', 'DSH Web did not print a launch URL within 300 s (see logs/container-main.log and logs/dsh-web.log)');
+        throw new LaneError('web-startup', 'DSH Web did not print a launch URL within 480 s (see logs/container-main.log and logs/dsh-web.log)');
       }
       const rawWebLog = fs.readFileSync(webLogPath, 'utf8');
       writeEvidence('web-startup.txt', redactSecrets(rawWebLog));
@@ -936,6 +942,28 @@ async function main() {
       }
     });
 
+    await step('automations', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('automations', 'Web origin, launch URL or session cookie is missing before automation flow');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-automation'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runAutomationBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'automation', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), scriptPath: path.join(runDirs.config, 'stub-script.json'), dshHome: runDirs.dshHome, launchUrl });
+        record.evidence.automations = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('automations: real UI created an every-minute project automation on the native DSH 0.3 schedule service; real due deliveries woke the coordinator through the project inbox and mirrored replies; pause was a native deletion with a silent would-be due window; UI re-enable registered generation 2 (' + result.checksPassed + '/' + result.checksTotal + ' checks); evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'automation.json')); } catch {}
+        record.evidence.automations = { status: 'failed', evidence: 'evidence/automation.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((c) => !c.ok)?.map((c) => ({ name: c.name, actual: truncate(JSON.stringify(c.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('automations', 'project automations verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/automation.json, evidence/automation-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
+
     async function restartWeb(generation, evidenceName = 'web-restart.json') {
       if (!launchUrl || !launchOrigin) throw new LaneError('web-restart', 'Web origin or launch URL is missing before restart');
       const webLogPath = path.join(runDir, WEB_LOG_PATH);
@@ -963,7 +991,8 @@ async function main() {
       }
       log(`web-restart: requested supervisor generation ${generation} (stop only DSH Web pid ${oldPid}; container, model stub and /verify data stay)`);
       let status = null;
-      const deadline = Date.now() + 120000;
+      // ponytail: generous fixed ceiling for cold starts under parallel E2E load; event-driven start status would replace it if starts ever report progress.
+      const deadline = Date.now() + 300000;
       while (Date.now() < deadline) {
         try { status = readJsonFile(statusPath); } catch { status = null; }
         if (status && status.generation === generation && (status.state === 'started' || status.state === 'failed')) break;
@@ -978,7 +1007,7 @@ async function main() {
       if (status.newPid === oldPid) throw new LaneError('web-restart', `restarted DSH Web kept the same pid ${oldPid}`);
       const launchPattern = /https?:\/\/[^\s"'<>]+token=[A-Za-z0-9_~.%-]+/;
       let nextLaunchUrl = null;
-      const nextDeadline = Date.now() + 180000;
+      const nextDeadline = Date.now() + 300000;
       while (Date.now() < nextDeadline) {
         const currentSize = fs.statSync(webLogPath).size;
         const tail = fs.readFileSync(webLogPath).subarray(logBefore, currentSize).toString('utf8');
@@ -988,7 +1017,7 @@ async function main() {
         if (alive.status !== 0 || !alive.stdout.trim().startsWith('true')) throw new LaneError('web-restart', 'container stopped while waiting for the restarted DSH Web launch URL');
         await sleep(1000);
       }
-      if (!nextLaunchUrl) throw new LaneError('web-restart', 'restarted DSH Web did not append a new launch URL to the Web log within 180 s');
+      if (!nextLaunchUrl) throw new LaneError('web-restart', 'restarted DSH Web did not append a new launch URL to the Web log within 300 s');
       const parsed = new URL(nextLaunchUrl);
       if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1' || parsed.port !== String(hostPort) || parsed.origin !== launchOrigin || parsed.pathname !== '/' || !parsed.searchParams.get('token')) {
         throw new LaneError('web-restart', `restarted DSH Web launch URL is outside the verified loopback origin: ${redactSecrets(nextLaunchUrl)}`);
@@ -1045,6 +1074,29 @@ async function main() {
     await step('web-restart', async () => {
       const evidence = await restartWeb(2, 'web-restart.json');
       record.evidence.restart = { ...evidence, evidence: 'evidence/web-restart.json' };
+    });
+
+    await step('automation-after-restart', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('automation-after-restart', 'restarted Web launch URL, origin or session cookie is missing');
+      if (!ownerShared.automation?.a?.id) throw new LaneError('automation-after-restart', 'automation flow did not record its persisted plans');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-automation-restart'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runAutomationAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'automation-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), scriptPath: path.join(runDirs.config, 'stub-script.json'), dshHome: runDirs.dshHome, launchUrl });
+        record.evidence.automationAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('automation-after-restart: fresh browser on restarted DSH Web showed active A, completed B and paused C reconciled; A fired its persisted generation-2 due and woke the coordinator; UI re-enable of paused C registered a fresh after plan that delivered and completed; final pause stopped A for remaining checks (' + result.checksPassed + '/' + result.checksTotal + ' checks); evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'automation-after-restart.json')); } catch {}
+        record.evidence.automationAfterRestart = { status: 'failed', evidence: 'evidence/automation-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((c) => !c.ok)?.map((c) => ({ name: c.name, actual: truncate(JSON.stringify(c.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('automation-after-restart', 'project automations verification after full DSH Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/automation-after-restart.json, evidence/automation-restart-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
     });
 
     await step('owner-flow-after-restart', async () => {

@@ -532,7 +532,10 @@ export async function runChatAfterRestart(page, options) {
     // session directory. Keep #5's exact 'no new/unrelated sessions across restart' check by including only that known hub session in the baseline,
     // plus metadata-only hub drafts DSH Web creates when a fresh browser opens (never a titled, messaged or turned session).
     const hubMiraDirs = Array.isArray(shared.mira?.sessionStoreDirs) ? shared.mira.sessionStoreDirs : [];
-    const expectedSessionDirsAfterMira = Array.from(new Set([...(prevSessionStore?.dirs || []), ...hubMiraDirs])).sort();
+    // Ticket #15 runs after project-chat and before the Web restart: the real native schedule delivery wakes the
+    // project courier, a durable project session. Include only that known session directory in the restart baseline.
+    const automationDirs = Array.isArray(shared.automation?.sessionStoreDirs) ? shared.automation.sessionStoreDirs : [];
+    const expectedSessionDirsAfterMira = Array.from(new Set([...(prevSessionStore?.dirs || []), ...hubMiraDirs, ...automationDirs])).sort();
     const expectedSessionDirsNow = () => Array.from(new Set([...expectedSessionDirsAfterMira, ...dshNativeEmptyHubDrafts(options.dshHome)])).sort();
     const prevEvents = prev.afterRefresh?.events || prev.store?.after?.events || null;
     const prevChat = prev.api?.chatAfter || null;
