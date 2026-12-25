@@ -280,7 +280,7 @@ export async function runAutomationBeforeRestart(page, options) {
     await clickTab(page, '自动任务', ev.data.interactions);
     await page.waitFor('Boolean(Array.from(document.querySelectorAll(\'section[aria-label="自动任务"]\')).find((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }))', { timeoutMs: 30000, description: 'project automation panel is visible' });
     const emptyPanel = await sectionText(page);
-    ev.check('project automation panel is opened from the real project dock', emptyPanel.includes('自动任务') && (emptyPanel.includes('新建任务') || emptyPanel.includes('新建自动任务')), emptyPanel.slice(0, 400), '自动任务 panel with 新建任务');
+    ev.check('project automation panel is opened from the real project dock', emptyPanel.includes('安排任务') && emptyPanel.includes('到点让项目助理或记忆助理去做一件事。') && emptyPanel.includes('新建任务'), emptyPanel.slice(0, 400), '安排任务 empty state with 新建任务 in section[aria-label="自动任务"]');
     ev.data.timeline.push({ at: new Date().toISOString(), value: 'panel-open' });
 
     const dirsAtStart = sessionStoreInfo(options.dshHome, null).dirs;
@@ -520,7 +520,7 @@ export async function runAutomationAfterRestart(page, options) {
     await clickTab(page, '自动任务', ev.data.interactions);
     await page.waitFor('Boolean(Array.from(document.querySelectorAll(\'section[aria-label="自动任务"]\')).find((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }))', { timeoutMs: 30000, description: 'automation panel is visible after restart' });
     const text0 = await sectionText(page);
-    ev.check('automation panel after restart is the persisted project automation view', text0.includes('自动任务') && text0.includes(TITLE_A) && text0.includes(TITLE_B) && text0.includes(TITLE_C), text0.slice(0, 700), { includes: ['自动任务', TITLE_A, TITLE_B, TITLE_C] });
+    ev.check('automation panel after restart is the persisted project automation view', text0.includes(TITLE_A) && text0.includes(TITLE_B) && text0.includes(TITLE_C) && text0.includes('新建任务'), text0.slice(0, 700), { includes: [TITLE_A, TITLE_B, TITLE_C, '新建任务'] });
     const rowA = await waitRow(page, idA, (row) => row.hint.includes('已启用') && row.text.includes('下次：') && row.text.includes('最近投递：') && row.buttons[0] && row.buttons[0].label === '暂停', 'A reconciled row shows enabled, next due and last delivery', 30000);
     const rowB = await waitRow(page, idB, (row) => row.hint.includes('已结束') && row.text.includes('最近投递：'), 'B reconciled row shows completed and last delivery', 30000);
     const rowC = await waitRow(page, idC, (row) => row.hint.includes('已暂停') && row.buttons[0] && row.buttons[0].label === '再次启用', 'C reconciled row shows paused with re-enable', 30000);
