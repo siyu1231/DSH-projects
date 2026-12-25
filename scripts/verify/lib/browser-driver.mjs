@@ -247,7 +247,9 @@ function createPage(browser, targetId, sessionId) {
           await key(down ? 'ArrowDown' : 'ArrowUp', down ? 40 : 38);
           await new Promise((resolve) => setTimeout(resolve, 90));
         }
-        await key('Enter', 13);
+        // Tab commits an open native select popup without triggering the surrounding form's
+        // implicit Enter submission; if the popup never opened, Tab just moves focus harmlessly.
+        await key('Tab', 9);
         const deadline2 = Date.now() + 10000;
         while (Date.now() < deadline2) {
           await new Promise((resolve) => setTimeout(resolve, 120));
