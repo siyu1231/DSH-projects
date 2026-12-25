@@ -255,11 +255,19 @@ function buildScript(threadId, mode) {
   return { ticket: 6, generatedAt: new Date().toISOString(), slowWriteMs, rules };
 }
 
-function writeScript(scriptPath, script) {
+const SCRIPT_RENAME_RETRY_MS = [50, 100, 200, 400, 800, 1000, 1000];
+
+export function writeScript(scriptPath, script) {
   fs.mkdirSync(path.dirname(scriptPath), { recursive: true });
   const tmp = scriptPath + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(script, null, 2) + '\n');
-  fs.renameSync(tmp, scriptPath);
+  // The container reads this file through the Windows bind mount; a rename over a briefly open target can throw EPERM/EACCES/EBUSY. Keep tmp and retry the same atomic replace for a bounded time.
+  for (let attempt = 0; ; attempt += 1) {
+    try { fs.renameSync(tmp, scriptPath); return; } catch (error) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error?.code) || attempt >= SCRIPT_RENAME_RETRY_MS.length) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, SCRIPT_RENAME_RETRY_MS[attempt]);
+    }
+  }
 }
 
 class Evidence {

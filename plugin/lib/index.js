@@ -83,7 +83,7 @@ export function apply(ctx, config = {}) {
   const positiveMs = value => { const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value; return typeof number === 'number' && Number.isFinite(number) && number >= 0 ? number : undefined }
   const digestQuietMs = positiveMs(config.digestQuietMs ?? process.env.MIRA_DIGEST_QUIET_MS)
   const digestMaxMs = positiveMs(config.digestMaxMs ?? process.env.MIRA_DIGEST_MAX_MS)
-  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, digestQuietMs, digestMaxMs, liveContext: (_project, key) => key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : '', toolPolicy: agent => {
+  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, digestQuietMs, digestMaxMs, debounceMs: config.debounceMs, liveContext: (_project, key) => key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : '', toolPolicy: agent => {
     try { maskPluginTools(agent, pluginTools) } catch (error) { ctx.logger.warn(`mira-projects: could not hide other roles' tools from ${agent.id}`, error) }
   } })
   const blobs = new FileBlobs(join(root, '_files'), { quotaBytes: config.fileQuotaBytes })
@@ -128,6 +128,7 @@ export function apply(ctx, config = {}) {
       // The personal assistant can be given its own model (hub_set_model, the 助理与模型 page) like any project assistant;
       // without this, a Session of an assistant with a model set cannot start (found 2026-11-18).
       installModelSelection,
+      debounceMs: config.debounceMs,
       rolePrompt: project => hubRolePrompt(project),
       liveContext: (hubProject, key) => [hubLiveContext(hubProject, key), hub?.computers?.hereText?.('assistant')].filter(Boolean).join('\n\n'),
       wakeText: hubWakeText,

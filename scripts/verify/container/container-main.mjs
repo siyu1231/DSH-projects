@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { startStub, STUB_MODEL_ID } from './stub-model.mjs';
 import { startMockGitlab, MOCK_GITLAB_PORT } from './mock-gitlab.mjs';
+import { startConnectorMock, ensureConnectorPrivateFiles } from './connector-mock.mjs';
 import { REQUIRED_CONTAINER_ENV, STUB_PORT, VERIFY_DIR, WEB_CONTAINER_PORT, inContainerProblems } from '../lib/safety.mjs';
 
 const logsDir = path.join(VERIFY_DIR, 'logs');
@@ -55,6 +56,22 @@ try {
   // Ticket #13: local deterministic GitLab stub; only loopback inside this run's container.
   const mockGitlab = await startMockGitlab({ root: path.join(VERIFY_DIR, 'mock-gitlab'), token: process.env.GITLAB_TOKEN });
   log(`mock GitLab listening on 127.0.0.1:${mockGitlab.port} (expected ${MOCK_GITLAB_PORT}, local deterministic stub)`);
+  // Ticket #12: connector settings/credentials are private files owned by this container uid (0700/0600).
+  // The Feishu and mail mocks are local loopback services kept alive across DSH Web restarts.
+  let connectorMock = null;
+  const closeServices = async () => {
+    try { await connectorMock?.close(); } catch {}
+    try { await mockGitlab.close(); } catch {}
+    try { await stub.close(); } catch {}
+  };
+  try {
+    ensureConnectorPrivateFiles();
+    connectorMock = await startConnectorMock({ controlPath: path.join(controlDir, 'connector-scenario.json'), logPath: path.join(logsDir, 'connector-mock.log') });
+    log(`connector mock listening on 127.0.0.1:${connectorMock.ports.feishu} feishu, 127.0.0.1:${connectorMock.ports.mail} mail`);
+  } catch (error) {
+    await closeServices();
+    process.exit(fail(`connector mock startup failed: ${error.stack ?? error}`));
+  }
 
   // The host writes runtime.json only after it has inspected the container,
   // finished npm install and dumped the composed config.
@@ -62,7 +79,7 @@ try {
   const waitStarted = Date.now();
   while (!fs.existsSync(runtimePath)) {
     if (Date.now() - waitStarted > 45 * 60 * 1000) {
-      await stub.close();
+      await closeServices();
       process.exit(fail('timed out waiting for runtime.json'));
     }
     await sleep(250);
@@ -70,17 +87,17 @@ try {
   const runtime = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
   const hostPort = String(runtime.hostPort ?? '');
   if (!/^[0-9]+$/.test(hostPort) || Number(hostPort) <= 0) {
-    await stub.close();
+    await closeServices();
     process.exit(fail(`invalid host port in runtime.json: ${JSON.stringify(runtime.hostPort)}`));
   }
   const ip = containerIpv4();
   if (!ip) {
-    await stub.close();
+    await closeServices();
     process.exit(fail('no non-internal IPv4 interface found for the DSH Web listener'));
   }
   const dshEntry = path.join(VERIFY_DIR, 'install', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
   if (!fs.existsSync(dshEntry)) {
-    await stub.close();
+    await closeServices();
     process.exit(fail(`DSH entry not found after install: ${dshEntry}`));
   }
   const origin = `http://127.0.0.1:${hostPort}`;
@@ -120,8 +137,7 @@ try {
       log(`DSH exited generation=${gen} pid=${child.pid} code=${code} signal=${signal}`);
       // A supervised restart owns this exit; the watcher below starts the next generation.
       if (stopping || restarting) return;
-      try { await stub.close(); } catch {}
-      try { await mockGitlab.close(); } catch {}
+      await closeServices();
       webLog.end(() => process.exit(code ?? 1));
     });
     return child;
