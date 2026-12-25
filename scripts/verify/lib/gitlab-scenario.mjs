@@ -213,15 +213,16 @@ export async function runGitlabScenario(page, options) {
     await page.waitFor("Boolean(document.querySelector('.mp4-tabpane') || document.querySelector('.mp4-frame'))", { timeoutMs: 30000, intervalMs: 200, description: 'our project opens after clicking its row' });
     await sleep(700);
   };
-  const reopenTask = async () => {
+  const reopenTask = async (taskId) => {
     await page.reload({ timeoutMs: 45000 });
     await sleep(350);
     await settleShell(page, actions);
     await gotoProjectsIndex(page, actions);
     await openOurProject();
     await clickTab(page, '项目任务', actions);
-    await waitUntil(async () => callPage(page, (selector) => Boolean(document.querySelector(selector)), '.mp4-trow[data-task-id="' + threadId + '"] button.mp4-row'), 30000, 'our task row in 项目任务');
-    await page.click('.mp4-trow[data-task-id="' + threadId + '"] button.mp4-row');
+    const selector = '.mp4-trow[data-task-id="' + taskId + '"] button.mp4-row';
+    await waitUntil(async () => callPage(page, (target) => Boolean(document.querySelector(target)), selector), 30000, 'our task row in 项目任务');
+    await page.click(selector);
     actions.push('ui:click:task-row');
     await clickTab(page, '任务详情', actions);
     await page.waitFor("Boolean(document.querySelector('.mp-details'))", { timeoutMs: 45000, intervalMs: 250, description: 'task details in the task dock' });
@@ -302,7 +303,7 @@ export async function runGitlabScenario(page, options) {
     ev.check('no mock GitLab request was rejected as unauthorized', requests.every((r) => r.status !== 401), { requests: requests.length, unauthenticated: requests.filter((r) => r.status === 401).length }, { unauthenticated: 0 });
     ev.phase('publish', { iid: 1, sha: published.gitlab.sha });
 
-    let ui = await reopenTask();
+    let ui = await reopenTask(threadId);
     await waitUntil(async () => { ui = await uiState(page); return ui.remote === 'opened'; }, 30000, 'MR status rendered on the refreshed task page');
     ev.check('refreshed task page shows the MR read-back state and commit', ui.remote === 'opened' && ui.remoteText.includes('GitLab 上 MR：打开') && ui.remoteText.includes(String(published.gitlab.sha).slice(0, 8)), ui.remoteText, 'GitLab 上 MR：打开 … ' + String(published.gitlab.sha).slice(0, 8));
     ev.check('unlinked task offers the real Issue association control', ui.issueIid === null && ui.issueInput === '' && ui.issueLinkDisabled === true, { issueIid: ui.issueIid, issueInput: ui.issueInput, linkDisabled: ui.issueLinkDisabled }, { issueIid: null, issueInput: '', linkDisabled: true });
