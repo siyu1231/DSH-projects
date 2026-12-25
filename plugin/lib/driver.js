@@ -68,6 +68,8 @@ export class Driver {
     this.errors = new Map()
     this.installModelSelection = text.installModelSelection
     this.handoffMs = text.handoffMs ?? HANDOFF_MS
+    /** How long a pending wake stays visible as queued; the isolated verification profile widens this window to observe the real UI. */
+    this.debounceMs = text.debounceMs ?? DEBOUNCE_MS
     /** Replacement sessions made by opening the project conversation; their first wake still carries the continuity notice. */
     this.pendingContinuity = new Set()
     /** project id → the digest waiting to wake the project assistant: { first, timer } */
@@ -159,7 +161,7 @@ export class Driver {
       this.ctx.agents.withoutInitiator(() => this.run(projectId, key, slot)).catch((error) => {
         this.ctx.logger.warn(`mira-projects: wake for ${key} failed`, error)
       })
-    }, reason === 'handoff' ? this.handoffMs : DEBOUNCE_MS))
+    }, reason === 'handoff' ? this.handoffMs : this.debounceMs))
     this.store.touch()
   }
 
