@@ -1,7 +1,7 @@
 // Ticket #14 — external executors: Claude Code and Codex are configured through the existing project member
 // setting (由谁执行) and run as real child processes of the isolated DSH Web, backed only by the local CLI stub
-// under /verify/bin. A task handed to them carries the project instructions, the member role and the wake-up
-// request; the stub reads the task inbox through the plugin MCP bridge. Sign-in failures, failed exits, a
+// under /verify/bin. A task handed to them carries the project instructions, the member role, the task brief and
+// the wake-up request; the stub reads the task inbox through the plugin MCP bridge. Sign-in failures, failed exits, a
 // successful write-back, a message queued while the runner is working, session resume, and a full supervised
 // Web restart are all proven through the real UI and the state API.
 import fs from 'node:fs';
@@ -440,7 +440,7 @@ export async function runExternalRunners(page, options) {
     const ok = Boolean(want && want === snap.project.cwd && r.cwd === want && want !== '/verify' && want.startsWith('/verify/'));
     ev.check(prefix + '.handoffCwdIsProjectFolder', ok, { cwd: r.cwd, projectCwd: snap.project.cwd, workspace: ws }, { cwd: want, sameAsProjectFolder: true });
   };
-  const recordSummary = (r) => ({ provider: r.provider, invocation: r.invocation, mode: r.mode, at: r.at, exit: r.exit ?? null, stderr: r.stderr ?? null, cwd: r.cwd, resume: r.resume, resumeId: r.resumeId ?? null, sessionId: r.sessionId ?? null, hold: r.hold === true, argvs: r.argv, prompt: String(r.prompt || '').slice(0, 4000), inbox: String(r.inbox || '').slice(0, 4000), env: r.env });
+  const recordSummary = (r) => ({ provider: r.provider, invocation: r.invocation, mode: r.mode, at: r.at, exit: r.exit ?? null, stderr: r.stderr ?? null, cwd: r.cwd, resume: r.resume, resumeId: r.resumeId ?? null, sessionId: r.sessionId ?? null, hold: r.hold === true, argvs: r.argv, taskHandoff: (String(r.prompt || '').match(/当前任务：[^\n]*\n任务说明：[^\n]*/) || [null])[0], prompt: String(r.prompt || '').slice(0, 4000), inbox: String(r.inbox || '').slice(0, 4000), env: r.env });
 
   let claudeTask = null;
   let codexTask = null;
@@ -484,6 +484,7 @@ export async function runExternalRunners(page, options) {
     ev.check('claude.handoffPromptCarriesInstructions', String(r1.prompt || '').includes('MIRA_T14_INS'), String(r1.prompt || '').slice(0, 400), 'project instructions MIRA_T14_INS');
     ev.check('claude.handoffPromptCarriesMemberRole', String(r1.prompt || '').includes(EXT.claude.name) && String(r1.prompt || '').includes('MIRA_T14_PERSONA_CLAUDE'), String(r1.prompt || '').slice(0, 600), 'member name + persona');
     ev.check('claude.handoffPromptCarriesThreadAndBridge', String(r1.prompt || '').includes(TA) && String(r1.prompt || '').includes('Claude Code') && String(r1.prompt || '').includes('mira-project') && String(r1.prompt || '').includes('<mira-wake'), String(r1.prompt || '').slice(-500), 'thread id, runner name, mira-project MCP, mira-wake');
+    ev.check('claude.handoffPromptCarriesTaskBrief', String(r1.prompt || '').includes('当前任务：「' + EXT.taskA.title + '」') && String(r1.prompt || '').includes('任务说明：' + EXT.taskA.brief), recordSummary(r1).taskHandoff, { title: EXT.taskA.title, brief: EXT.taskA.brief });
     ev.check('claude.signedOutReadNoInbox', r1.inbox === undefined, r1.inbox ?? null, null);
 
     const s1 = await waitCard(TA, (card) => card.lastTurn && card.lastTurn.failed === true && typeof card.lastTurn.error === 'string', 30000, 'claude signed-out turn.failed recorded');
@@ -506,7 +507,7 @@ export async function runExternalRunners(page, options) {
     ev.check('claude.failedStubCall', r2.mode === 'fail' && r2.exit === 3 && String(r2.stderr || '').includes('stub cli failed: simulated backend error'), { mode: r2.mode, exit: r2.exit, stderr: r2.stderr }, { mode: 'fail', exit: 3 });
     ev.check('claude.failedCallStartedFreshSession', r2.sessionId === 'stub-claude-session-1' && r2.resume === false, { sessionId: r2.sessionId, resume: r2.resume, resumeId: r2.resumeId }, { sessionId: 'stub-claude-session-1', resume: false });
     checkEnv('claude.failedCall', r2);
-    ev.check('claude.failedPromptStillCarriesHandoff', String(r2.prompt || '').includes('MIRA_T14_INS') && String(r2.prompt || '').includes('MIRA_T14_PERSONA_CLAUDE') && String(r2.prompt || '').includes('Claude Code'), String(r2.prompt || '').slice(0, 400), 'instructions + persona + runner');
+    ev.check('claude.failedPromptStillCarriesHandoff', String(r2.prompt || '').includes('MIRA_T14_INS') && String(r2.prompt || '').includes('MIRA_T14_PERSONA_CLAUDE') && String(r2.prompt || '').includes('Claude Code') && String(r2.prompt || '').includes('任务说明：' + EXT.taskA.brief), recordSummary(r2).taskHandoff, 'instructions + persona + runner + task brief');
     const s2 = await waitCard(TA, (card) => card.lastTurn && card.lastTurn.failed === true && card.lastTurn.error === TX.claudeFail, 30000, 'claude failed turn recorded');
     const ev2 = eventRow(s2.card, 'Claude Code 这一轮没跑起来：');
     ev.check('claude.failedTimelineEvent', Boolean(ev2) && ev2.text.includes('claude 执行失败（exit 3）：stub cli failed: simulated backend error') && ev2.text.includes('可以在「执行」里换回 DeepSeek Harness'), ev2 && ev2.text, 'failed exit event with raw error');
@@ -527,9 +528,9 @@ export async function runExternalRunners(page, options) {
     const r3 = await waitInvocation('claude', 3, null, 40000, 'claude stub invocation #3 (retry succeeds)');
     ev.check('claude.retrySucceeded', r3.mode === 'ok' && r3.exit === undefined, { mode: r3.mode, exit: r3.exit, stderr: r3.stderr ?? null }, { mode: 'ok', exit: null });
     ev.check('claude.retryResumesStartedSession', r3.resume === true && r3.resumeId === 'stub-claude-session-1' && r3.argv.includes('--resume'), { resume: r3.resume, resumeId: r3.resumeId, argv: r3.argv }, { resume: true, resumeId: 'stub-claude-session-1' });
-    ev.check('claude.retryPromptCarriesHandoff', String(r3.prompt || '').includes('MIRA_T14_INS') && String(r3.prompt || '').includes('MIRA_T14_PERSONA_CLAUDE') && String(r3.prompt || '').includes(TA) && String(r3.prompt || '').includes(EXT.claude.label), String(r3.prompt || '').slice(0, 500), 'instructions + persona + thread + runner');
+    ev.check('claude.retryPromptCarriesHandoff', String(r3.prompt || '').includes('MIRA_T14_INS') && String(r3.prompt || '').includes('MIRA_T14_PERSONA_CLAUDE') && String(r3.prompt || '').includes(TA) && String(r3.prompt || '').includes(EXT.claude.label) && String(r3.prompt || '').includes('任务说明：' + EXT.taskA.brief), recordSummary(r3).taskHandoff, 'instructions + persona + thread + runner + task brief');
     const in3 = String(r3.inbox || '');
-    ev.check('claude.inboxReadGotTaskBriefAndUserMessages', in3.includes('MIRA_T14_BRIEF') && in3.includes(TX.m1) && in3.includes(TX.m2), in3.slice(0, 1500), 'task brief + ' + TX.m1 + ' + ' + TX.m2);
+    ev.check('claude.inboxReadGotRelayAndUserMessages', in3.includes(DISPATCH_A + ' 请开始这个任务。') && in3.includes(TX.m1) && in3.includes(TX.m2), in3.slice(0, 1500), DISPATCH_A + ' 请开始这个任务。 + ' + TX.m1 + ' + ' + TX.m2);
     const s3 = await waitUntil(async () => { const s = await cardOf(TA); const msg = s.card && assistantRow(s.card, TX.claudeReply1); return s.card && msg && idleAfter(s.card) ? { ...s, msg } : null; }, 30000, 'claude reply written back to the task');
     ev.check('claude.replyWrittenAsMemberAssistantMessage', s3.msg.author.id === wc.id && s3.msg.author.name === EXT.claude.name, { author: s3.msg.author, text: s3.msg.text }, { id: wc.id, name: EXT.claude.name, text: TX.claudeReply1 });
     ev.check('claude.resultEventDedupedAgainstReply', !(s3.card.timeline || []).some((r) => r.kind === 'event' && String(r.text || '') === '执行输出：' + TX.claudeReply1), (s3.card.timeline || []).filter((r) => r.kind === 'event').map((r) => r.text), 'no duplicate 执行输出 row for the mirrored reply');
@@ -616,6 +617,7 @@ export async function runExternalRunners(page, options) {
     const r6 = await waitInvocation('claude', 6, null, 40000, 'claude stub invocation #6 (after restart)');
     ev.check('claude.afterRestartResumesSameSession', r6.mode === 'ok' && r6.resume === true && r6.resumeId === 'stub-claude-session-1' && r6.argv.includes('--resume'), { mode: r6.mode, resume: r6.resume, resumeId: r6.resumeId, argv: r6.argv }, { mode: 'ok', resume: true, resumeId: 'stub-claude-session-1' });
     ev.check('claude.afterRestartInbox', String(r6.inbox || '').includes(TX.m6) && !String(r6.inbox || '').includes(TX.m4), String(r6.inbox || '').slice(0, 1200), 'inbox has ' + TX.m6 + ' only (earlier messages acked)');
+    ev.check('claude.everyHandoffPromptCarriedTaskBrief', callsOf('claude').length === 6 && callsOf('claude').every((r) => String(r.prompt || '').includes('任务说明：' + EXT.taskA.brief)), callsOf('claude').map((r) => ({ invocation: r.invocation, taskHandoff: recordSummary(r).taskHandoff })), 'all 6 handoff prompts include 任务说明：' + EXT.taskA.brief);
     const s6 = await waitUntil(async () => { const s = await cardOf(TA); const msg = s.card && assistantRow(s.card, TX.claudeAfterRestart); return s.card && msg && idleAfter(s.card) ? { ...s, msg } : null; }, 40000, 'claude reply after restart written back');
     ev.check('claude.afterRestartReplyWrittenBack', s6.msg.author.id === wc.id && s6.msg.author.name === EXT.claude.name, { author: s6.msg.author, text: s6.msg.text }, { id: wc.id, name: EXT.claude.name });
     const ui6 = await waitUntil(async () => { const d = await readDetail(page); return d.lines.some((l) => l.includes(EXT.claude.name + '：' + TX.claudeAfterRestart)) ? d : null; }, 20000, 'post-restart reply visible in task timeline');
@@ -643,7 +645,8 @@ export async function runExternalRunners(page, options) {
     ev.check('codex.handoffPromptCarriesInstructions', String(x1.prompt || '').includes('MIRA_T14_INS'), String(x1.prompt || '').slice(0, 400), 'project instructions MIRA_T14_INS');
     ev.check('codex.handoffPromptCarriesMemberRole', String(x1.prompt || '').includes(EXT.codex.name) && String(x1.prompt || '').includes('MIRA_T14_PERSONA_CODEX'), String(x1.prompt || '').slice(0, 600), 'member name + persona');
     ev.check('codex.handoffPromptCarriesThreadAndBridge', String(x1.prompt || '').includes(TB) && String(x1.prompt || '').includes('Codex') && String(x1.prompt || '').includes('mira-project') && String(x1.prompt || '').includes('<mira-wake'), String(x1.prompt || '').slice(-500), 'thread id, runner name, mira-project MCP, mira-wake');
-    ev.check('codex.inboxReadGotTaskBrief', String(x1.inbox || '').includes('MIRA_T14_CODEX_BRIEF'), String(x1.inbox || '').slice(0, 1500), 'task brief MIRA_T14_CODEX_BRIEF');
+    ev.check('codex.handoffPromptCarriesTaskBrief', String(x1.prompt || '').includes('当前任务：「' + EXT.taskB.title + '」') && String(x1.prompt || '').includes('任务说明：' + EXT.taskB.brief), recordSummary(x1).taskHandoff, { title: EXT.taskB.title, brief: EXT.taskB.brief });
+    ev.check('codex.inboxReadGotRelay', String(x1.inbox || '').includes(DISPATCH_B + ' 请开始这个任务。'), String(x1.inbox || '').slice(0, 1500), DISPATCH_B + ' 请开始这个任务。');
     const sx1 = await waitUntil(async () => { const s = await cardOf(TB); const c = s.card; return c && idleAfter(c) && c.runtime && c.runtime.externalSessionId === 'stub-codex-thread-1' ? s : null; }, 40000, 'codex first round ended with thread bound');
     ev.check('codex.firstRoundOutputProjectedWithoutReply', Boolean(eventRow(sx1.card, '执行输出：' + TX.codexFinal1)) && !(sx1.card.timeline || []).some((r) => r.kind === 'message' && r.author && r.author.kind === 'assistant'), { events: (sx1.card.timeline || []).filter((r) => r.kind === 'event').map((r) => r.text), assistant: (sx1.card.timeline || []).filter((r) => r.kind === 'message' && r.author && r.author.kind === 'assistant').length }, '执行输出：' + TX.codexFinal1 + ' and no assistant reply');
     ev.check('codex.firstRoundRecordsExternalSession', sx1.card.runtime.externalSessionId === 'stub-codex-thread-1' && Boolean(sx1.card.runtime.takeoverCommand) && sx1.card.runtime.provider === 'codex', sx1.card.runtime, { provider: 'codex', externalSessionId: 'stub-codex-thread-1', takeoverCommand: 'present' });
@@ -686,7 +689,8 @@ export async function runExternalRunners(page, options) {
     const x4 = await waitInvocation('codex', 4, null, 40000, 'codex stub invocation #4 (retry succeeds)');
     ev.check('codex.retrySucceeded', x4.mode === 'ok' && x4.exit === undefined, { mode: x4.mode, exit: x4.exit, stderr: x4.stderr ?? null }, { mode: 'ok', exit: null });
     ev.check('codex.retryResumesSameThread', x4.resume === true && x4.resumeId === 'stub-codex-thread-1' && x4.argv.includes('resume'), { resume: x4.resume, resumeId: x4.resumeId, argv: x4.argv }, { resume: true, resumeId: 'stub-codex-thread-1' });
-    ev.check('codex.retryPromptCarriesHandoff', String(x4.prompt || '').includes('MIRA_T14_INS') && String(x4.prompt || '').includes('MIRA_T14_PERSONA_CODEX') && String(x4.prompt || '').includes(TB) && String(x4.prompt || '').includes('Codex'), String(x4.prompt || '').slice(0, 500), 'instructions + persona + thread + runner');
+    ev.check('codex.retryPromptCarriesHandoff', String(x4.prompt || '').includes('MIRA_T14_INS') && String(x4.prompt || '').includes('MIRA_T14_PERSONA_CODEX') && String(x4.prompt || '').includes(TB) && String(x4.prompt || '').includes('Codex') && String(x4.prompt || '').includes('任务说明：' + EXT.taskB.brief), recordSummary(x4).taskHandoff, 'instructions + persona + thread + runner + task brief');
+    ev.check('codex.everyHandoffPromptCarriedTaskBrief', callsOf('codex').length === 4 && callsOf('codex').every((r) => String(r.prompt || '').includes('任务说明：' + EXT.taskB.brief)), callsOf('codex').map((r) => ({ invocation: r.invocation, taskHandoff: recordSummary(r).taskHandoff })), 'all 4 handoff prompts include 任务说明：' + EXT.taskB.brief);
     ev.check('codex.retryInboxHasUnackedUserMessages', String(x4.inbox || '').includes(TX.x1) && String(x4.inbox || '').includes(TX.x2), String(x4.inbox || '').slice(0, 1500), 'inbox has ' + TX.x1 + ' + ' + TX.x2);
     const sx4 = await waitUntil(async () => { const s = await cardOf(TB); const msg = s.card && assistantRow(s.card, TX.codexFinal2); return s.card && msg && idleAfter(s.card) ? { ...s, msg } : null; }, 40000, 'codex reply written back to the task');
     ev.check('codex.replyWrittenAsMemberAssistantMessage', sx4.msg.author.id === wx.id && sx4.msg.author.name === EXT.codex.name, { author: sx4.msg.author, text: sx4.msg.text }, { id: wx.id, name: EXT.codex.name, text: TX.codexFinal2 });

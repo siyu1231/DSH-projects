@@ -26,10 +26,15 @@ if (provider === 'claude') {
   const server = config.mcpServers['mira-project']
   mcpCommand = server.command;mcpArgs = server.args
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
-  lines.once('line', () => { lines.close();run().catch(fail) })
+  lines.once('line', line => {
+    lines.close()
+    if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG + '.prompt', JSON.stringify(JSON.parse(line).message.content[0].text) + '\n')
+    run().catch(fail)
+  })
 } else {
   const entry = args.find(value => value.startsWith('mcp_servers.mira-project.args='))
   mcpCommand = process.execPath;mcpArgs = JSON.parse(entry.slice('mcp_servers.mira-project.args='.length))
+  if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG + '.prompt', JSON.stringify(args.at(-1)) + '\n')
   run().catch(fail)
 }
 function fail(error) { console.error(error);process.exit(1) }
@@ -103,7 +108,8 @@ for (const provider of ['claude', 'codex']) {
     const { projectId } = actions.createProject({ name: '外部执行' })
     const project = store.get(projectId)
     project.members.find(member => member.id === 'engineer').runtimeSelection = { provider, deviceId: 'local' }
-    const { threadId } = actions.openThread(project, { title: '验证接入', brief: '走一遍', assignee: '工程师' })
+    const brief = `交付说明 ${provider}：核对关键结论`
+    const { threadId } = actions.openThread(project, { title: '验证接入', brief, assignee: '工程师' })
     const key = workerKey(threadId)
     const slot = { running: false, again: false, reason: 'spawn', wokenThrough: 0 }
     await driver.run(projectId, key, slot)
@@ -126,6 +132,9 @@ for (const provider of ['claude', 'codex']) {
     assert.equal(replies.every(message => message.text === `${provider} 已交付`), true)
     const invocations = readFileSync(logPath, 'utf8').trim().split('\n').map(JSON.parse)
     assert.equal(invocations.length, 2)
+    const prompts = readFileSync(logPath + '.prompt', 'utf8').trim().split('\n').map(JSON.parse)
+    assert.equal(prompts.length, 2)
+    assert.equal(prompts.every(prompt => prompt.includes('任务说明：' + brief)), true, 'every external turn carries the task brief in its handoff prompt')
     const flag = provider === 'claude' ? '--model' : '-m', modelOf = argv => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : null
     assert.equal(modelOf(invocations[0]), `cfg-${provider}`, 'the configured model while the task has no pick')
     assert.equal(modelOf(invocations[1]), `pick-${provider}`, "the task's own pick on its next round")
