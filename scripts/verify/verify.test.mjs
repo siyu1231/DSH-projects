@@ -24,6 +24,7 @@ import {
   removeRunDir,
   resolveOwnedRunDir,
 } from './lib/safety.mjs';
+import { planFor, STUB_TOOL_NAME, STUB_TOOL_REPLY } from './container/stub-model.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const RUN_ID = '20261225T090000-abcdef12';
@@ -426,4 +427,46 @@ test('scripts forbid the shell home-variable name and cleanup never shells out',
   assert.equal(cleanupText.includes('child_process'), false);
   assert.equal(safetyText.includes('child_process'), false);
   assert.equal(/Remove-Item/.test(cleanupText + safetyText), false);
+});
+
+test('project-chat scripted trigger survives DSH 0.3 content parts and trailing injected user-role context', () => {
+  const messages = [
+    { role: 'system', content: '# 项目协作\n你是项目助理。' },
+    { role: 'user', content: [{ type: 'text', text: '请协调者查看项目线程并回复。' }] },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>runtime context</system-reminder>' }] },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>skill catalog</system-reminder>' }] },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>time context</system-reminder>' }] },
+  ];
+  const tools = [{ type: 'function', function: { name: STUB_TOOL_NAME } }];
+  const plan = planFor({ messages, tools }, null);
+  assert.equal(plan.mode, 'tool_call');
+  assert.equal(plan.tool.name, STUB_TOOL_NAME);
+  assert.equal(plan.prompt.chatTrigger, true);
+
+  const continued = planFor({
+    messages: [
+      ...messages,
+      { role: 'assistant', content: '', tool_calls: [{ id: 'call-1', type: 'function', function: { name: STUB_TOOL_NAME, arguments: '{"state":"all"}' } }] },
+      { role: 'tool', tool_call_id: 'call-1', content: '[]' },
+    ],
+    tools,
+  }, null);
+  assert.equal(continued.mode, 'final_text');
+  assert.equal(continued.text, STUB_TOOL_REPLY);
+  assert.equal(continued.prompt.chatTrigger, true);
+});
+
+test('an older project-chat trigger does not leak into a later injected reminder turn', () => {
+  const body = {
+    messages: [
+      { role: 'system', content: '# 项目协作\n你是项目助理。' },
+      { role: 'user', content: '请协调者查看项目线程并回复。' },
+      { role: 'assistant', content: 'MIRA_CHAT_TOOL_OK' },
+      { role: 'user', content: [{ type: 'text', text: '<system-reminder>time context</system-reminder>' }] },
+    ],
+    tools: [{ type: 'function', function: { name: STUB_TOOL_NAME } }],
+  };
+  const plan = planFor(body, null);
+  assert.equal(plan.mode, 'plain');
+  assert.equal(plan.prompt.chatTrigger, false);
 });
