@@ -69,6 +69,7 @@ test('a failed outside turn reads as a failure in the banner and icon, and a ret
   const view = threadOf(f)
   assert.equal(view.runtime.provider, 'claude')
   assert.equal(view.lastTurn.failed, true)
+  assert.equal(client.turnFailureNotice(view), '唤醒失败：' + login, 'the task screen carries the sign-in hint')
   assert.equal(view.experience.reason, '执行失败')
   assert.equal(client.taskStatus(view), 'failed')
   const [head, detail] = [...client.bannerOf({ id: f.projectId, files: [] }, view)]
@@ -81,6 +82,7 @@ test('a failed outside turn reads as a failure in the banner and icon, and a ret
   f.store.append(f.projectId, { type: 'turn.ended', key: f.key, silent: false, unanswered: false, failed: false })
   const retried = threadOf(f)
   assert.equal(retried.lastTurn.failed, false)
+  assert.equal(client.turnFailureNotice(retried), null, 'a successful retry clears the hint')
   assert.equal(retried.experience.reason, '等待继续')
   assert.equal(client.taskStatus(retried), 'working')
   assert.equal([...client.bannerOf({ id: f.projectId, files: [] }, retried)][0], '进行中')
@@ -89,6 +91,7 @@ test('a failed outside turn reads as a failure in the banner and icon, and a ret
 test('the failure presentation is only for outside runners; DSH tasks keep their own state', () => {
   const dsh = { state: 'working', runtime: { provider: 'dsh' }, lastTurn: { failed: true }, experience: { summary: { next: '查看执行记录，确认恢复方式' } } }
   assert.equal(client.taskStatus(dsh), 'working')
+  assert.equal(client.turnFailureNotice(dsh), null, 'DSH failures keep their own presentation')
   assert.equal([...client.bannerOf({ id: 'p', files: [] }, dsh)][0], '进行中')
   const unbound = { state: 'working', lastTurn: { failed: true }, experience: { summary: { next: '查看执行记录，确认恢复方式' } } }
   assert.equal(client.taskStatus(unbound), 'working')

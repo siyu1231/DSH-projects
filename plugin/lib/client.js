@@ -2820,6 +2820,7 @@ window.__ModuleLoader__.load({
 			// A board of what the owner needs, in the order they read it: where it stands, why it exists, what came out, how it went.
 			return h(React.Fragment, null,
 				h(TaskBanner, { project, thread, action: reviewAction }),
+				turnFailureNotice(thread) ? h("div", { className: "mp-notice mp-warn", role: "alert" }, turnFailureNotice(thread)) : null,
 				acceptError ? h("p", { className: "mp-error", role: "alert" }, acceptError) : null,
 				brief || asked.length || related ? h(CardGroup, { label: "背景" },
 					brief ? h("div", { className: "mp4-says" }, h(Clamp, { text: brief })) : null,
@@ -2953,6 +2954,10 @@ window.__ModuleLoader__.load({
 				action || null);
 		}
 
+		/** An outside runner's failed round, shown where the task is read: its sign-in hint or error, cleared by the next successful round. */
+		function turnFailureNotice(thread) {
+			return isOutside(thread) && thread.lastTurn?.failed ? `唤醒失败：${thread.lastTurn.error || "未知错误"}` : null;
+		}
 		/** The banner's two lines: the state in words, then when it was delivered and how many files, or what is happening now. */
 		function bannerOf(project, thread) {
 			const exp = thread.experience || {}, summary = exp.summary || {}, files = deliveredFiles(project, thread);
@@ -6580,6 +6585,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 
 		exports.apply = apply;
 		exports.inject = inject;
+		exports.turnFailureNotice = turnFailureNotice;
 		exports.executionRows = executionRows; exports.threadCardsFromResult = threadCardsFromResult; exports.ListThreadsView = ListThreadsView;
 		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.boardColumn = boardColumn; exports.boardColumns = boardColumns; exports.assigneeChoices = assigneeChoices; exports.TASK_STATE_OPTIONS = TASK_STATE_OPTIONS; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow; exports.taskBrief = taskBrief; exports.waitsOnYou = waitsOnYou;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;

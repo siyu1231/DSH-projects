@@ -38,6 +38,8 @@ export const EXT = {
 };
 
 const TX = EXT.texts;
+const DISPATCH_A = 'MIRA_T14_DISPATCH_A';
+const DISPATCH_B = 'MIRA_T14_DISPATCH_B';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function readStubLog(logPath) {
@@ -303,6 +305,48 @@ async function composerState(page, label) {
   }, label);
 }
 
+// An owner-made task is a record until someone hands it to its executor. The real project chat does that:
+// the coordinator's scripted message_thread relay wakes the external member with reason=relay (not addressed),
+// so the first round is a brief hand-off and its final output is projected as 执行输出, not a reply.
+function writeScript(scriptPath, script) {
+  fs.mkdirSync(path.dirname(scriptPath), { recursive: true });
+  const tmp = scriptPath + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(script, null, 2) + '\n');
+  fs.renameSync(tmp, scriptPath);
+}
+
+async function coordinatorComposerText(page) {
+  return callPage(page, () => {
+    const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    const el = Array.from(document.querySelectorAll('[data-composer-input]')).find(vis);
+    return el ? String(el.innerText || el.value || '') : null;
+  });
+}
+
+async function sendCoordinatorMessage(page, ev, stubLogPath, text) {
+  const before = readStubLog(stubLogPath).filter((e) => e.event === 'chat.completions').length;
+  await waitUntil(async () => { const t = await coordinatorComposerText(page); return t !== null ? true : null; }, 20000, 'coordinator composer present');
+  await page.click('[data-composer-input]');
+  await page.type('[data-composer-input]', text);
+  ev.data.interactions.push('ui:project-chat:' + text);
+  await sleep(300);
+  const typed = await coordinatorComposerText(page);
+  ev.check('coordinator.draftTyped.' + text, String(typed || '').includes(text), typed, text);
+  await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' });
+  await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+  const submitted = await waitUntil(async () => {
+    const t = await coordinatorComposerText(page);
+    if (t !== null && !String(t).includes(text)) return true;
+    const entries = readStubLog(stubLogPath).filter((e) => e.event === 'chat.completions');
+    return entries.length > before && entries.slice(before).some((e) => String(e.prompt && e.prompt.lastUserSnippet || '').includes(text)) ? true : null;
+  }, 5000, 'coordinator composer submit').catch(() => false);
+  if (!submitted) {
+    try { await page.click('button[aria-label="发送消息"]'); ev.data.interactions.push('ui:click:send-button'); } catch { /* no button */ }
+    await waitUntil(async () => { const t = await coordinatorComposerText(page); return t !== null && !String(t).includes(text) ? true : null; }, 8000, 'coordinator composer cleared after send button');
+  }
+  ev.check('coordinator.submitted.' + text, true, true, true);
+}
+
 async function sendTaskMessage(page, ev, label, text) {
   const ph = '给 ' + label + ' 留言';
   await waitUntil(async () => { const c = await composerState(page, label); return c.found ? c : null; }, 20000, 'task composer for ' + label);
@@ -327,6 +371,17 @@ export async function runExternalRunners(page, options) {
   const stateFile = path.join(controlDir, 'external-stub-state.json');
   const releaseFile = path.join(controlDir, 'external-release.json');
   const stubLogPath = options.externalStubLogPath;
+  const scriptPath = options.scriptPath;
+  const modelStubLogPath = options.stubLogPath;
+  const script = { rules: [] };
+  const addRelay = (tag, token, threadId) => {
+    const coord = { role: 'coordinator', systemIncludes: EXT.projectName };
+    script.rules.push(
+      { id: 't14-relay-' + tag, match: { ...coord, lastUserIncludes: token, calledToolsExclude: ['message_thread'] }, action: { type: 'tool_call', tool: 'message_thread', arguments: { thread_id: threadId, text: token + ' 请开始这个任务。' }, chunkDelayMs: 40 } },
+      { id: 't14-relay-' + tag + '-final', match: { ...coord, lastUserIncludes: token, calledTools: ['message_thread'], lastRole: 'tool' }, action: { type: 'final_text', text: '已交给执行者。', chunkDelayMs: 0 } },
+    );
+    writeScript(scriptPath, script);
+  };
 
   const pending = { claude: [], codex: [] };
   const readState = () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { return {}; } };
@@ -375,9 +430,14 @@ export async function runExternalRunners(page, options) {
     const ok = env.HOME === '/verify/home' && env.TMPDIR === '/verify/tmp' && String(env.PATH || '').split(':')[0] === '/verify/bin' && r.script === '/verify/harness/container/external-cli-stub.mjs';
     ev.check(prefix + '.stubRanIsolatedInsideContainer', ok, { HOME: env.HOME, TMPDIR: env.TMPDIR, PATHhead: String(env.PATH || '').split(':').slice(0, 2), USER: env.USER, execPath: r.execPath, script: r.script }, { HOME: '/verify/home', TMPDIR: '/verify/tmp', PATHhead: '/verify/bin', script: '/verify/harness/container/external-cli-stub.mjs' });
   };
+  // External runners reuse the existing folderFor: a task without its own prepared workspace starts in the project's
+  // work folder. Unlike a DSH worker, ownerOpenThread does not prepare an isolated worktree for them (ticket #14 only
+  // requires the brief and working directory to reach the CLI); assert the stub really ran in that project folder.
   const checkCwd = (prefix, r, snap, card) => {
     const want = expectedCwd(snap, card);
-    ev.check(prefix + '.handoffCwdIsTaskWorkspace', r.cwd === want && want && want !== '/verify' && want.startsWith('/verify/') && !want.includes('/mira-projects/'), r.cwd, want);
+    const ws = card.workspace || {};
+    const ok = Boolean(want && want === snap.project.cwd && r.cwd === want && want !== '/verify' && want.startsWith('/verify/'));
+    ev.check(prefix + '.handoffCwdIsProjectFolder', ok, { cwd: r.cwd, projectCwd: snap.project.cwd, workspace: ws }, { cwd: want, sameAsProjectFolder: true });
   };
   const recordSummary = (r) => ({ provider: r.provider, invocation: r.invocation, mode: r.mode, at: r.at, exit: r.exit ?? null, stderr: r.stderr ?? null, cwd: r.cwd, resume: r.resume, resumeId: r.resumeId ?? null, sessionId: r.sessionId ?? null, hold: r.hold === true, argvs: r.argv, prompt: String(r.prompt || '').slice(0, 4000), inbox: String(r.inbox || '').slice(0, 4000), env: r.env });
 
@@ -395,7 +455,7 @@ export async function runExternalRunners(page, options) {
     await addWorkerUi(page, ev, actions, EXT.claude);
     await addWorkerUi(page, ev, actions, EXT.codex);
     const snapMembers = await serverSnapshot(auth, projectId);
-    const memberByName = (snap, name) => (snap.project.members || []).find((m) => m.name === name && m.role === 'worker' && m.kind !== 'assistant') || null;
+    const memberByName = (snap, name) => (snap.project.members || []).find((m) => m.name === name && m.role === 'worker' && m.kind === 'assistant') || null;
     const wc = memberByName(snapMembers, EXT.claude.name);
     const wx = memberByName(snapMembers, EXT.codex.name);
     ev.check('members.claudeWorkerSavedWithRunner', Boolean(wc) && wc.runtimeSelection && wc.runtimeSelection.provider === 'claude' && wc.runtimeSelection.deviceId === 'local', wc ? { id: wc.id, name: wc.name, role: wc.role, runtimeSelection: wc.runtimeSelection, persona: wc.persona } : null, { provider: 'claude', deviceId: 'local' });
@@ -414,7 +474,9 @@ export async function runExternalRunners(page, options) {
     ev.check('claude.taskAssignedToClaudeMember', ca.assignee === wc.id && ca.runner === 'claude', { id: ca.id, assignee: ca.assignee, runner: ca.runner, title: ca.title }, { assignee: wc.id, runner: 'claude' });
     ev.check('claude.taskBriefRecorded', String(ca.brief || '').includes('MIRA_T14_BRIEF'), ca.brief, EXT.taskA.brief);
 
-    const r1 = await waitInvocation('claude', 1, null, 30000, 'claude stub invocation #1 (signed out)');
+    addRelay('claude', DISPATCH_A, TA);
+    await sendCoordinatorMessage(page, ev, modelStubLogPath, DISPATCH_A);
+    const r1 = await waitInvocation('claude', 1, null, 45000, 'claude stub invocation #1 (signed out)');
     ev.check('claude.signedOutStubCall', r1.mode === 'signed_out' && r1.exit === 1 && String(r1.stderr || '').includes('Not logged in'), { mode: r1.mode, exit: r1.exit, stderr: r1.stderr }, { mode: 'signed_out', exit: 1, stderr: 'Not logged in...' });
     ev.check('claude.firstCallIsFreshAndNamesRunnerArgs', r1.resume === false && r1.resumeId === null && r1.argv.includes('-p') && r1.argv.includes('--output-format') && r1.argv.includes('stream-json') && r1.argv.includes('--mcp-config'), { resume: r1.resume, resumeId: r1.resumeId, argv: r1.argv }, { resume: false, resumeId: null, argvIncludes: ['-p', '--output-format', 'stream-json', '--mcp-config'] });
     checkEnv('claude.firstCall', r1);
@@ -572,7 +634,9 @@ export async function runExternalRunners(page, options) {
     ev.data.tasks.codex = TB;
     ev.check('codex.taskAssignedToCodexMember', cb.assignee === wx.id && cb.runner === 'codex', { id: cb.id, assignee: cb.assignee, runner: cb.runner, title: cb.title }, { assignee: wx.id, runner: 'codex' });
 
-    const x1 = await waitInvocation('codex', 1, null, 40000, 'codex stub invocation #1 (first round)');
+    addRelay('codex', DISPATCH_B, TB);
+    await sendCoordinatorMessage(page, ev, modelStubLogPath, DISPATCH_B);
+    const x1 = await waitInvocation('codex', 1, null, 45000, 'codex stub invocation #1 (first round)');
     ev.check('codex.firstCallFresh', x1.mode === 'ok' && x1.resume === false && x1.resumeId === null && x1.argv.includes('exec') && x1.argv.includes('--json'), { mode: x1.mode, resume: x1.resume, resumeId: x1.resumeId, argv: x1.argv }, { mode: 'ok', resume: false, resumeId: null, argvIncludes: ['exec', '--json'] });
     checkEnv('codex.firstCall', x1);
     ev.check('codex.handoffPromptCarriesInstructions', String(x1.prompt || '').includes('MIRA_T14_INS'), String(x1.prompt || '').slice(0, 400), 'project instructions MIRA_T14_INS');

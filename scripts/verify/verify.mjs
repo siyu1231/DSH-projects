@@ -1263,7 +1263,8 @@ async function main() {
         await page.goto(launchUrl, { timeoutMs: 60000 });
         const result = await runExternalRunners(page, {
           evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'external',
-          controlPath: path.join(runDir, 'control'), externalStubLogPath: path.join(runDirs.logs, 'external-cli-stub.jsonl'), runDir,
+          controlPath: path.join(runDir, 'control'), externalStubLogPath: path.join(runDirs.logs, 'external-cli-stub.jsonl'),
+          scriptPath: path.join(runDirs.config, 'stub-script.json'), stubLogPath: path.join(runDirs.logs, 'model-stub.log'), runDir,
           restart: async (name) => {
             const evidence = await restartWeb(undefined, 'external-restart-' + name + '.json');
             restarts.push({ name, file: 'evidence/external-restart-' + name + '.json', generation: evidence.generation, oldPid: evidence.oldPid, newPid: evidence.newPid, oldExit: evidence.oldExit, sameContainer: evidence.sameContainer });
