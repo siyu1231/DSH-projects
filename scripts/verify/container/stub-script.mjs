@@ -37,11 +37,17 @@ export function requestContext(body) {
       : systemText.includes('## 你不接活') ? 'mira' : 'other';
   const threadMatch = /你负责一个线程，线程 id 是 (t_[0-9a-f]+)/.exec(systemText);
   const lastRole = messages.length > 0 ? messages[messages.length - 1]?.role ?? null : null;
-  const lastUserIndex = messages.findLastIndex((message) => message?.role === 'user');
+  // DSH 0.3 appends its repeat-call guard as a user-role message after the tool result.
+  // It is framework feedback on the call just made, not a new user turn or wake: keep
+  // selecting the wake that initiated this tool round so scripted rules still see its result.
+  const repeatCallNotice = (message) => message?.role === 'user'
+    && textOf(message).trim().startsWith('You are repeating the exact same tool call with identical arguments.');
+  const lastUserIndex = messages.findLastIndex((message) => message?.role === 'user' && !repeatCallNotice(message));
   // DSH 0.3 may append a system-reminder as its own user message after the wake text.
   let wakeStart = lastUserIndex;
   while (wakeStart > 0 && messages[wakeStart - 1]?.role === 'user') wakeStart -= 1;
   const lastUser = lastUserIndex >= 0 ? messages.slice(wakeStart, lastUserIndex + 1).map(textOf).join('\n') : '';
+  // Include the assistant call, its tool result and any trailing guard notice after the wake.
   const after = lastUserIndex >= 0 ? messages.slice(lastUserIndex + 1) : [];
   const calledToolsAfterUser = [];
   for (const message of after) {

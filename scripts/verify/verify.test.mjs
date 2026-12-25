@@ -470,3 +470,42 @@ test('an older project-chat trigger does not leak into a later injected reminder
   assert.equal(plan.mode, 'plain');
   assert.equal(plan.prompt.chatTrigger, false);
 });
+
+test('a DSH repeat-call guard after the third inbox_read keeps the GitLab MR summary on its wake turn', () => {
+  const coordinator = '# 项目协作\n你是项目「T13 GitLab 本地集成」的项目助理。\n## 你的角色：只协调，不亲自干活\n';
+  const wake = '<mira-wake project=\"T13 GitLab 本地集成\" reason=\"gitlab\" unread=\"1\">收件箱更新：1 条未读。</mira-wake>';
+  const tools = ['inbox_read', 'no_reply', 'post_message'].map((name) => ({ type: 'function', function: { name } }));
+  const coord = { role: 'coordinator', systemIncludes: 'T13 GitLab 本地集成' };
+  const onWake = { ...coord, lastUserIncludes: '<mira-wake' };
+  const script = { rules: [
+    { id: 'gitlab-coord-read', match: { ...onWake, calledToolsExclude: ['inbox_read'] }, action: { type: 'tool_call', tool: 'inbox_read', arguments: {}, chunkDelayMs: 40 } },
+    { id: 'gitlab-coord-note-summary', match: { ...onWake, calledTools: ['inbox_read'], toolResultIncludes: ['WEB13_EXTERNAL_NOTE_13', 'gitlab_note'] }, action: { type: 'final_text', text: 'GitLab 新评论摘要：WEB13_EXTERNAL_NOTE_13' } },
+    { id: 'gitlab-coord-issue-summary', match: { ...onWake, calledTools: ['inbox_read'], toolResultIncludes: ['gitlab_issue', '状态变为 closed'] }, action: { type: 'final_text', text: 'GitLab 状态摘要：Issue #5 已关闭' } },
+    { id: 'gitlab-coord-mr-summary', match: { ...onWake, calledTools: ['inbox_read'], toolResultIncludes: ['gitlab_mr_change', '状态变为 closed'] }, action: { type: 'final_text', text: 'GitLab 状态摘要：MR !1 已关闭' } },
+  ] };
+  const first = planFor({ messages: [
+    { role: 'system', content: coordinator },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>runtime context</system-reminder>' }] },
+    { role: 'user', content: [{ type: 'text', text: wake }] },
+  ], tools }, script);
+  assert.equal(first.mode, 'tool_call');
+  assert.equal(first.tool.name, 'inbox_read');
+
+  const mrResult = '<item seq=\"39\" kind=\"gitlab_mr_change\">GitLab 状态变化：MR !1「票据13：验证 GitLab 双向同步」状态变为 closed。</item>\n未读已全部读完。';
+  const continued = planFor({ messages: [
+    { role: 'system', content: coordinator },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>runtime context</system-reminder>' }] },
+    { role: 'user', content: [{ type: 'text', text: wake }] },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'call_3_inbox_read', type: 'function', function: { name: 'inbox_read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_3_inbox_read', content: mrResult },
+    // Exact DSH 0.3 shape observed on the third identical inbox_read: content parts in an extra user message.
+    { role: 'user', content: [{ type: 'text', text: 'You are repeating the exact same tool call with identical arguments. Carefully analyze the previous result before calling again: if the task is not complete, try a different approach or different arguments instead of repeating the call.' }] },
+  ], tools }, script);
+  assert.equal(continued.mode, 'final_text');
+  assert.equal(continued.ruleId, 'gitlab-coord-mr-summary');
+  assert.equal(continued.text, 'GitLab 状态摘要：MR !1 已关闭');
+  assert.equal(continued.prompt.wakeReason, 'gitlab');
+  assert.deepEqual(continued.prompt.calledToolsAfterUser, ['inbox_read']);
+  assert.match(continued.prompt.toolResultSnippet, /gitlab_mr_change/);
+  assert.match(continued.toolResults.at(-1).content, /状态变为 closed/);
+});
