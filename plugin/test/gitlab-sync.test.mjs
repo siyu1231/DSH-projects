@@ -143,8 +143,10 @@ test('posting comments calls GitLab and does not echo the owner comment back as 
   assert.equal(posted.length, 2); assert.equal(posted.at(-1).target, 'issue'); assert.equal(posted.at(-1).iid, 5)
   assert.match(renderItem(env.project, posted.at(-1)), /kind="gitlab_comment"/)
   const before = env.project.events.filter(e => e.type === 'gitlab.note.received').length
+  const changesBefore = env.project.events.filter(e => e.type.startsWith('gitlab.') && e.type.endsWith('.changed')).length
   await env.workflow.syncNow(env.project.id, env.thread.id)
   assert.equal(env.project.events.filter(e => e.type === 'gitlab.note.received').length, before, 'owner comments are never replayed as external notes')
+  assert.equal(env.project.events.filter(e => e.type.startsWith('gitlab.') && e.type.endsWith('.changed')).length, changesBefore, 'filling in MR metadata after publish is not a status change')
   await assert.rejects(env.workflow.comment(env.project.id, env.thread.id, '   '), /不能为空/)
   assert.equal(env.project.events.filter(e => e.type === 'gitlab.note.posted').length, 2)
 })

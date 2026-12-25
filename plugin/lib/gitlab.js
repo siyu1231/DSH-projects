@@ -332,7 +332,9 @@ export class GitLabWorkflow {
       if (state.issue) issue = this.issueFields(config, await this.request(config, `/issues/${state.issue.iid}`), state.issue.iid)
       if (mr) {
         const previous = state.remote
-        const changed = !previous || ['state', 'sha', 'title', 'webUrl', 'updatedAt'].some(key => (previous[key] ?? null) !== (mr[key] ?? null))
+        // mr.published records state/sha only; don't report metadata enrichment as an external MR change.
+        const changed = !previous || ['state', 'sha'].some(key => (previous[key] ?? null) !== (mr[key] ?? null))
+          || ['title', 'webUrl', 'updatedAt'].some(key => previous[key] != null && previous[key] !== mr[key])
         if (changed) this.inbound(project, thread, { type: 'gitlab.mr.changed', iid: state.iid, remote: mr })
       }
       if (issue) {
