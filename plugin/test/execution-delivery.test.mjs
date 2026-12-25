@@ -159,7 +159,7 @@ test('only new or changed work-folder files are published, and an unchanged file
   assert.equal(w.files.list(w.projectId).filter(f => f.path === 'out/a.txt').length, 1, 'one project file, two versions')
 })
 
-test('a failed turn is recorded as failed, is not nudged into a retry, is not acknowledged, and half-written files are not collected', async t => {
+test('a failed turn is recorded as failed, is not nudged, retries the same batch a bounded number of times without acknowledging it, and half-written files are not collected', async t => {
   const w = await world(t, {
     onFollowup(agent, message, api) {
       if (isNudge(message)) return
@@ -173,12 +173,38 @@ test('a failed turn is recorded as failed, is not nudged into a retry, is not ac
   const pending = w.store.unread(w.project(), w.key).length
   await w.driver.run(w.projectId, w.key, slot())
   const project = w.project()
-  assert.equal(w.agents.get(w.created[0]).sent.length, 1, 'failed turn was not nudged')
+  const sent = w.agents.get(w.created[0]).sent
+  assert.equal(sent.length, 4, 'the wake is retried a bounded number of times (initial + 3)')
+  assert.equal(sent.filter(text => isNudge({ content: [{ type: 'text', text }] })).length, 0, 'a failed turn is never nudged as if it had answered silently')
+  assert.ok(sent.every(text => /unread="2"/.test(text)), 'every retry re-announces the same unread batch')
+  assert.equal(new Set(sent.map(text => text.match(/said="[^"]+"/)[0])).size, 1, 'the same unread said-id is re-announced')
+  assert.match(sent[0], /reason="message"/); assert.ok(sent.slice(1).every(text => /reason="retry"/.test(text)), 'retries say why they came')
   assert.equal(project.turns.get(w.key).failed, true)
   assert.match(project.turns.get(w.key).error, /model request failed: 500/)
   assert.equal(w.store.unread(project, w.key).length, pending, 'unacknowledged: a later wake re-announces it')
   assert.equal(project.inflight.has(w.key), false, 'not left in flight forever')
   assert.equal(w.files.list(w.projectId).length, 0, 'half-written files from a failed turn are not delivered')
+})
+
+test('a wake that fails twice recovers on the next retry and acknowledges the batch when it answers', async t => {
+  let attempts = 0
+  const w = await world(t, {
+    onFollowup(agent, message, api) {
+      if (isNudge(message)) return
+      if (++attempts > 2) return api.driver.replied(agent.id)
+      agent.emit('agent/error', { error: new Error('model request failed: 500') })
+    },
+    async whenIdle(agent) { agent.status = 'idle' },
+  })
+  w.actions.ownerPost({ projectId: w.projectId, threadId: w.threadId, text: '请交付' })
+  const newest = w.store.unread(w.project(), w.key).at(-1).seq
+  await w.driver.run(w.projectId, w.key, slot())
+  const project = w.project()
+  assert.equal(w.agents.get(w.created[0]).sent.length, 3, 'two failures, then one successful retry of the same words')
+  assert.equal(project.turns.get(w.key).failed, false)
+  assert.equal(project.turns.get(w.key).cursor, newest)
+  assert.equal(w.store.unread(project, w.key).length, 0, 'the answered batch is acknowledged exactly when the retry answers')
+  assert.equal(project.inflight.has(w.key), false)
 })
 
 test('a restart with an auto-resumed running turn adopts it: no second wake, the answer and files are recorded, the batch is acknowledged', async t => {
