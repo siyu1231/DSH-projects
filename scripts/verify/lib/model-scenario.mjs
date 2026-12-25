@@ -99,7 +99,8 @@ function effortIds(model) {
 
 async function readSettingsUi(page) {
   return callPage(page, () => {
-    const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    // A closed <details> still gives its descendants layout boxes; require real rendered visibility.
+    const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && (typeof el.checkVisibility !== 'function' || el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true })); };
     const pane = Array.from(document.querySelectorAll('.mp4-tabpane')).find(vis);
     const form = pane ? pane.querySelector('form.mp-project-settings') : null;
     if (!form) return { missing: true };
@@ -118,6 +119,27 @@ async function readSettingsUi(page) {
 }
 
 const selectByAria = (settings, aria) => (settings.selects || []).find((s) => s.aria === aria) || null;
+
+// Reopened project settings mount with the worker fields collapsed. Open the fold with a real
+// mouse click before reading/touching member controls, then require the control to be rendered.
+async function expandWorkersFold(page, modelAria) {
+  const read = () => callPage(page, (aria) => {
+    const form = document.querySelector('.mp4-tabpane form.mp-project-settings');
+    const details = form ? form.querySelector('details.mp-workers-fold') : null;
+    const target = form ? Array.from(form.querySelectorAll('select')).find((el) => el.getAttribute('aria-label') === aria) : null;
+    const r = target ? target.getBoundingClientRect() : null;
+    const s = target ? getComputedStyle(target) : null;
+    const rendered = Boolean(target && r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && (typeof target.checkVisibility !== 'function' || target.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true })));
+    return { found: Boolean(details), open: Boolean(details && details.open), memberControlRendered: rendered };
+  }, modelAria);
+  const before = await read();
+  if (!before.found) throw new Error('worker settings fold not found');
+  if (!before.open) {
+    await page.click('form.mp-project-settings details.mp-workers-fold > summary');
+    await waitUntil(async () => (await read()).open, 10000, 'worker details open after real mouse click');
+  }
+  return { before, after: await read() };
+}
 
 async function readTaskRunner(page) {
   return callPage(page, () => {
@@ -311,6 +333,8 @@ export async function runModelSelection(page, options) {
     await waitPane(page, 'form.mp-project-settings', 20000, '项目设置 form');
     const modelAria = MOD.workerName + '使用模型';
     const effortAria = MOD.workerName + '推理强度';
+    const firstFold = await expandWorkersFold(page, modelAria);
+    ev.check('settings.memberControlsAppearOnlyAfterRealFoldExpand', firstFold.before.open === false && firstFold.before.memberControlRendered === false && firstFold.after.open === true && firstFold.after.memberControlRendered === true, firstFold, { before: { open: false, memberControlRendered: false }, after: { open: true, memberControlRendered: true } });
     await waitUntil(async () => {
       const s = await readSettingsUi(page);
       const sel = selectByAria(s, modelAria);
@@ -514,6 +538,7 @@ export async function runModelSelection(page, options) {
     // ---------- 5. settings view: avatar + model tag agree with the actual run ----------
     await clickTab(page, '项目设置', actions);
     await waitPane(page, 'form.mp-project-settings', 20000, '项目设置 form for consistency check');
+    await expandWorkersFold(page, modelAria);
     await waitUntil(async () => { const s = await readSettingsUi(page); const sel = selectByAria(s, modelAria); return sel && sel.options.some((o) => o.label.includes(MOD.thinkName)) ? sel : null; }, 20000, 'settings catalog loaded for consistency check');
     await sleep(400);
     settings = await readSettingsUi(page);
@@ -585,6 +610,7 @@ export async function runModelSelection(page, options) {
 
     await clickTab(page, '项目设置', actions);
     await waitPane(page, 'form.mp-project-settings', 20000, '项目设置 form after browser refresh');
+    await expandWorkersFold(page, modelAria);
     await waitUntil(async () => { const s = await readSettingsUi(page); const sel = selectByAria(s, modelAria); return sel && sel.options.some((o) => o.label.includes(MOD.thinkName)) ? sel : null; }, 20000, 'settings catalog loaded after browser refresh');
     await sleep(400);
     const settingsReloaded = await readSettingsUi(page);

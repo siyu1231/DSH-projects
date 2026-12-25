@@ -231,32 +231,6 @@ function createPage(browser, targetId, sessionId) {
         await new Promise((resolve) => setTimeout(resolve, 120));
         result = await read();
       }
-      // Arrow keys on a programmatically focused native select can move the platform popup's
-      // highlight without committing (observed on the model settings form). Fall back to a real
-      // mouse click on the control, arrow keys, and Enter; the value assertion stays exact.
-      if (result.value !== targetValue) {
-        await key('Escape', 27);
-        const point = await page.evaluate(`(() => { const sel = ${JSON.stringify(selector)}; const el = Array.from(document.querySelectorAll(sel)).find((e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; }); if (!el) return null; el.scrollIntoView({ block: 'center', inline: 'center' }); const r = el.getBoundingClientRect(); const options = Array.from(el.options); const from = el.selectedIndex; const to = options.findIndex((o) => o.value === ${JSON.stringify(targetValue)}); return { x: r.left + r.width / 2, y: r.top + r.height / 2, from, to }; })()`);
-        if (!point || point.to < 0) throw new Error(`select ${selector}: fallback target not found (${JSON.stringify(point)})`);
-        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
-        await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', buttons: 1, clickCount: 1 });
-        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', buttons: 0, clickCount: 1 });
-        await new Promise((resolve) => setTimeout(resolve, 180));
-        for (let step = 0; step < Math.abs(point.to - point.from); step += 1) {
-          const down = point.to > point.from;
-          await key(down ? 'ArrowDown' : 'ArrowUp', down ? 40 : 38);
-          await new Promise((resolve) => setTimeout(resolve, 90));
-        }
-        // Tab commits an open native select popup without triggering the surrounding form's
-        // implicit Enter submission; if the popup never opened, Tab just moves focus harmlessly.
-        await key('Tab', 9);
-        const deadline2 = Date.now() + 10000;
-        while (Date.now() < deadline2) {
-          await new Promise((resolve) => setTimeout(resolve, 120));
-          result = await read();
-          if (result.value === targetValue) break;
-        }
-      }
       if (result.value !== targetValue) throw new Error(`select ${selector} did not change to ${JSON.stringify(targetValue)} (got ${JSON.stringify(result)})`);
       return { value: result.value, label: result.label };
     },
