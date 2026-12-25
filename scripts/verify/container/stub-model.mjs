@@ -217,7 +217,7 @@ const scenarioMatches = (control, worker) => {
   return worker === control.worker || worker.startsWith(control.worker) ? control.mode : null;
 };
 
-function planFor(body, script) {
+export function planFor(body, script) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const tools = Array.isArray(body.tools) ? body.tools.map((tool) => tool?.function?.name ?? tool?.name).filter((name) => typeof name === 'string') : [];
   const lastRole = messages.length > 0 ? messages[messages.length - 1]?.role ?? null : null;
@@ -244,7 +244,6 @@ function planFor(body, script) {
   const lastUserIndex = messages.findLastIndex((message) => message?.role === 'user');
   const lastUser = lastUserIndex >= 0 ? textOf(messages[lastUserIndex]) : '';
   const toolResultAfterUser = lastUserIndex >= 0 && messages.slice(lastUserIndex + 1).some((message) => message?.role === 'tool');
-  const chatTrigger = STUB_CHAT_TRIGGERS.some((trigger) => lastUser.includes(trigger));
   const context = requestContext(body);
   // Ticket #10: Mira's role prompt and durable memory snapshot are materialized by DSH 0.3 into
   // user-role messages, so look at every message instead of assuming the last user turn is the words.
@@ -259,6 +258,19 @@ function planFor(body, script) {
   // previous final assistant reply. A tool-call continuation has no final reply yet, so its trigger
   // is still found; an older turn's trigger can never turn a plain follow-up into a memory reply.
   const isInjectedUserText = (text) => /^\s*</.test(text) || text.includes('# 个人助理') || text.includes('## 关于用户');
+  // DSH 0.3 can append a user-role time-context reminder after the human words when resuming a persisted Web
+  // conversation. Find the newest real user message instead of assuming the last role=user is what was typed;
+  // stop at a final assistant reply so an older trigger never turns an injected-only or ordinary follow-up into it.
+  let chatTrigger = false;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message?.role === 'assistant' && !(Array.isArray(message.tool_calls) && message.tool_calls.length > 0)) break;
+    if (message?.role !== 'user') continue;
+    const text = textOf(message);
+    if (isInjectedUserText(text)) continue;
+    chatTrigger = STUB_CHAT_TRIGGERS.some((trigger) => text.includes(trigger));
+    break;
+  }
   let trigger = null, triggerIndex = -1;
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
