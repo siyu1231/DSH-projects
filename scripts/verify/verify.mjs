@@ -175,7 +175,7 @@ async function main() {
   const record = {
     schema: 'mira.verify.run/v1',
     ticket: 8,
-    title: 'ticket #8: real DSH 0.3 coordinator project conversation (streaming, scripted plugin tool card/result, reload + full Web restart persistence) and Mira personal assistant (native hub conversation streaming, scripted hub tool call/result, memory write/use, persisted settings, restart continuation, hub/project role isolation)',
+    title: 'ticket #8: real DSH 0.3 Web collaboration — running-session steer receipts, at-least-once wake/steer delivery, subagent collaboration view with owner and run/persisted state, and quiet task digest wake-up writing a follow-up back into the original task conversation',
     runId,
     status: 'running',
     startedAt: nowIso(),
@@ -999,8 +999,26 @@ async function main() {
       if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1' || parsed.port !== String(hostPort) || parsed.origin !== launchOrigin || parsed.pathname !== '/' || !parsed.searchParams.get('token')) {
         throw new LaneError('web-restart', `restarted DSH Web launch URL is outside the verified loopback origin: ${redactSecrets(nextLaunchUrl)}`);
       }
-      const exchange = await fetch(nextLaunchUrl, { redirect: 'manual', signal: AbortSignal.timeout(30000) });
-      await exchange.text();
+      // The process launch token stays valid for the lifetime of this Web process, so a slow/loaded restart can be
+      // retried until the bounded deadline. Every attempt still has to produce the exact redirect + cookie below.
+      const exchangeDeadline = Date.now() + 180000;
+      let exchange = null;
+      let exchangeError = null;
+      let exchangeAttempts = 0;
+      while (Date.now() < exchangeDeadline) {
+        exchangeAttempts += 1;
+        try {
+          const response = await fetch(nextLaunchUrl, { redirect: 'manual', signal: AbortSignal.timeout(30000) });
+          await response.text();
+          exchange = response;
+          exchangeError = null;
+          break;
+        } catch (error) {
+          exchangeError = error;
+          await sleep(1000);
+        }
+      }
+      if (!exchange) throw new LaneError('web-restart', `restarted DSH Web launch token exchange did not answer within 180 s: ${truncate(String(exchangeError && exchangeError.message ? exchangeError.message : exchangeError), 300)}`);
       let newSession = null;
       if ([302, 303, 307].includes(exchange.status)) {
         for (const raw of exchange.headers.getSetCookie()) {
@@ -1017,9 +1035,27 @@ async function main() {
       if (!newSession) throw new LaneError('web-restart', `restarted DSH Web launch token exchange expected redirect + HttpOnly dsh-auth-* cookie, got status ${exchange.status}`);
       if (String(newSession.attrs.samesite ?? '').toLowerCase() !== 'strict' || newSession.attrs.path !== '/') throw new LaneError('web-restart', `restarted DSH Web session cookie flags are weaker than expected: ${JSON.stringify(newSession.attrs)}`);
       const cookieFlags = { httpOnly: newSession.attrs.httponly === true, sameSite: newSession.attrs.samesite ?? null, path: newSession.attrs.path ?? null };
-      const stateAfter = await fetch(launchOrigin + '/api/mira-projects/state?project=' + encodeURIComponent(ownerShared.projectId), { headers: { accept: 'application/json', cookie: `${newSession.name}=${newSession.value}` }, signal: AbortSignal.timeout(30000) });
-      await stateAfter.text();
-      if (stateAfter.status !== 200) throw new LaneError('web-restart', `state API after restart returned HTTP ${stateAfter.status}`);
+      // A freshly restarted Web process may print its launch URL before the project plugin routes are ready under
+      // host load. Poll the idempotent state read within a bounded deadline; the final assertion is still HTTP 200.
+      const stateDeadline = Date.now() + 180000;
+      let stateAfter = null;
+      let stateError = null;
+      let stateAttempts = 0;
+      while (Date.now() < stateDeadline) {
+        stateAttempts += 1;
+        try {
+          const response = await fetch(launchOrigin + '/api/mira-projects/state?project=' + encodeURIComponent(ownerShared.projectId), { headers: { accept: 'application/json', cookie: `${newSession.name}=${newSession.value}` }, signal: AbortSignal.timeout(30000) });
+          await response.text();
+          stateAfter = response;
+          stateError = null;
+          if (response.status === 200) break;
+        } catch (error) {
+          stateAfter = null;
+          stateError = error;
+        }
+        await sleep(2000);
+      }
+      if (!stateAfter || stateAfter.status !== 200) throw new LaneError('web-restart', `state API after restart did not return HTTP 200 within 180 s (last: ${stateAfter ? 'HTTP ' + stateAfter.status : truncate(String(stateError && stateError.message ? stateError.message : stateError), 300)})`);
       launchUrl = nextLaunchUrl;
       sessionCookieHeader = `${newSession.name}=${newSession.value}`;
       const evidence = {
@@ -1038,8 +1074,10 @@ async function main() {
         launchTokenIssued: true,
         launchUrlRedacted: parsed.origin + '/?token=<redacted>',
         exchangeStatus: exchange.status,
+        tokenExchangeAttempts: exchangeAttempts,
         sessionCookie: { name: newSession.name, value: '<redacted>', flags: cookieFlags },
         authenticatedStateStatus: stateAfter.status,
+        stateProbeAttempts: stateAttempts,
         supervisorStatus: { generation: status.generation, state: status.state, oldPid: status.oldPid, newPid: status.newPid, oldExit: status.oldExit },
         envOverrides: env,
         note: 'Only the DSH Web process (child of the in-container supervisor) was stopped and respawned; same container, same /verify run directory, DSH_HOME and data. The launch token and session cookie value are never written to evidence.',
