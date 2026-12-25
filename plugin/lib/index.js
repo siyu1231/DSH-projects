@@ -79,7 +79,7 @@ export function apply(ctx, config = {}) {
   // Every plugin tool and who may see it. DSH's tools.register has no visibility option, so a project Session masks the
   // ones that are not its role's when it is set up (Mira's Session keeps her own allow-list).
   const pluginTools = []
-  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, liveContext: (_project, key) => key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : '', toolPolicy: agent => {
+  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, debounceMs: config.debounceMs, liveContext: (_project, key) => key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : '', toolPolicy: agent => {
     try { maskPluginTools(agent, pluginTools) } catch (error) { ctx.logger.warn(`mira-projects: could not hide other roles' tools from ${agent.id}`, error) }
   } })
   const blobs = new FileBlobs(join(root, '_files'), { quotaBytes: config.fileQuotaBytes })
@@ -124,6 +124,7 @@ export function apply(ctx, config = {}) {
       // The personal assistant can be given its own model (hub_set_model, the 助理与模型 page) like any project assistant;
       // without this, a Session of an assistant with a model set cannot start (found 2026-11-18).
       installModelSelection,
+      debounceMs: config.debounceMs,
       rolePrompt: project => hubRolePrompt(project),
       liveContext: (hubProject, key) => [hubLiveContext(hubProject, key), hub?.computers?.hereText?.('assistant')].filter(Boolean).join('\n\n'),
       wakeText: hubWakeText,

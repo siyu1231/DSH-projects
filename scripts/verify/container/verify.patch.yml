@@ -24,3 +24,5 @@
   config:
     connectorConfigFile: /verify/config/connectors.json
     connectorAllowLoopback: true
+    # Isolated verification only: widen the real queued window so the status label survives loaded browser rendering and sampling.
+    debounceMs: 8000
