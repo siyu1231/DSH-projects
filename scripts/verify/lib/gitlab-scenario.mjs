@@ -343,8 +343,8 @@ export async function runGitlabScenario(page, options) {
     await waitForRule(stubLogPath, 'gitlab-coord-note-summary', 90000, 'coordinator digest of the external GitLab comment');
     const noteDigested = await waitUntil(async () => { const snap = await getState(projectId); return chatHas(snap, projectId, summary.note) ? snap : null; }, 30000, 'comment summary written to the project conversation');
     ev.check('external note is stored as task commentary and triggers a coordinator summary', noted.timeline.some((e) => String(e.text || '').includes('GitLab 评论（External Reviewer）：WEB13_EXTERNAL_NOTE_13')) && chatHas(noteDigested, projectId, summary.note), { timeline: noted.timeline.map((e) => e.text).filter((t) => t && t.includes('WEB13_EXTERNAL_NOTE')), summary: summary.note }, 'timeline note + coordinator summary in chat');
-    const noteWake = readJsonLines(stubLogPath).find((e) => e.event === 'chat.completions' && e.ruleId === 'gitlab-coord-read' && e.prompt && e.prompt.wakeReason === 'digest');
-    ev.check('coordinator woke from a digest, not from a user message', Boolean(noteWake), noteWake ? { roleKind: noteWake.prompt.roleKind, wakeReason: noteWake.prompt.wakeReason } : null, { roleKind: 'coordinator', wakeReason: 'digest' });
+    const noteWake = readJsonLines(stubLogPath).find((e) => e.event === 'chat.completions' && e.ruleId === 'gitlab-coord-read' && e.prompt && e.prompt.wakeReason === 'gitlab');
+    ev.check('coordinator woke directly from the GitLab inbound event, not from a user message or a task digest', Boolean(noteWake), noteWake ? { roleKind: noteWake.prompt.roleKind, wakeReason: noteWake.prompt.wakeReason } : null, { roleKind: 'coordinator', wakeReason: 'gitlab' });
     ev.check('own note was not fed back as an external comment', !noted.timeline.some((e) => e.type === 'gitlab.note.received' && e.note && e.note.id === 3), noted.timeline.filter((e) => e.type && e.type.startsWith('gitlab.note')).map((e) => ({ type: e.type, id: e.note && e.note.id })), 'only external note id 130 received');
     ev.phase('external-comment', { noteId: 130 });
     await ev.screenshot(page, 'external-note-synced');

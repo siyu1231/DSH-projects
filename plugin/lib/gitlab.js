@@ -4,6 +4,7 @@ import { promisify } from 'node:util'
 import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { COORDINATOR } from './store.js'
 
 const execute = promisify(execFile)
 const FIELDS = new Set(['url', 'project', 'remote', 'targetBranch', 'tokenEnv'])
@@ -76,7 +77,7 @@ export class GitLabWorkflow {
   }
 
   inbound(project, thread, fields) {
-    return this.actions.commit(project.id, { ...fields, threadId: thread.id, digest: true, to: [] }, 'gitlab')
+    return this.actions.commit(project.id, { ...fields, threadId: thread.id, to: [COORDINATOR] }, 'gitlab')
   }
 
   async git(directory, ...args) {
