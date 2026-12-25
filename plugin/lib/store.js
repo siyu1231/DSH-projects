@@ -311,6 +311,8 @@ export class ProjectStore {
         sessions: new Map(),
         cursors: new Map(),
         turns: new Map(),
+        // Ticket #6: the woken turn a session is in the middle of (key → { key, sessionId, through, at, replied }), persisted so a restart can adopt or resume it.
+        inflight: new Map(),
         activity: new Map(),
         toolCalls: new Map(),
         memory: emptyMemory(),
@@ -520,7 +522,7 @@ export class ProjectStore {
         if (event.patch?.state !== undefined && event.patch.state !== 'review_ready' && thread.state === 'review_ready') thread.leftReviewAt = event.at
         // Remember what a thread was doing before it blocked, so a dropped question can put it back there (bug 14).
         if (event.patch?.state !== undefined && event.patch.state !== thread.state) thread.blockedFrom = event.patch.state === 'blocked' ? thread.state : null
-        for (const field of ['title', 'summary', 'state', 'priority', 'checklist', 'resolved', 'assignee']) {
+        for (const field of ['title', 'brief', 'summary', 'state', 'priority', 'checklist', 'resolved', 'assignee']) {
           if (event.patch?.[field] !== undefined) thread[field] = event.patch[field]
         }
         if (thread.gitlab && thread.gitlab.status !== 'merged' && (event.patch?.resolved === true || (event.patch?.state !== undefined && !['review_ready', 'done'].includes(event.patch.state)))) {
@@ -748,21 +750,42 @@ export class ProjectStore {
         project.toolCalls.set(event.key, count)
         break
       }
+      case 'turn.started': {
+        // Ticket #6: a woken turn is in flight for this key. It survives a restart until turn.ended / turn.failed / turn.cut.
+        project.inflight.set(event.key, {
+          key: event.key, sessionId: event.sessionId, through: Number.isSafeInteger(event.through) ? event.through : 0,
+          addressed: event.addressed === true, adopted: event.adopted === true, replied: event.replied === true,
+          workspace: event.workspace, at: event.at,
+        })
+        break
+      }
+      case 'turn.replied': {
+        const flight = project.inflight.get(event.key)
+        if (flight !== undefined && (event.sessionId === undefined || flight.sessionId === event.sessionId)) flight.replied = true
+        break
+      }
       case 'turn.ended': {
         project.turns.set(event.key, {
           at: event.at, silent: event.silent === true, nudged: event.nudged === true, unanswered: event.unanswered === true,
-          failed: event.failed === true, error: event.error,
+          failed: event.failed === true, error: event.error, ...(event.cursor > 0 ? { cursor: event.cursor } : {}),
         })
+        // One event both acknowledges what the answered turn saw and closes it: a crash can no longer leave items acked with no ending.
+        if (Number.isSafeInteger(event.cursor) && event.cursor > 0) {
+          project.cursors.set(event.key, Math.max(project.cursors.get(event.key) ?? 0, event.cursor))
+        }
+        project.inflight.delete(event.key)
         break
       }
       case 'turn.failed': {
         // A failed wake, recorded separately so Mira can see it as an observation.
         project.turns.set(event.key, { at: event.at, silent: false, nudged: false, failed: true, error: event.error })
+        project.inflight.delete(event.key)
         break
       }
       case 'turn.cut': {
         // Ended by its computer (paused, asleep, its program restarted), not by the work: it is taken up again.
         project.turns.set(event.key, { at: event.at, silent: false, nudged: false, failed: false, cut: true, error: event.error })
+        project.inflight.delete(event.key)
         break
       }
       case 'memory.updated': {

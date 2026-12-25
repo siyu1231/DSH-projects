@@ -137,7 +137,7 @@ test('the reader refuses whatever leads out of the folder or to a place that hol
   assert.match(log, / read "records a\/missing\.jsonl" refused: 没有这个文件或目录\n/)
   assert.match(log, / search "records q=TOPSECRET" ok\n/)
   assert.ok(!log.includes('hunter2-value-xyz'))
-  assert.equal(statSync(f.log).mode & 0o077, 0)
+  if (process.platform !== 'win32') assert.equal(statSync(f.log).mode & 0o077, 0) // Windows has no POSIX mode bits.
 })
 
 test('a search finds files by content, by name and by time, newest first, and shows a masked snippet', async t => {
@@ -563,7 +563,7 @@ test('when the assistant tries her own read on a file of the computer, she is po
   const { base, put } = folder(t, 'mira-attachments-')
   const attachments = join(base, 'attachments'), mine = put('attachments/v1/files/note.md', '# 附件'), other = put('elsewhere.txt', 'x')
   let guard
-  const tools = { schemas: () => [{ name: 'hub_search' }, { name: 'hub_mac_files' }, { name: 'read' }, { name: 'bash' }], presentAs: () => {}, restrict: () => {}, guard: fn => { guard = fn } }
+  const tools = { getAll: () => [{ name: 'hub_search' }, { name: 'hub_mac_files' }, { name: 'read' }, { name: 'bash' }], restrict: () => {}, guard: fn => { guard = fn } }
   restrictPersonalAgent({ ctx: { tools } }, new Set(['hub_search', 'hub_mac_files']), attachments)
   assert.equal(guard({ name: 'read', arguments: { file_path: mine } }), undefined)
   assert.equal(guard({ name: 'hub_mac_files', arguments: { op: 'roots' } }), undefined)

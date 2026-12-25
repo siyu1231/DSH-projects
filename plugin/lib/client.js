@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
 		var exports = module.exports;
 		Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 		const React = require("react");
-		const P = require("@deepseek-ai/dsh-client-ui-primitives");
+		const P = require("@deepseek-ai/dsh-client-ui-primitives/client");
 		const h = React.createElement;
 		const { useState, useEffect, useLayoutEffect, useSyncExternalStore, useRef, useMemo, useCallback } = React;
 
@@ -908,7 +908,12 @@ window.__ModuleLoader__.load({
 			const models = catalog.flatMap(group => group.models.map(model => ({ value: JSON.stringify({ provider: group.id, model: model.id }), label: `${group.name || group.id} / ${model.name || model.id}` })));
 			const save = async event => {
 				event.preventDefault(); setBusy(true); setError(null);
-				try { await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members }); onClose(); }
+				try {
+					await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members });
+					// Saving binds the project assistant to a fresh Session; follow it so the right-panel tabs stay on this project.
+					if (shell.workspace) await openProject(project.id);
+					onClose();
+				}
 				catch (e) { setError(e.message); }
 				finally { setBusy(false); }
 			};
@@ -1567,7 +1572,7 @@ window.__ModuleLoader__.load({
 			const d = node.data || {}, Chip = P.ReferenceChip;
 			if (!Chip) return h("span", { className: "mp-mention" }, raw);
 			if (d.kind === "project") return h(Chip, { appearance: "folder", label: d.label, title: `项目，${d.label}`, ...(interactive && d.projectId ? { onActivate: () => { openProject(d.projectId); } } : {}) });
-			return h(Chip, { label: "@" + d.label, title: d.projectName ? `${d.label}，${d.projectName}` : d.label });
+			return h(Chip, { appearance: "session", label: "@" + d.label, title: d.projectName ? `${d.label}，${d.projectName}` : d.label });
 		}
 
 		/** Projects, agents and Mira's session, fetched for the @ menu and kept for a few seconds. */
@@ -1973,6 +1978,7 @@ window.__ModuleLoader__.load({
 		const PROJECT_TASKS_KIND = "mira-projects-project-tasks";
 		const PROJECT_TABS = [
 			{ id: "mira-projects.project-tasks", kind: PROJECT_TASKS_KIND, title: "项目任务", order: 4, desc: "这个项目的任务：等你的、在跑的、做完的" },
+			{ id: "mira-projects.project-board", kind: "mira-projects-project-board", title: "看板", order: 5, desc: "按状态看每件任务，直接移动和分配" },
 			{ id: "mira-projects.project-memory", kind: "mira-projects-project-memory", title: "项目记忆", order: 8, desc: "记忆助理记下的现状、决定和没收尾的事", quiet: true },
 			{ id: "mira-projects.project-files", kind: "mira-projects-project-files", title: "共享文件", order: 9, desc: "项目里共享的文件和版本" },
 			{ id: "mira-projects.project-settings", kind: "mira-projects-project-settings", title: "项目设置", order: 10, desc: "项目名、说明和模型" },
@@ -2490,6 +2496,25 @@ window.__ModuleLoader__.load({
 				{ key: "done", label: "已完成", items: list.filter(t => t.state === "done") },
 			].filter(g => g.items.length);
 		}
+		/** Ways the owner moves a task by hand, the order the editor and the board's lanes offer them. */
+		const TASK_STATE_OPTIONS = [["working", "进行中"], ["blocked", "等你处理"], ["review_ready", "待验收"], ["done", "已完成"], ["failed", "失败"]];
+		const BOARD_COLUMNS = [["working", "进行中"], ["blocked", "等你处理"], ["review_ready", "待验收"], ["done", "已完成"], ["failed", "失败"], ["archived", "已归档"]];
+		/** Which board lane a task is in; an archived task that is not done sits in 已归档. */
+		function boardColumn(t) { return t && t.resolved && t.state !== "done" ? "archived" : (t && t.state) || "working"; }
+		/** The board reads the same threads the list does: one lane per state; 已归档 only when it holds something. */
+		function boardColumns(threads) {
+			const list = threads || [];
+			return BOARD_COLUMNS.map(([key, label]) => ({ key, label, items: list.filter(t => boardColumn(t) === key) })).filter(c => c.key !== "archived" || c.items.length);
+		}
+		/** The workers an owner can hand a task to, plus the one it already has even if they left the project. */
+		function assigneeChoices(project, current) {
+			const active = ((project && project.members) || []).filter(m => m.kind === "assistant" && m.role === "worker" && m.active !== false);
+			if (current && !active.some(m => m.id === current)) {
+				const gone = ((project && project.members) || []).find(m => m.id === current);
+				return [...active, { id: current, name: (gone ? gone.name : current) + "（已移出）" }];
+			}
+			return active;
+		}
 		/**
 		 * How far a task's 怎么算完成 list has come, as 3/5, while some of it is still open; nothing when it has no list,
 		 * when all of it is checked, or once the task is done. The project view has the list; the sidebar has [done, total].
@@ -2521,7 +2546,7 @@ window.__ModuleLoader__.load({
 			const bar = t && t.state !== "done" && checks.length && done < checks.length ? { done, total: checks.length, step: step ? String(step.text || "").split("\n")[0] : "" } : null;
 			const trim = x => String(x || "").trim().replace(/[。.]$/, "");
 			return {
-				now: p && p.now ? trim(p.now) : taskNow(t) || (t && t.summary) || "",
+				now: p && p.now ? trim(p.now) : taskNow(t) || (t && (t.summary || t.brief)) || "",
 				waiting: p && p.waiting && waitsOnYou(t) ? trim(p.waiting) : "",
 				bar, milestones: p && Array.isArray(p.milestones) ? p.milestones : [], next: p && p.next && t.state !== "done" ? trim(p.next) : "",
 				written: !!(p && p.now),
@@ -2640,17 +2665,78 @@ window.__ModuleLoader__.load({
 			const toggle = key => setFolded(old => { const next = new Set(old); next.has(key) ? next.delete(key) : next.add(key); writePref("folded-groups", JSON.stringify([...next])); return next; });
 			return [folded, toggle];
 		}
+		/** The owner opens a task by hand: title, description, priority, owner. It is saved to the project, not sent to an assistant. */
+		function TaskCreate({ project }) {
+			const [open, setOpen] = useState(false), [title, setTitle] = useState(""), [brief, setBrief] = useState(""), [priority, setPriority] = useState("P2"), [assignee, setAssignee] = useState(""), [busy, setBusy] = useState(false), [error, setError] = useState(null);
+			const workers = assigneeChoices(project, "");
+			const shut = () => { setOpen(false); setError(null); };
+			const submit = async e => {
+				e.preventDefault();
+				if (busy || !title.trim()) return;
+				setBusy(true); setError(null);
+				try {
+					await act("openThread", { projectId: project.id, title: title.trim(), brief, priority, assignee: assignee || undefined });
+					setTitle(""); setBrief(""); setPriority("P2"); setAssignee(""); setOpen(false);
+				} catch (err) { setError(err.message); } finally { setBusy(false); }
+			};
+			if (!open) return h("div", { className: "mp4-task-create" },
+				h("button", { type: "button", className: "mp4-btn mp4-btn-strong", onClick: () => { setError(null); setOpen(true); } }, h(Icon, { name: "plus", size: 14 }), "新建任务"),
+				error ? h("p", { className: "mp-error", role: "alert" }, error) : null);
+			return h("form", { className: "mp4-task-form", "aria-label": "新建任务", onSubmit: submit },
+				h("label", { className: "mp4-task-field" }, h("span", null, "标题"), h("input", { className: "mp4-input", value: title, maxLength: 80, autoFocus: true, placeholder: "要做的事，一行说清", "aria-label": "新任务标题", disabled: busy, onChange: e => setTitle(e.target.value), onKeyDown: e => { if (e.key === "Escape") shut(); } })),
+				h("label", { className: "mp4-task-field" }, h("span", null, "说明"), h("textarea", { className: "mp4-input", value: brief, rows: 3, placeholder: "补充背景、做法或验收要点（可选）", "aria-label": "新任务说明", disabled: busy, onChange: e => setBrief(e.target.value) })),
+				h("div", { className: "mp4-task-row" },
+					h("label", { className: "mp4-task-field" }, h("span", null, "优先级"), h("select", { className: "mp4-input", value: priority, "aria-label": "新任务优先级", disabled: busy, onChange: e => setPriority(e.target.value) }, ["P0", "P1", "P2", "P3"].map(p => h("option", { key: p, value: p }, p)))),
+					h("label", { className: "mp4-task-field" }, h("span", null, "负责人"), h("select", { className: "mp4-input", value: assignee, "aria-label": "新任务负责人", disabled: busy, onChange: e => setAssignee(e.target.value) }, h("option", { value: "" }, "项目执行者（默认）"), workers.map(m => h("option", { key: m.id, value: m.id }, m.name))))),
+				h("div", { className: "mp4-task-form-acts" },
+					h("button", { type: "submit", className: "mp4-btn mp4-btn-strong", disabled: busy || !title.trim() }, busy ? "创建中" : "创建任务"),
+					h("button", { type: "button", className: "mp4-btn", disabled: busy, onClick: shut }, "取消")),
+				error ? h("p", { className: "mp-error", role: "alert" }, error) : null);
+		}
+		/** One task as a card: the same fields the list row reads, with the two moves the board offers (state, assignee). */
+		function BoardCard({ project, thread, onOpen }) {
+			const [busy, setBusy] = useState(false), [error, setError] = useState(null);
+			const workers = assigneeChoices(project, thread.assignee);
+			const move = async body => { setBusy(true); setError(null); try { await act("updateThread", { projectId: project.id, threadId: thread.id, ...body }); } catch (e) { setError(e.message); } finally { setBusy(false); } };
+			const desc = thread.brief || taskBrief(thread).now || thread.summary || "";
+			const stateLabel = (TASK_STATE_OPTIONS.find(([k]) => k === thread.state) || [thread.state, thread.state])[1];
+			return h("article", { className: "mp4-bcard", "data-task-id": thread.id, "data-state": thread.state, "data-priority": thread.priority || "", "data-assignee": thread.assignee || "" },
+				h("button", { type: "button", className: "mp4-bcard-title", onClick: () => onOpen(thread.id) }, thread.title),
+				desc ? h("p", { className: "mp4-bcard-desc" }, desc) : null,
+				h("div", { className: "mp4-bcard-meta" },
+					thread.priority ? h("span", { className: "mp4-bcard-prio", title: "优先级" }, thread.priority) : null,
+					h("span", { className: "mp4-bcard-state" }, stateLabel),
+					thread.assigneeName || thread.assignee ? h("span", { className: "mp4-bcard-assignee", title: "负责人" }, thread.assigneeName || thread.assignee) : null),
+				h("div", { className: "mp4-bcard-acts" },
+					h("label", { className: "mp4-bcard-act" }, h("span", null, "状态"),
+						h("select", { className: "mp4-input", value: thread.state, disabled: busy, "aria-label": "看板改状态：" + thread.title, onChange: e => move({ state: e.target.value }) }, TASK_STATE_OPTIONS.map(([k, label]) => h("option", { key: k, value: k }, label)))),
+					h("label", { className: "mp4-bcard-act" }, h("span", null, "负责人"),
+						h("select", { className: "mp4-input", value: thread.assignee || "", disabled: busy, "aria-label": "看板改负责人：" + thread.title, onChange: e => move({ assignee: e.target.value }) }, workers.map(m => h("option", { key: m.id, value: m.id }, m.name))))),
+				error ? h("p", { className: "mp-error", role: "alert" }, error) : null);
+		}
+		/** 看板: every task in one lane by state, read live from the same project snapshot as the 任务 list. */
+		function ProjectBoard({ project, onOpen }) {
+			const cols = boardColumns(project.threads);
+			return h("div", { className: "mp4-board" },
+				h(TaskCreate, { project }),
+				project.threads.length ? null : h("p", { className: "mp4-board-empty" }, "还没有任务"),
+				h("div", { className: "mp4-board-cols" }, cols.map(col => h("section", { key: col.key, className: "mp4-bcol", "data-column": col.key },
+					h("h3", null, `${col.label} · ${col.items.length}`),
+					col.items.length ? col.items.map(t => h(BoardCard, { key: t.id, project, thread: t, onOpen })) : h("p", { className: "mp4-bcol-empty" }, "暂无任务")))));
+		}
 		function ProjectTasks({ project, onOpen, activeId, sessionId }) {
 			const snap = useSnapshot(), computers = snap.computers || [], [folded, toggle] = useFolded(), [seen, markSeen] = useSeenFiles(project.id), [q, setQ] = useState(""), [opened, setOpened] = useState(() => new Set());
 			const flip = id => setOpened(old => { const next = new Set(old); next.has(id) ? next.delete(id) : next.add(id); return next; });
 			// A row as Claude Projects draws a thread: status, title, the computer it runs on; where it stands; what it delivered, hung off a thin line.
 			const row = t => {
 				const outs = taskOutputs(project, t), brief = taskBrief(t), line = brief.now, pc = t.computer ? computers.find(c => c.id === t.computer) : null, open = opened.has(t.id);
-				return h("div", { key: t.id, className: "mp4-trow" + (activeId === t.id ? " mp4-trow-on" : "") },
+				return h("div", { key: t.id, className: "mp4-trow" + (activeId === t.id ? " mp4-trow-on" : ""), "data-task-id": t.id, "data-state": t.state, "data-priority": t.priority || "", "data-assignee": t.assignee || "" },
 					h("button", { type: "button", className: "mp4-row mp4-row-line", title: [t.title, t.experience?.reason || taskPill(t)[0], t.summary].filter(Boolean).join("\n"), onClick: () => onOpen(t.id) },
 						h(StatusIcon, { status: isIdle(t) ? "idle" : taskStatus(t) }),
 						h("span", { className: "mp4-row-main" },
 							h("span", { className: "mp4-row-head" }, h("span", { className: "mp4-ell mp4-row-title" }, t.title),
+								t.priority ? h("span", { className: "mp4-row-prio", title: "优先级" }, t.priority) : null,
+								t.assigneeName || t.assignee ? h("span", { className: "mp4-row-assignee", title: "负责人" }, t.assigneeName || t.assignee) : null,
 								t.computer ? h("span", { className: "mp4-row-pc", title: `在「${pc ? pc.name : "你的电脑"}」上做`, "aria-label": `在${pc ? pc.name : "你的电脑"}上做` }, h(Icon, { name: "monitor", size: 14 }), h("i", { className: "mp4-row-pc-dot" })) : null),
 							line ? h("span", { className: (brief.written ? "mp4-row-now mp4-row-brief" : "mp4-ell mp4-row-now") }, line) : null,
 							brief.waiting ? h("span", { className: "mp4-row-wait" }, h("b", null, "等你"), h("span", null, brief.waiting)) : null,
@@ -2666,6 +2752,7 @@ window.__ModuleLoader__.load({
 			const all = project.threads.filter(t => matchTask(t, q));
 			const groups = taskGroups(all), archived = all.filter(t => t.resolved && t.state !== "done");
 			return h("div", { className: "mp4-tgroups" },
+				h(TaskCreate, { project }),
 				project.threads.length ? h("label", { className: "mp4-tsearch" }, h(Icon, { name: "search", size: 16 }),
 					h("input", { type: "search", value: q, placeholder: "搜索任务", "aria-label": "搜索任务", onChange: e => setQ(e.target.value) })) : null,
 				q.trim() ? null : h(ProjectGlance, { project }),
@@ -2751,20 +2838,36 @@ window.__ModuleLoader__.load({
 		}
 		/** The owner's own handles on a task, as Claude Projects keeps them on a thread: rename, archive, reopen. */
 		function TaskManage({ project, thread }) {
-			const [naming, setNaming] = useState(false), [name, setName] = useState(thread.title), [busy, setBusy] = useState(false), [error, setError] = useState(null);
-			const run = async body => { setBusy(true); setError(null); try { await act("updateThread", { projectId: project.id, threadId: thread.id, ...body }); setNaming(false); } catch (e) { setError(e.message); } finally { setBusy(false); } };
-			return h("div", { className: "mp4-task-manage" },
-				naming ? h("form", { className: "mp4-task-rename", onSubmit: e => { e.preventDefault(); if (name.trim() && name.trim() !== thread.title) run({ title: name.trim() }); else setNaming(false); } },
-					h("input", { className: "mp4-input", value: name, maxLength: 80, autoFocus: true, "aria-label": "任务名", disabled: busy, onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === "Escape") setNaming(false); } }),
-					h("button", { type: "submit", className: "mp4-sug mp4-sug-strong", disabled: busy || !name.trim() }, "保存"),
-					h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick: () => setNaming(false) }, "取消"))
-					: h("span", { className: "mp4-task-manage-acts" },
-						h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => { setName(thread.title); setNaming(true); } }, "改名"),
-						thread.resolved && thread.state !== "done" ? h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => run({ resolved: false }) }, "重新打开")
-							: thread.resolved ? null : h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => run({ resolved: true }) }, "归档")),
-				error ? h("p", { className: "mp-error", role: "alert" }, error) : null);
+		  const [naming, setNaming] = useState(false), [name, setName] = useState(thread.title), [editing, setEditing] = useState(false), [draft, setDraft] = useState({ title: thread.title, brief: thread.brief || "", priority: thread.priority || "P2", state: thread.state, assignee: thread.assignee || "" }), [busy, setBusy] = useState(false), [error, setError] = useState(null);
+		  const run = async body => { setBusy(true); setError(null); try { await act("updateThread", { projectId: project.id, threadId: thread.id, ...body }); setNaming(false); return true; } catch (e) { setError(e.message); return false; } finally { setBusy(false); } };
+		  const startEdit = () => { setName(thread.title); setDraft({ title: thread.title, brief: thread.brief || "", priority: thread.priority || "P2", state: thread.state, assignee: thread.assignee || "" }); setError(null); setEditing(true); };
+		  const set = (k, v) => setDraft(old => ({ ...old, [k]: v }));
+		  const saveEdit = async e => { e.preventDefault(); if (busy || !draft.title.trim()) return; if (await run({ title: draft.title.trim(), brief: draft.brief, priority: draft.priority, state: draft.state, assignee: draft.assignee })) setEditing(false); };
+		  const workers = assigneeChoices(project, thread.assignee);
+		  return h("div", { className: "mp4-task-manage" },
+		    editing ? h("form", { className: "mp4-task-edit", "aria-label": "编辑任务", onSubmit: saveEdit },
+		      h("label", { className: "mp4-task-field" }, h("span", null, "标题"), h("input", { className: "mp4-input", value: draft.title, maxLength: 80, autoFocus: true, "aria-label": "任务标题", disabled: busy, onChange: e => set("title", e.target.value), onKeyDown: e => { if (e.key === "Escape") setEditing(false); } })),
+		      h("label", { className: "mp4-task-field" }, h("span", null, "描述"), h("textarea", { className: "mp4-input", value: draft.brief, rows: 3, "aria-label": "任务描述", disabled: busy, onChange: e => set("brief", e.target.value) })),
+		      h("div", { className: "mp4-task-row" },
+		        h("label", { className: "mp4-task-field" }, h("span", null, "状态"), h("select", { className: "mp4-input", value: draft.state, "aria-label": "任务状态", disabled: busy, onChange: e => set("state", e.target.value) }, TASK_STATE_OPTIONS.map(([k, label]) => h("option", { key: k, value: k }, label)))),
+		        h("label", { className: "mp4-task-field" }, h("span", null, "优先级"), h("select", { className: "mp4-input", value: draft.priority, "aria-label": "任务优先级", disabled: busy, onChange: e => set("priority", e.target.value) }, ["P0", "P1", "P2", "P3"].map(p => h("option", { key: p, value: p }, p))))),
+		      h("label", { className: "mp4-task-field" }, h("span", null, "负责人"), h("select", { className: "mp4-input", value: draft.assignee, "aria-label": "任务负责人", disabled: busy, onChange: e => set("assignee", e.target.value) }, workers.map(m => h("option", { key: m.id, value: m.id }, m.name)))),
+		      h("div", { className: "mp4-task-form-acts" },
+		        h("button", { type: "submit", className: "mp4-sug mp4-sug-strong", disabled: busy || !draft.title.trim() }, busy ? "保存中" : "保存任务"),
+		        h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick: () => setEditing(false) }, "取消编辑")),
+		      error ? h("p", { className: "mp-error", role: "alert" }, error) : null)
+		    : h(React.Fragment, null,
+		      naming ? h("form", { className: "mp4-task-rename", onSubmit: e => { e.preventDefault(); if (name.trim() && name.trim() !== thread.title) run({ title: name.trim() }); else setNaming(false); } },
+		        h("input", { className: "mp4-input", value: name, maxLength: 80, autoFocus: true, "aria-label": "任务名", disabled: busy, onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === "Escape") setNaming(false); } }),
+		        h("button", { type: "submit", className: "mp4-sug mp4-sug-strong", disabled: busy || !name.trim() }, "保存"),
+		        h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick: () => setNaming(false) }, "取消"))
+		        : h("span", { className: "mp4-task-manage-acts" },
+		          h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: startEdit }, "编辑任务"),
+		          h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => { setName(thread.title); setNaming(true); } }, "改名"),
+		          thread.resolved && thread.state !== "done" ? h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => run({ resolved: false }) }, "重新打开")
+		            : thread.resolved ? null : h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => run({ resolved: true }) }, "归档")),
+		      error ? h("p", { className: "mp-error", role: "alert" }, error) : null));
 		}
-
 		/** What a state change means to the owner, by the state it moved to (the server's line names the mechanics). */
 		const STATE_EVENT = { working: "开始执行", in_progress: "开始执行", review_ready: "交付了，待验收", blocked: "停下来等你拍板", failed: "执行失败", done: "已验收" };
 		/** Task status by the state an event moved it to. */
@@ -3081,7 +3184,7 @@ window.__ModuleLoader__.load({
 		}
 
 		function ProjectSession({ project, projects, threadId, onCreate }) {
-			const tabs = usePanelTabs("project", ["ptasks"]);
+			const tabs = usePanelTabs("project", ["ptasks", "pboard"]);
 			const [panelOpen, setPanelOpen] = useState(panelFits), [wide, setWide] = useState(false), [peek, setPeek] = useState(threadId || null);
 			useEffect(() => { if (threadId) { setPeek(threadId); tabs.open("peek"); setPanelOpen(true); } }, [threadId]);
 			const reading = useReadingPosition(true, project.id, project.chat.length);
@@ -3092,10 +3195,11 @@ window.__ModuleLoader__.load({
 			};
 			const answer = (decisionId, chosen) => act("answerDecision", { projectId: project.id, decisionId, chosen });
 			const peekThread = peek ? project.threads.find(t => t.id === peek) : null;
-			const info = { ptasks: { label: "任务", icon: "tasks" }, pmem: { label: "项目资料", icon: "note" }, peek: { label: peekThread ? peekThread.title : "任务", icon: "tasks" },
+			const info = { ptasks: { label: "任务", icon: "tasks" }, pboard: { label: "看板", icon: "tasks" }, pmem: { label: "项目资料", icon: "note" }, peek: { label: peekThread ? peekThread.title : "任务", icon: "tasks" },
 				files: { label: "共享文件", icon: "folder" }, devices: { label: "设备", icon: "folder" }, settings: { label: "项目设置", icon: "note" }, automations: { label: "自动任务", icon: "clock" } };
 			const guides = [
 				{ id: "ptasks", icon: "tasks", label: "任务", desc: "这个项目的全部任务" },
+				{ id: "pboard", icon: "tasks", label: "看板", desc: "按状态看每件任务，直接移动和分配" },
 				{ id: "pmem", icon: "note", label: "项目资料", desc: "指令、仓库、做过的决定、没收尾的事" },
 				Array.isArray(project.files) ? { id: "files", icon: "folder", label: "共享文件", desc: "明确发布到项目的文件" } : null,
 				project.devices ? { id: "devices", icon: "folder", label: "设备", desc: "授权助理访问的设备目录" } : null,
@@ -3104,6 +3208,7 @@ window.__ModuleLoader__.load({
 			].filter(Boolean);
 			const active = tabs.active;
 			const panelBody = active === "ptasks" ? h(ProjectTasks, { project, onOpen: openThread, activeId: peek })
+				: active === "pboard" ? h(ProjectBoard, { project, onOpen: openThread })
 				: active === "pmem" ? h(ProjectMemory, { project })
 				: active === "peek" ? (peekThread ? h(React.Fragment, null, h(TaskSummary, { project, thread: peekThread }), showsOutside(project, peekThread) ? h(OutsideTask, { key: peekThread.id, project, thread: peekThread }) : h("p", { className: "mp4-muted mp4-note" }, peekThread.sessionId ? "" : "还没开始执行；开始后点它会进入这个任务的对话。")) : h("p", { className: "mp4-muted" }, "从任务列表里选一个任务。"))
 				: active === "files" ? h(SharedFiles, { key: project.id, project })
@@ -3804,6 +3909,9 @@ window.__ModuleLoader__.load({
 			try {
 				if (shell.workspace) {
 					const { sessionId } = await act("openMiraChat", {});
+					// While the chat opens the owner may have picked another panel (Projects, say); never steal that choice.
+					const panel = shell.layout?.panelInfo?.getSnapshot?.()?.activePanelId;
+					if ((panel && panel !== HOME_ID) || readRoute() || isIndexRoute()) return sessionId;
 					shell.workspace.openSession(sessionId);
 					if (!(options && options.keep)) revealTabs(sessionId, [MIRA_TABS[0].kind]);
 					miraFellBackAt = 0;
@@ -4354,13 +4462,25 @@ window.__ModuleLoader__.load({
 			return h("div", { ref: box, style: { display: "contents" } }, h(ProjectTasks, { project, onOpen: open, activeId: cameFrom, sessionId }));
 		}
 		const ProjectTasksTab = projectTab((project, sessionId) => h(TaskList, { key: project.id, project, sessionId }));
+		/** 看板 of the project on screen; a task that already has a Session opens it, the rest show their summary here. */
+		function BoardPane({ project }) {
+			const [peek, setPeek] = useState(null);
+			const thread = peek ? project.threads.find(t => t.id === peek) : null;
+			const open = id => { const t = project.threads.find(x => x.id === id); if (t?.sessionId && !isOutside(t) && shell.workspace) openTask(project.id, t); else setPeek(id); };
+			if (thread) return h(React.Fragment, null,
+				h(TaskSummary, { project, thread }),
+				showsOutside(project, thread) ? h(OutsideTask, { key: thread.id, project, thread }) : h("p", { className: "mp4-muted" }, "还没开始执行"),
+				h("button", { type: "button", className: "mp4-link-btn", onClick: () => setPeek(null) }, "‹ 看板"));
+			return h(ProjectBoard, { project, onOpen: open });
+		}
+		const ProjectBoardTab = projectTab(project => h(BoardPane, { key: project.id, project }));
 		const ProjectMemoryTab = projectTab(project => h(ProjectMemory, { project }));
 		const ProjectFilesTab = projectTab(project => h(SharedFiles, { key: project.id, project }));
 		const ProjectSettingsTab = projectTab((project, sessionId) => h(React.Fragment, null,
 			h(ProjectSettings, { key: project.id, project, onClose: () => revealTabs(sessionId, [PROJECT_TASKS_KIND]) }),
 			h("button", { type: "button", className: "mp4-link-btn", onClick: () => revealTabs(sessionId, ["mira-projects-project-memory"]) }, "项目记忆 ›")));
 		const ProjectAutomationsTab = projectTab((project, sessionId) => h(AutomationPanel, { key: project.id, project, onClose: () => revealTabs(sessionId, [PROJECT_TASKS_KIND]) }));
-		const PROJECT_TAB_BODIES = { "mira-projects.project-tasks": ProjectTasksTab, "mira-projects.project-memory": ProjectMemoryTab, "mira-projects.project-files": ProjectFilesTab, "mira-projects.project-settings": ProjectSettingsTab, "mira-projects.project-automations": ProjectAutomationsTab };
+		const PROJECT_TAB_BODIES = { "mira-projects.project-tasks": ProjectTasksTab, "mira-projects.project-board": ProjectBoardTab, "mira-projects.project-memory": ProjectMemoryTab, "mira-projects.project-files": ProjectFilesTab, "mira-projects.project-settings": ProjectSettingsTab, "mira-projects.project-automations": ProjectAutomationsTab };
 
 		function ChangesTab({ sessionId }) {
 			const { owner, project, thread } = useTaskOf(useRootSession(sessionId));
@@ -4438,6 +4558,26 @@ window.__ModuleLoader__.load({
 		function toolArgs(block) {
 			const raw = "kind" in block ? block.call?.argsRaw : block.phase === "start" ? block.argsRaw : "";
 			try { return JSON.parse(raw || "{}") || {}; } catch (_) { return {}; }
+		}
+		/** The text DSH 0.3 puts in a finished tool block: block.content blocks. */
+		function toolResultText(block) {
+			if (!block || !("kind" in block)) return "";
+			return (block.content || []).filter(c => c && c.type === "text").map(c => c.text).join("\n");
+		}
+		function decodeXml(s) { return String(s || "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&#39;/g, "'").replace(/&amp;/g, "&"); }
+		/** list_threads returns one <card> per thread; the card in the conversation reads the same titles and summaries. */
+		function threadCardsFromResult(text) {
+			const out = [];
+			for (const m of String(text || "").matchAll(/<card\b([^>]*)>([\s\S]*?)<\/card>/g)) {
+				const attr = (name) => { const a = new RegExp("\\b" + name + "=\"([^\"]*)\"").exec(m[1]); return a ? decodeXml(a[1]) : ""; };
+				const title = attr("title");
+				if (!title) continue;
+				const body = m[2];
+				const decisions = (/<decisions>([\s\S]*?)<\/decisions>/.exec(body) || [])[1] || "";
+				const summary = body.replace(/<(decisions|workspace|merge_request)\b[\s\S]*$/, "");
+				out.push({ id: attr("thread"), title, state: attr("state"), assignee: attr("assignee"), priority: attr("priority"), checklist: attr("checklist"), summary: decodeXml(summary.trim()), decisions: decodeXml(decisions) });
+			}
+			return out;
 		}
 		function ToolLine({ icon, children }) {
 			return h("div", { className: "mp4-toolline" }, h(Icon, { name: icon || "check", size: 13 }), h("span", { className: "mp4-ell" }, children));
@@ -4809,7 +4949,19 @@ window.__ModuleLoader__.load({
 		function OpenThreadView({ block }) { const a = toolArgs(block); return h(ToolLine, { icon: "tasks" }, a.title ? `开了任务「${a.title}」` : "正在开任务…"); }
 		function AddMemberView({ block }) { const a = toolArgs(block); return h(ToolLine, { icon: "agents" }, a.name ? `写了一份做事说明${a.persona ? `：${a.persona}` : ""}` : "正在写做事说明…"); }
 		function MessageThreadView({ block }) { const a = toolArgs(block); return h(ToolLine, { icon: "reply" }, "转达给任务：", a.text || ""); }
-		function ListThreadsView() { return h(ToolLine, { icon: "tasks" }, "看了任务列表"); }
+		function ListThreadsView({ block }) {
+			const [open, setOpen] = useState(false);
+			const done = Boolean(block && "kind" in block);
+			const cards = threadCardsFromResult(toolResultText(block));
+			if (!cards.length) return h("div", { "data-tool": "list_threads", "data-state": done ? "ok" : "running" }, h(ToolLine, { icon: "tasks" }, done ? "看了任务列表" : "正在看任务列表…"));
+			return h("div", { className: "mp4-inbox", "data-tool": "list_threads", "data-state": "ok" },
+				h("button", { type: "button", className: "mp4-toolline mp4-inbox-head", "aria-expanded": open, onClick: () => setOpen(v => !v) },
+					h(Icon, { name: "tasks", size: 13 }), h("span", { className: "mp4-ell" }, "看了任务列表"), h("span", { className: "mp4-inbox-chev" }, h(Icon, { name: "chevron", size: 12 }))),
+				open ? h("ol", { className: "mp4-inbox-list" }, cards.map((c, i) => h("li", { key: c.id || String(i) },
+					h("span", { className: "mp4-inbox-who" }, c.title + (c.assignee ? " · " + c.assignee : "") + (c.state ? " · " + ((STATE[c.state] && STATE[c.state].label) || c.state) : "") + (c.checklist ? " · 清单 " + c.checklist : "")),
+					c.summary ? " " + c.summary : "",
+					c.decisions ? "（" + c.decisions + "）" : ""))) : null);
+		}
 		function ReadThreadView() { return h(ToolLine, { icon: "tasks" }, "看了一个任务的记录"); }
 		function NoReplyView() { return h(ToolLine, { icon: "check" }, "这一轮不用回复"); }
 		function MessageCoordinatorView({ block }) { const args = toolArgs(block); return h(ToolLine, { icon: "reply" }, "告诉项目助理：", args.text || ""); }
@@ -5273,14 +5425,13 @@ window.__ModuleLoader__.load({
 --s-stone:rgb(173,178,184);--s-stone-soft:var(--fill-muted);
 --s-yellow:var(--dsw-alias-state-business-primary,#4176e6);--s-yellow-soft:var(--s-pink-soft);
 --lavender:var(--fill-muted)}
-@media (prefers-color-scheme:dark){html:not([data-theme="light"]) :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog){--fg:var(--dsw-alias-label-primary,rgb(249,250,251));--fg-muted:var(--dsw-alias-label-secondary,rgb(207,211,214));--fg-hint:var(--dsw-alias-label-tertiary,rgb(173,178,184));--fg-disabled:var(--dsw-alias-label-caption,rgb(129,133,140));
+body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog){--fg:var(--dsw-alias-label-primary,rgb(249,250,251));--fg-muted:var(--dsw-alias-label-secondary,rgb(207,211,214));--fg-hint:var(--dsw-alias-label-tertiary,rgb(173,178,184));--fg-disabled:var(--dsw-alias-label-caption,rgb(129,133,140));
 --canvas:var(--dsw-alias-bg-base,rgb(21,21,23));--card:var(--dsw-alias-bg-layer-1,rgb(35,35,36));--popover:var(--dsw-alias-bg-layer-3,rgb(53,54,56));--sidebar:rgb(27,27,28);
 --fill-muted:var(--dsw-alias-markdown-tag,rgb(44,44,46));--fill-subtle:rgba(255,255,255,.03);--fill-medium:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));--fill-active:var(--dsw-alias-interactive-bg-active,rgba(255,255,255,.14));
 --hair:var(--dsw-alias-border-l2,rgba(255,255,255,.12));--seam:var(--dsw-alias-border-l3,rgba(255,255,255,.16));--strong:var(--dsw-alias-border-l4,rgba(255,255,255,.2));
 --accent:var(--dsw-alias-state-business-primary,rgb(103,158,254));--accent-soft:var(--dsw-alias-state-business-tertiary,rgb(52,65,91));
 --danger-strong:var(--dsw-alias-state-error-primary,rgb(242,90,90));--float:0 0 0 1px var(--hair),0 16px 40px -12px rgba(0,0,0,.8);
---s-pink-soft:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));--s-lav-soft:var(--dsw-alias-state-success-tertiary,rgb(35,60,44));--s-orange-soft:rgba(242,90,90,.15)}}
-html[data-theme="dark"] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog),html.dark :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog){--fg:var(--dsw-alias-label-primary,rgb(249,250,251));--fg-muted:var(--dsw-alias-label-secondary,rgb(207,211,214));--fg-hint:var(--dsw-alias-label-tertiary,rgb(173,178,184));--fg-disabled:var(--dsw-alias-label-caption,rgb(129,133,140));
+--s-pink-soft:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));--s-lav-soft:var(--dsw-alias-state-success-tertiary,rgb(35,60,44));--s-orange-soft:rgba(242,90,90,.15)}
 --canvas:var(--dsw-alias-bg-base,rgb(21,21,23));--card:var(--dsw-alias-bg-layer-1,rgb(35,35,36));--popover:var(--dsw-alias-bg-layer-3,rgb(53,54,56));--sidebar:rgb(27,27,28);
 --fill-muted:var(--dsw-alias-markdown-tag,rgb(44,44,46));--fill-subtle:rgba(255,255,255,.03);--fill-medium:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));--fill-active:var(--dsw-alias-interactive-bg-active,rgba(255,255,255,.14));
 --hair:var(--dsw-alias-border-l2,rgba(255,255,255,.12));--seam:var(--dsw-alias-border-l3,rgba(255,255,255,.16));--strong:var(--dsw-alias-border-l4,rgba(255,255,255,.2));
@@ -5664,8 +5815,7 @@ html[data-theme="dark"] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp
 .mp-offline{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);font-size:14px;padding:8px 12px;border-radius:8px;background:oklch(0.2634 0.0093 294.92);color:oklch(0.9647 0.0027 286.35);line-height:24px}
 /* ---------------------------------------------------------------- v4: DSH-session frame */
 :root{--rx-gray-1:#fcfcfc;--rx-gray-2:#f9f9f9;--rx-gray-3:#f0f0f0;--rx-gray-4:#e8e8e8;--rx-gray-5:#e0e0e0;--rx-gray-6:#d9d9d9;--rx-gray-7:#cecece;--rx-gray-8:#bbbbbb;--rx-gray-9:#8d8d8d;--rx-gray-10:#838383;--rx-gray-11:#646464;--rx-gray-12:#202020;--rx-blue-3:#e6f4fe;--rx-blue-6:#acd8fc;--rx-blue-9:#0090ff;--rx-blue-11:#0d74ce;--rx-green-3:#e6f6eb;--rx-green-6:#adddc0;--rx-green-9:#30a46c;--rx-green-11:#218358;--rx-red-3:#feebec;--rx-red-6:#fdbdbe;--rx-red-9:#e5484d;--rx-red-11:#ce2c31;--rx-teal-3:#e0f8f3;--rx-teal-6:#a1ded2;--rx-teal-9:#12a594;--rx-teal-11:#008573;--rx-purple-3:#f7edfe;--rx-purple-6:#e0c4f4;--rx-purple-9:#8e4ec6;--rx-purple-11:#8145b5;--rx-pink-3:#fee9f5;--rx-pink-6:#efbfdd;--rx-pink-9:#d6409f;--rx-pink-11:#c2298a;--rx-violet-3:#f4f0fe;--rx-violet-6:#d4cafe;--rx-violet-9:#6e56cf;--rx-violet-11:#6550b9}
-@media (prefers-color-scheme:dark){html:not([data-theme="light"]){--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-gray-3:#222222;--rx-gray-4:#2a2a2a;--rx-gray-5:#313131;--rx-gray-6:#3a3a3a;--rx-gray-7:#484848;--rx-gray-8:#606060;--rx-gray-9:#6e6e6e;--rx-gray-10:#7b7b7b;--rx-gray-11:#b4b4b4;--rx-gray-12:#eeeeee;--rx-blue-3:#0d2847;--rx-blue-6:#104d87;--rx-blue-9:#0090ff;--rx-blue-11:#70b8ff;--rx-green-3:#132d21;--rx-green-6:#20573e;--rx-green-9:#30a46c;--rx-green-11:#3dd68c;--rx-red-3:#3b1219;--rx-red-6:#72232d;--rx-red-9:#e5484d;--rx-red-11:#ff9592;--rx-teal-3:#0d2d2a;--rx-teal-6:#145750;--rx-teal-9:#12a594;--rx-teal-11:#0bd8b6;--rx-purple-3:#301c3b;--rx-purple-6:#54346b;--rx-purple-9:#8e4ec6;--rx-purple-11:#d19dff;--rx-pink-3:#37172f;--rx-pink-6:#692955;--rx-pink-9:#d6409f;--rx-pink-11:#ff8dcc;--rx-violet-3:#291f43;--rx-violet-6:#473876;--rx-violet-9:#6e56cf;--rx-violet-11:#baa7ff}}
-html[data-theme="dark"],html.dark{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-gray-3:#222222;--rx-gray-4:#2a2a2a;--rx-gray-5:#313131;--rx-gray-6:#3a3a3a;--rx-gray-7:#484848;--rx-gray-8:#606060;--rx-gray-9:#6e6e6e;--rx-gray-10:#7b7b7b;--rx-gray-11:#b4b4b4;--rx-gray-12:#eeeeee;--rx-blue-3:#0d2847;--rx-blue-6:#104d87;--rx-blue-9:#0090ff;--rx-blue-11:#70b8ff;--rx-green-3:#132d21;--rx-green-6:#20573e;--rx-green-9:#30a46c;--rx-green-11:#3dd68c;--rx-red-3:#3b1219;--rx-red-6:#72232d;--rx-red-9:#e5484d;--rx-red-11:#ff9592;--rx-teal-3:#0d2d2a;--rx-teal-6:#145750;--rx-teal-9:#12a594;--rx-teal-11:#0bd8b6;--rx-purple-3:#301c3b;--rx-purple-6:#54346b;--rx-purple-9:#8e4ec6;--rx-purple-11:#d19dff;--rx-pink-3:#37172f;--rx-pink-6:#692955;--rx-pink-9:#d6409f;--rx-pink-11:#ff8dcc;--rx-violet-3:#291f43;--rx-violet-6:#473876;--rx-violet-9:#6e56cf;--rx-violet-11:#baa7ff}
+body[data-ds-dark-theme]{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-gray-3:#222222;--rx-gray-4:#2a2a2a;--rx-gray-5:#313131;--rx-gray-6:#3a3a3a;--rx-gray-7:#484848;--rx-gray-8:#606060;--rx-gray-9:#6e6e6e;--rx-gray-10:#7b7b7b;--rx-gray-11:#b4b4b4;--rx-gray-12:#eeeeee;--rx-blue-3:#0d2847;--rx-blue-6:#104d87;--rx-blue-9:#0090ff;--rx-blue-11:#70b8ff;--rx-green-3:#132d21;--rx-green-6:#20573e;--rx-green-9:#30a46c;--rx-green-11:#3dd68c;--rx-red-3:#3b1219;--rx-red-6:#72232d;--rx-red-9:#e5484d;--rx-red-11:#ff9592;--rx-teal-3:#0d2d2a;--rx-teal-6:#145750;--rx-teal-9:#12a594;--rx-teal-11:#0bd8b6;--rx-purple-3:#301c3b;--rx-purple-6:#54346b;--rx-purple-9:#8e4ec6;--rx-purple-11:#d19dff;--rx-pink-3:#37172f;--rx-pink-6:#692955;--rx-pink-9:#d6409f;--rx-pink-11:#ff8dcc;--rx-violet-3:#291f43;--rx-violet-6:#473876;--rx-violet-9:#6e56cf;--rx-violet-11:#baa7ff}
 .mp4-frame,.mp4-index,.mp4-tabpane,.mp4-ask,.mp4-toolline,.mp4-inbox,.mp4-trig,.mp4-posted,.mp4-ball-wrap,.mp4-sugs,.mp4-dock-asks,.mp4-dock-notes,.mp4-filepane,.mp4-crumb,.mp4-studio-veil{--mp4-fg:var(--rx-gray-12);--mp4-fg2:var(--rx-gray-11);--mp4-fg3:var(--rx-gray-11);--mp4-hair:var(--mp4-t-line);--mp4-hair2:var(--mp4-t-border);--mp4-bg:var(--dsw-alias-bg-base,#FFFFFF);--mp4-fill:var(--dsw-alias-bg-secondary,var(--rx-gray-2));--mp4-hover:var(--mp4-t-hover);--mp4-on:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,.1));font-family:var(--dsw-font-family,-apple-system,"PingFang SC",sans-serif);color:var(--mp4-fg)}
 .mp4-frame{display:flex;flex-direction:row;width:100%;height:100%;min-height:0;background:var(--mp4-bg)}
 .mp4-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;min-height:0}
@@ -6197,7 +6347,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 .mp4-trow-out .mp4-thumb{height:80px;border:0;border-radius:0;background:transparent}.mp4-trow-out .mp4-thumb-none{background:var(--mp4-hover)}
 .mp4-trow-out .mp4-thumb-none{align-items:flex-start;justify-content:space-between;padding:8px}.mp4-thumb-none>.mp4-ell{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp4-trow-out-more>.mp4-thumb{opacity:.35}.mp4-trow-out-more>.mp4-thumb>*{visibility:hidden}.mp4-trow-out-plus{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:16px;line-height:24px;font-weight:500;color:var(--mp4-fg)}
-.mp4-task-manage{display:flex;flex-direction:column;gap:4px;padding:8px 0}.mp4-task-manage-acts{display:flex;gap:16px}.mp4-task-rename{display:flex;gap:8px;align-items:center}.mp4-task-rename .mp4-input{flex:1;min-width:0}
+.mp4-task-manage{display:flex;flex-direction:column;gap:4px;padding:8px 0}.mp4-task-manage-acts{display:flex;gap:16px}.mp4-task-rename{display:flex;gap:8px;align-items:center}.mp4-task-rename .mp4-input{flex:1;min-width:0}.mp4-task-create{display:flex;flex-direction:column;gap:8px;align-items:flex-start}.mp4-task-form,.mp4-task-edit{display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:var(--dsw-radius-md,12px);border:1px solid var(--mp4-hair2,var(--dsw-alias-border-l2,var(--rx-gray-6)));background:var(--dsw-alias-bg-layer-1,var(--mp4-bg,var(--rx-gray-1)))}.mp4-task-field{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;font-size:14px;line-height:24px;color:var(--mp4-fg2,var(--dsw-alias-label-secondary,var(--rx-gray-11)))}.mp4-task-field>.mp4-input,.mp4-task-field textarea{width:100%;box-sizing:border-box;min-width:0}.mp4-task-row{display:flex;gap:8px;min-width:0}.mp4-task-form-acts{display:flex;gap:8px;align-items:center}.mp4-board{display:flex;flex-direction:column;gap:12px;--mp4-fg:var(--dsw-alias-label-primary,var(--rx-gray-12));--mp4-fg2:var(--dsw-alias-label-secondary,var(--rx-gray-11));--mp4-fg3:var(--dsw-alias-label-tertiary,var(--rx-gray-10));--mp4-hover:var(--dsw-alias-interactive-bg-hover,var(--mp4-t-hover,var(--rx-gray-3)));--mp4-hair2:var(--dsw-alias-border-l2,var(--mp4-t-border,var(--rx-gray-6)))}.mp4-board-empty{margin:0;padding:0 4px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-board-cols{display:flex;flex-direction:column;gap:12px}.mp4-bcol{display:flex;flex-direction:column;gap:8px;padding:8px;border-radius:var(--dsw-radius-md,12px);border:1px solid var(--mp4-hair2);background:var(--dsw-alias-bg-layer-1,var(--mp4-bg,transparent))}.mp4-bcol h3{margin:0;padding:4px 8px;font-size:14px;line-height:24px;font-weight:600;color:var(--mp4-fg)}.mp4-bcol-empty{margin:0;padding:4px 8px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-bcard{display:flex;flex-direction:column;gap:4px;padding:8px 12px;border-radius:var(--dsw-radius-sm,8px);border:1px solid var(--mp4-hair2);background:var(--mp4-bg,transparent)}.mp4-bcard-title{all:unset;box-sizing:border-box;cursor:pointer;font-size:14px;line-height:24px;font-weight:500;color:var(--mp4-fg);border-radius:4px}.mp4-bcard-title:hover{text-decoration:underline;text-underline-offset:4px}.mp4-bcard-title:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:2px}.mp4-bcard-desc{margin:0;font-size:14px;line-height:24px;color:var(--mp4-fg2);white-space:pre-wrap;word-break:break-word}.mp4-bcard-meta{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-bcard-prio{padding:0 8px;border-radius:4px;font-weight:500;color:var(--dsw-alias-label-primary,var(--mp4-fg));background:var(--mp4-hover)}.mp4-bcard-assignee{color:var(--mp4-fg2)}.mp4-bcard-acts{display:flex;flex-direction:column;gap:4px;margin-top:4px}.mp4-bcard-act{display:flex;align-items:center;gap:8px;min-width:0;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-bcard-act>span{flex:none;min-width:42px}.mp4-bcard-act>.mp4-input{flex:1;min-width:0}.mp4-row-prio,.mp4-row-assignee{flex:none;padding:0 8px;border-radius:4px;font-size:14px;line-height:24px;color:var(--mp4-fg2);background:var(--mp4-hover);white-space:nowrap}.mp4-row-assignee{max-width:120px;overflow:hidden;text-overflow:ellipsis}
 .mp-lead{all:unset;box-sizing:border-box;display:flex;align-items:flex-end;gap:4px;max-width:100%;margin:0 0 4px -4px;font-size:14px;line-height:24px;color:var(--dsw-alias-label-tertiary,var(--rx-gray-10))}.mp-lead-line{flex:none;margin-bottom:4px;color:var(--dsw-alias-border-l3,var(--rx-gray-7))}.mp-lead-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-secondary,var(--rx-gray-11))}button.mp-lead:hover .mp-lead-title{text-decoration:underline;text-underline-offset:4px}button.mp-lead:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:2px;border-radius:var(--dsw-radius-xs,4px)}.mp-lead-off{color:var(--dsw-alias-label-caption,var(--rx-gray-8))}
 .mp4-empty{display:flex;flex-direction:column;align-items:center;gap:4px;margin:48px auto 0;max-width:280px;text-align:center}.mp4-empty-icon{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;margin-bottom:8px;border-radius:12px;background:var(--rx-gray-3);color:var(--rx-gray-11)}.mp4-empty-title{margin:0;font-size:16px;line-height:24px;font-weight:500;color:var(--mp4-fg)}.mp4-empty-body{margin:0;font-size:14px;line-height:24px;color:var(--rx-gray-11)}
@@ -6269,7 +6419,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 			ctx.effect(installStyles, "mira-projects: styles");
 			ctx.effect(() => ctx.locale.register(NS, { zh, en }), "mira-projects: dictionaries");
 			const t = ctx.locale.bind(NS);
-			shell.workspace = ctx.uiWorkspace; shell.sidebar = ctx.sidebarRight; shell.sessions = ctx.sessions;
+			shell.workspace = ctx.uiWorkspace; shell.sidebar = ctx.sidebarRight; shell.sessions = ctx.sessions; shell.layout = ctx.layout;
 			ctx.effect(() => {
 				window.addEventListener("keydown", onUpKey, true);
 				return () => window.removeEventListener("keydown", onUpKey, true);
@@ -6428,8 +6578,8 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 
 		exports.apply = apply;
 		exports.inject = inject;
-		exports.executionRows = executionRows;
-		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow; exports.taskBrief = taskBrief; exports.waitsOnYou = waitsOnYou;
+		exports.executionRows = executionRows; exports.threadCardsFromResult = threadCardsFromResult; exports.ListThreadsView = ListThreadsView;
+		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.boardColumn = boardColumn; exports.boardColumns = boardColumns; exports.assigneeChoices = assigneeChoices; exports.TASK_STATE_OPTIONS = TASK_STATE_OPTIONS; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow; exports.taskBrief = taskBrief; exports.waitsOnYou = waitsOnYou;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.createRevisionFeed = createRevisionFeed;

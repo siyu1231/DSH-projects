@@ -167,8 +167,8 @@ export function overviewMaterial(project, now = Date.now()) {
 
 export class ThreadProgress {
   /** @param {(call: { system: string, input: string }) => Promise<string>} deps.complete one tool-less model call */
-  constructor({ store, complete, now = Date.now, logger }) {
-    Object.assign(this, { store, complete, now, logger })
+  constructor({ store, complete, now = Date.now, minGapMs = MIN_GAP_MS, settleMs = SETTLE_MS, logger }) {
+    Object.assign(this, { store, complete, now, minGapMs, settleMs, logger })
     /** threadId → { print, tries, at }: failed attempts, kept in memory only (a restart tries again). */
     this.failed = new Map()
     /** threadId → { print, since }: when a task was first seen with its current fingerprint, to let a busy one settle. */
@@ -188,17 +188,17 @@ export class ThreadProgress {
         if (last && last.fingerprint === print && last.rules === PROGRESS_RULES) continue
         const seen = this.seen.get(thread.id)
         if (!seen || seen.print !== print) { this.seen.set(thread.id, { print, since: now }); if (last) continue }
-        else if (last && now - seen.since < SETTLE_MS) continue
-        if (last && now - (last.tried ?? 0) < MIN_GAP_MS) continue
+        else if (last && now - seen.since < this.settleMs) continue
+        if (last && now - (last.tried ?? 0) < this.minGapMs) continue
         const failed = this.failed.get(thread.id)
-        if (failed && failed.print === print && (failed.tries >= MAX_TRIES || now - failed.at < MIN_GAP_MS)) continue
+        if (failed && failed.print === print && (failed.tries >= MAX_TRIES || now - failed.at < this.minGapMs)) continue
         out.push({ project, thread, print, at: thread.updatedAt ?? 0 })
       }
     }
     return out.sort((a, b) => b.at - a.at).slice(0, limit)
   }
 
-  async one({ project, thread, print }) {
+  async one({ project, thread, print }, { force = false } = {}) {
     const tried = this.now(), m = material(project, thread, tried)
     try {
       const raw = await this.complete({ system: PROGRESS_SYSTEM, input: m.text })
@@ -214,21 +214,28 @@ export class ThreadProgress {
       const f = this.failed.get(thread.id)
       this.failed.set(thread.id, { print, at: tried, tries: f?.print === print ? f.tries + 1 : 1, error: String(error?.message ?? error).slice(0, 200) })
       this.logger?.warn?.(`mira-projects: progress for ${thread.id} not written`, error)
+      if (force) throw error
       return null
     }
   }
 
   /** The project's overview, when its tasks' summaries moved and the last one is old enough. */
-  async overview(project, now = this.now()) {
+  async overview(project, now = this.now(), force = false) {
     const m = overviewMaterial(project, now)
     if (!m.count) return null
-    // While its tasks are still being summarised for the first time, the overview would speak from half of them: wait.
-    if ([...project.threads.values()].some(t => eligible(t, now) && !t.progress && !(this.failed.get(t.id)?.tries >= MAX_TRIES))) return null
     const last = project.progress
-    if (last && last.fingerprint === m.print) return null
-    if (last && now - (last.tried ?? 0) < OVERVIEW_GAP_MS) return null
+    if (force) {
+      // An owner-triggered pass skips the settle/gap/backoff gates, but does not rewrite an overview that is already current.
+      if (last && last.fingerprint === m.print && last.rules === PROGRESS_RULES) return null
+    } else {
+      // While its tasks are still being summarised for the first time, the overview would speak from half of them: wait.
+      if ([...project.threads.values()].some(t => eligible(t, now) && !t.progress && !(this.failed.get(t.id)?.tries >= MAX_TRIES))) return null
+      if (last && last.fingerprint === m.print) return null
+      if (last && now - (last.tried ?? 0) < OVERVIEW_GAP_MS) return null
+      const failedGate = this.overviewFailed.get(project.id)
+      if (failedGate && failedGate.print === m.print && (failedGate.tries >= MAX_TRIES || now - failedGate.at < MIN_GAP_MS)) return null
+    }
     const failed = this.overviewFailed.get(project.id)
-    if (failed && failed.print === m.print && (failed.tries >= MAX_TRIES || now - failed.at < MIN_GAP_MS)) return null
     try {
       const { text } = checkOverview(await this.complete({ system: OVERVIEW_SYSTEM, input: m.text }))
       this.overviewFailed.delete(project.id)
@@ -236,15 +243,47 @@ export class ThreadProgress {
     } catch (error) {
       this.overviewFailed.set(project.id, { print: m.print, at: now, tries: failed?.print === m.print ? failed.tries + 1 : 1 })
       this.logger?.warn?.(`mira-projects: progress overview for ${project.id} not written`, error)
+      if (force) throw error
       return null
     }
   }
 
-  /** One pass: a few tasks side by side, then the overview of each project they belong to. */
-  async tick() {
+  /**
+   * One pass: a few tasks side by side, then the overview of each project they belong to. `force` (an owner-triggered
+   * run) skips the settle/gap/backoff gates and failure caps, covers every open task of every project, and rethrows
+   * the first failure so the background job records it; the timer path never throws.
+   */
+  async tick({ force = false } = {}) {
     if (this.running) return []
     this.running = true
     try {
+      if (force) {
+        const now = this.now(), batch = []
+        for (const project of this.store.projects.values()) {
+          if (project.hub) continue
+          for (const thread of project.threads.values()) {
+            if (!eligible(thread, now)) continue
+            const print = fingerprint(project, thread), last = thread.progress
+            if (last && last.fingerprint === print && last.rules === PROGRESS_RULES) continue
+            batch.push({ project, thread, print, at: thread.updatedAt ?? 0 })
+          }
+        }
+        batch.sort((a, b) => b.at - a.at)
+        const written = []
+        let firstError = null
+        for (const item of batch) {
+          try { const record = await this.one(item, { force: true }); if (record) written.push(record) }
+          catch (error) { firstError ??= error }
+        }
+        if (firstError) throw firstError
+        for (const project of this.store.projects.values()) {
+          if (project.hub) continue
+          try { const record = await this.overview(project, now, true); if (record) written.push(record) }
+          catch (error) { firstError ??= error }
+        }
+        if (firstError) throw firstError
+        return { written: written.length, tasks: written.filter(e => e.type === 'thread.progress').length, overviews: written.filter(e => e.type === 'project.progress').length }
+      }
       const batch = this.due()
       const written = (await Promise.all(batch.map(x => this.one(x)))).filter(Boolean)
       const projects = new Map(batch.map(x => [x.project.id, x.project]))

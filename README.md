@@ -33,7 +33,7 @@
 
 > npm 上的 `preview.1` 还是上一版界面。想要图里这一版，用「想从源码装」那几行。
 
-需要 DeepSeek Harness（`npm install -g @deepseek-ai/dsh`，在 0.2.1 上测过）、Node 24 以上和模型的 API key。
+需要 DeepSeek Harness 0.3.x（`npm install -g @deepseek-ai/dsh@0.3.0-rc.5`，在 0.3.0-rc.5 上测过）、Node 24.22.3 以上（或 26.13.1 以上）和模型的 API key。
 
 ```sh
 dsh plugin --profile web add deepseek-harness-projects-plugin@preview

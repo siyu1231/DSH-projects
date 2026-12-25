@@ -303,7 +303,23 @@ body:not(.explain) .lede,body:not(.explain) .note{display:none}button[aria-press
     document.getElementById('day').textContent=v.day+(v.day===v.today?'，今天':'');
     document.getElementById('next').disabled=v.day===v.today;
     document.getElementById('at').textContent='取数 '+hm(v.now);
-    [flow(v),sources(v),history(v),followups(v),attention(v),memory(v),turns(v)].forEach(function(x){main.appendChild(x)});
+    [flow(v),sources(v),history(v),followups(v),attention(v),memory(v),turns(v),jobs(v)].forEach(function(x){main.appendChild(x)});
+  }
+  var JOBKIND={autoMemory:'自动记忆',dream:'梦境日记',nextSteps:'下一步建议',boardDigest:'待决定摘要',threadProgress:'任务进展摘要',projectIcons:'项目图标',assistantLook:'助理外观',followups:'未回复跟进'};
+  var JOBSTATE={running:['进行中','cyan'],succeeded:['成功','lime'],failed:['失败','orange'],cancelled:['已取消','stone'],timeout:['超时','pink'],interrupted:['中断（进程退出）','pink']};
+  function jobs(v){
+    var list=v.jobs||[], sc=sec('jobs','后台作业记录','调模型','后台作业（自动记忆、梦境日记、下一步建议、待决定摘要、任务进展摘要、项目图标、助理外观、未回复跟进）每运行一次都在这里留一条记录：谁触发的、什么时候、成功/失败/取消还是超时，以及结果或失败原因。记录存在 hub 日志里，重启后还在。');
+    var card=h('div',{class:'card rows'});
+    card.appendChild(h('div',{class:'head',style:'grid-template-columns:150px 110px 120px 120px minmax(0,1fr)'},[h('span',{text:'作业'}),h('span',{text:'状态'}),h('span',{text:'触发'}),h('span',{text:'开始'}),h('span',{text:'结果 / 原因'})]));
+    if(!list.length)card.appendChild(h('div',{class:'empty',text:'还没有后台作业记录。'}));
+    list.slice(0,50).forEach(function(j){
+      var st=JOBSTATE[j.status]||[j.status,'stone'];
+      var detail=j.error?j.error:(j.result?JSON.stringify(j.result):'');
+      if(detail.length>240)detail=detail.slice(0,240)+'…';
+      var d=new Date(j.startedAt);
+      card.appendChild(h('div',{class:'t3',style:'grid-template-columns:150px 110px 120px 120px minmax(0,1fr)'},[h('span',{class:'clip',title:j.id+' · '+j.kind,text:(JOBKIND[j.kind]||j.kind)}),h('span',null,[chip(st[0],st[1])]),h('span',{text:j.trigger==='owner'?'你 / 脚本':'定时'}),h('span',{class:'mono',text:hm(j.startedAt)}),h('span',{class:'clip dim',text:detail})]));
+    });
+    sc.appendChild(card);return sc;
   }
   function load(my){
     get(day?'?day='+day:'').then(function(d){if(my!==gen)return;light.className='light on';view=d;day=d.day;render()}).catch(function(e){if(my!==gen)return;light.className='light';if(!view){main.innerHTML='';main.appendChild(h('div',{class:'empty err',text:'读不出来：'+e.message}))}});

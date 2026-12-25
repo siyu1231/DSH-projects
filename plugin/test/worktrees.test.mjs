@@ -18,6 +18,8 @@ function setup(t, subfolder = false) {
   const repo = join(root, 'repo'); mkdirSync(repo)
   git(repo, 'init', '-b', 'main')
   git(repo, 'config', 'user.name', 'Mira test'); git(repo, 'config', 'user.email', 'mira@example.test')
+  // Keep fixture line endings stable on Windows checkouts where core.autocrlf may default to true.
+  git(repo, 'config', 'core.autocrlf', 'false')
   mkdirSync(join(repo, 'plugin')); writeFileSync(join(repo, 'plugin/file.txt'), 'base\n')
   git(repo, 'add', '.'); git(repo, 'commit', '-m', 'base')
   const store = new ProjectStore(join(root, 'data'), { warn() {} }); store.load()

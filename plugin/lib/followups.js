@@ -74,14 +74,14 @@ export function waitingConversations(hub, dismissed = marks(hub).dismissed) {
 }
 
 /** Settled and still worth a reminder: the first waiting message is half an hour old, the newest under two days. */
-const ripe = (chat, now) => now - chat.asks[0].occurredAt >= FOLLOWUP_GRACE_MS && now - chat.asks.at(-1).occurredAt <= FOLLOWUP_MAX_AGE_MS
+const ripe = (chat, now, graceMs = FOLLOWUP_GRACE_MS) => now - chat.asks[0].occurredAt >= graceMs && now - chat.asks.at(-1).occurredAt <= FOLLOWUP_MAX_AGE_MS
 
 /** What waits for the owner's reply now, oldest wait first. */
-export function owedReplies(hub, now) {
+export function owedReplies(hub, now, graceMs = FOLLOWUP_GRACE_MS) {
   const { judged, dismissed } = marks(hub)
   return waitingConversations(hub, dismissed).filter(chat => {
     const j = judged.get(chat.id)
-    return ripe(chat, now) && j?.fingerprint === chat.fingerprint && j.rules === FOLLOWUP_RULES && j.needsReply
+    return ripe(chat, now, graceMs) && j?.fingerprint === chat.fingerprint && j.rules === FOLLOWUP_RULES && j.needsReply
   }).map(chat => {
     const j = judged.get(chat.id), last = chat.asks.at(-1)
     return { conversation: chat.id, title: chat.title, who: speakerOf(last.text) || '有人', ask: j.ask, text: clip(bodyOf(last.text), 120),
@@ -104,19 +104,21 @@ export function parseJudgment(text, asks) {
 }
 
 export class Followups {
-  constructor({ hubStore, complete, now = Date.now, perTick = 6, retryMs = 5 * 60_000, maxAttempts = 5, logger }) {
-    Object.assign(this, { hubStore, complete, now, perTick, retryMs, maxAttempts, logger })
+  constructor({ hubStore, complete, now = Date.now, perTick = 6, retryMs = 5 * 60_000, maxAttempts = 5, graceMs = FOLLOWUP_GRACE_MS, logger }) {
+    Object.assign(this, { hubStore, complete, now, perTick, retryMs, maxAttempts, graceMs, logger })
     this.failures = new Map()
     this.busy = false
   }
   get hub() { return this.hubStore.get(HUB_ID) }
 
   /** Conversations to judge: ripe, not judged as they stand under these rules, and not backing off after failures. */
-  due() {
+  due(force = false) {
     const now = this.now(), { judged, dismissed } = marks(this.hub)
     return waitingConversations(this.hub, dismissed).filter(chat => {
       const j = judged.get(chat.id), f = this.failures.get(chat.id)
-      if (!ripe(chat, now) || j?.fingerprint === chat.fingerprint && j.rules === FOLLOWUP_RULES) return false
+      if (j?.fingerprint === chat.fingerprint && j.rules === FOLLOWUP_RULES) return false
+      if (force) return true
+      if (!ripe(chat, now, this.graceMs)) return false
       return !(f?.fingerprint === chat.fingerprint && (f.attempts >= this.maxAttempts || now < f.retryAt))
     }).sort((a, b) => b.asks.at(-1).occurredAt - a.asks.at(-1).occurredAt)
   }
@@ -131,12 +133,13 @@ export class Followups {
       ...shown.map(e => `[hub#${e.seq}] ${stamp(e.occurredAt)} ${clip(e.text, 400)}${waiting.has(e.seq) ? '（待回）' : ''}`)].join('\n')
   }
 
-  async tick() {
+  /** `force` runs now regardless of the settle grace or failure backoff and rethrows a failed judgment so a background job records it. */
+  async tick({ force = false } = {}) {
     if (this.busy) return { written: 0 }
     this.busy = true
-    let written = 0
+    let written = 0, firstError = null
     try {
-      for (const chat of this.due().slice(0, this.perTick)) {
+      for (const chat of this.due(force).slice(0, this.perTick)) {
         try {
           const judgment = parseJudgment(await this.complete({ system: FOLLOWUP_SYSTEM, input: this.input(chat) }), chat.asks)
           this.hubStore.append(HUB_ID, { type: 'followup.judged', conversation: chat.id, fingerprint: chat.fingerprint, rules: FOLLOWUP_RULES, ...judgment })
@@ -145,8 +148,10 @@ export class Followups {
           const old = this.failures.get(chat.id), attempts = old?.fingerprint === chat.fingerprint ? old.attempts + 1 : 1
           this.failures.set(chat.id, { fingerprint: chat.fingerprint, attempts, retryAt: this.now() + this.retryMs })
           this.logger?.warn?.('mira-projects: owed-reply check not written', error)
+          if (force) firstError ??= error
         }
       }
+      if (force && firstError) throw firstError
     } finally { this.busy = false }
     return { written }
   }

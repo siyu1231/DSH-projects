@@ -38,7 +38,7 @@ test('persistent search preserves Chinese, punctuation, unsafe UTF-16, scope, ti
  for(const query of ['预算核对','预算','budget\0AFTER','ab\ud800','\ud800xyz','😀完成','foo"bar','A_B','a%b','İSTANBUL','','不存在'])for(const projectId of[undefined,a])assert.deepEqual(result(f.personal,{query,projectId,limit:3}),legacy(f.personal,{query,projectId,limit:3}))
  assert.deepEqual(result(f.personal,{query:'预算',since:'2026-11-01T00:00:00Z',until:'2026-11-02T00:00:00Z'}),legacy(f.personal,{query:'预算',since:'2026-11-01T00:00:00Z',until:'2026-11-02T00:00:00Z'}))
  assert.equal(f.personal.search({query:'CURRENT_QUESTION'}).total,0);assert.equal(f.personal.search({query:'CURRENT_QUESTION',includePersonal:true}).total,1)
- assert.equal(statSync(f.personal.index.file).mode&0o077,0)
+ if (process.platform !== 'win32') assert.equal(statSync(f.personal.index.file).mode&0o077,0)
 })
 
 test('index reuses durable rows after reopen, observes appended records, and never indexes private bookkeeping',t=>{
@@ -127,7 +127,7 @@ test('logical row/FTS corruption and a restored source prefix cannot silently hi
  f.personal.close();const log=join(f.root,id,'events.jsonl'),lines=readFileSync(log,'utf8').trim().split('\n').map(JSON.parse)
  lines.find(e=>e.text==='CANONICAL_ALPHA').text='RESTORED_SOURCE_GAMMA';writeFileSync(log,lines.map(e=>JSON.stringify(e)).join('\n')+'\n')
  const projects=new ProjectStore(f.root,{warn(){}});projects.load();const p=new PersonalMira(f.hubStore,f.driver,projects,f.actions);t.after(()=>p.close())
- assert.equal(p.search({query:'CANONICAL_ALPHA'}).total,0);assert.equal(p.search({query:'RESTORED_SOURCE_GAMMA'}).total,1);assert.equal(p.search({query:'CANONICAL_BETA'}).total,1)
+ assert.equal(p.search({query:'CANONICAL_ALPHA'}).total,0);assert.equal(p.search({query:'RESTORED_SOURCE_GAMMA'}).total,1);assert.equal(p.search({query:'CANONICAL_BETA'}).total,1);p.close()
 })
 
 test('damaged inverted-index segments rebuild from authoritative records',t=>{

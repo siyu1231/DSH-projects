@@ -291,6 +291,7 @@ export class Actions {
     const before = thread.modelSelection ?? null
     if (before?.provider === selection?.provider && before?.model === selection?.model) return { ok: true, unchanged: true, modelSelection: before }
     this.store.append(projectId, { type: 'thread.model', threadId, modelSelection: selection, by: { kind: 'human', id: 'owner' } })
+    this.driver.syncModel?.(projectId, workerKey(threadId))
     return { ok: true, modelSelection: selection }
   }
 
@@ -728,13 +729,10 @@ export class Actions {
     return { ok: true, projectId, name: project.name, pausedAutomations: [...project.automations.values()].filter(task => task.status === 'paused').length }
   }
 
-  ownerUpdateThread({ projectId, threadId, resolved, state, title }) {
+  ownerUpdateThread({ projectId, threadId, resolved, state, title, brief, priority, assignee }) {
     const project = this.store.get(projectId)
     if (!project.threads.has(threadId)) throw new Error('没有这个线程')
     const thread = project.threads.get(threadId)
-    if (project.members.find(m => m.id === thread.assignee)?.active === false && (
-      (state !== undefined && !['done', 'failed'].includes(state)) || (resolved === false && thread.state !== 'done')
-    )) throw new Error('这位成员已移出项目；需要继续工作请新开线程交给在职成员')
     const patch = {}
     if (typeof resolved === 'boolean') patch.resolved = resolved
     // The owner may rename a task (Claude Projects: rename a thread). One line, at most 80 characters.
@@ -743,6 +741,25 @@ export class Actions {
       if (!name || name.length > 80) throw new Error('任务名要写一行字，最多 80 个字')
       if (name !== thread.title) patch.title = name
     }
+    if (brief !== undefined) {
+      if (typeof brief !== 'string') throw new Error('任务说明最多 20000 字')
+      const clean = brief.trim()
+      if (clean.length > MAX_TEXT) throw new Error('任务说明最多 20000 字')
+      if (clean !== (thread.brief ?? '')) patch.brief = clean
+    }
+    if (priority !== undefined) {
+      if (!PRIORITIES.includes(priority)) throw new Error('priority 只能是 P0 到 P3')
+      if (priority !== thread.priority) patch.priority = priority
+    }
+    if (assignee !== undefined) {
+      const member = typeof assignee === 'string' && assignee.trim() !== '' ? this.store.memberByName(project, assignee.trim()) : undefined
+      if (member === undefined || member.role !== 'worker') throw new Error('只能把任务交给项目里的执行者成员')
+      if (member.id !== thread.assignee) patch.assignee = member.id
+    }
+    const effectiveAssignee = patch.assignee ?? thread.assignee
+    if (project.members.find(m => m.id === effectiveAssignee)?.active === false && (
+      (state !== undefined && !['done', 'failed'].includes(state)) || (resolved === false && thread.state !== 'done')
+    )) throw new Error('这位成员已移出项目；需要继续工作请新开线程交给在职成员')
     if (state !== undefined) {
       if (!THREAD_STATES.includes(state)) throw new Error('状态无效')
       patch.state = state
@@ -757,6 +774,32 @@ export class Actions {
     // Without GitLab, acceptance commits the task's worktree on its own branch (worktrees.js land).
     if (accepting) this.workspaces.land(project, thread)
     return { ok: true }
+  }
+
+  /** The owner opens a task from the web UI. Recorded as theirs and never wakes a worker: the project persists it and the board, list and editor all read the same thread. */
+  ownerOpenThread({ projectId, title, brief, priority, assignee }) {
+    const project = this.store.get(projectId)
+    const name = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : ''
+    if (!name || name.length > 80) throw new Error('任务名要写一行字，最多 80 个字')
+    if (brief !== undefined && typeof brief !== 'string') throw new Error('任务说明最多 20000 字')
+    const cleanBrief = (brief ?? '').trim()
+    if (cleanBrief.length > MAX_TEXT) throw new Error('任务说明最多 20000 字')
+    const level = priority ?? 'P2'
+    if (!PRIORITIES.includes(level)) throw new Error('priority 只能是 P0 到 P3')
+    let member
+    if (typeof assignee === 'string' && assignee.trim() !== '') {
+      member = this.store.memberByName(project, assignee.trim())
+      if (member === undefined || member.role !== 'worker') throw new Error('只能把任务交给项目里的执行者成员')
+    } else {
+      member = this.executorOf(project)
+    }
+    const threadId = this.store.newThreadId()
+    // No recipients and no chat card: an owner-made task is a record to track, not a prompt for an assistant.
+    this.store.append(project.id, {
+      type: 'thread.opened', threadId, title: name, brief: cleanBrief, assignee: member.id, priority: level,
+      openedBy: { kind: 'human', id: 'owner' }, cited: [], repository: project.repository ?? null, repositoryBound: true, to: [],
+    })
+    return { threadId, assignee: member.id, assigneeName: member.name }
   }
 
   /** The owner asks Mira to tidy up now (or the host asks for the morning card). */

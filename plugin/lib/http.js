@@ -106,6 +106,11 @@ function card(project, thread, driver, deviceExecutions) {
   const children = sessions.flatMap(s => executionChildren(driver, s.id).map(c => ({ ...c, parentId: c.parentId ?? s.id, rootSessionId: s.id })))
   const experience = taskExperience(thread, { status: driver.status(project.id, key), children, lastTurn: project.turns.get(key), devices: deviceExecutions.get(project.id + '|' + key) }, project.decisions)
   const attached = new Map(thread.messageIds.flatMap(id => (project.messages.get(id)?.attachments ?? []).map(item => [item.fileId, item])))
+  // Ticket #6: a file a member published into this task (explicitly, or collected from its work folder at turn end) is a deliverable of the task even without a post_message attachment.
+  for (const file of project.files.values()) {
+    const latest = file.versions.at(-1)
+    if (latest?.by?.threadId === thread.id && !attached.has(file.id)) attached.set(file.id, { fileId: file.id, path: file.path, revision: latest.revision })
+  }
   return {
     id: thread.id, title: thread.title, brief: thread.brief, note: thread.note,
     relatedThreadId: thread.relatedThreadId ?? null,
@@ -468,6 +473,11 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
     return hub.look
   }
 
+  const backgroundOnly = () => {
+    if (!hub?.background) throw new Error('个人助理没有启动')
+    return hub.background
+  }
+
   const personalOnly = () => {
     if (!hub?.personal) throw new Error('当前环境未开启个人助理')
     return hub.personal
@@ -519,11 +529,11 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
         // Opening the board is the moment for the morning or evening recap when the host slept through it.
         if (!waiting) { hub?.service.maybeMorning(); hub?.service.maybeEvening() }
         const deviceExecutions = await devices?.executionStates([...store.projects.values()]) ?? new Map()
-        const todayData = todayView(store, hub?.store, { day: url.searchParams.get('day') || undefined, status: (p, k) => driver.status(p, k),
+        const todayData = todayView(store, hub?.store, { day: url.searchParams.get('day') || undefined, followupGraceMs: hub?.followups?.graceMs, status: (p, k) => driver.status(p, k),
           execution: (p, t) => taskExperience(t, { status: driver.status(p.id, workerKey(t.id)),
             children: sessionHistory(p, workerKey(t.id)).flatMap(s => executionChildren(driver, s.id)),
             devices: deviceExecutions.get(p.id + '|' + workerKey(t.id)) }, p.decisions).execution })
-        return view(request, { rev: rev(), hubStatus: hub ? hub.driver.status(HUB_ID, MIRA) : 'off', ...todayData, ...(hub?.history ? { computer: { live: hub.history.live() } } : {}), ...(hub?.dream ? { dream: hub.dream.view() } : {}) })
+        return view(request, { rev: rev(), hubStatus: hub ? hub.driver.status(HUB_ID, MIRA) : 'off', ...todayData, ...(hub?.history ? { computer: { live: hub.history.live() } } : {}), ...(hub?.dream ? { dream: hub.dream.view() } : {}), ...(hub?.background ? { background: hub.background.list() } : {}) })
       } catch (error) {
         return json({ error: String(error?.message ?? error) }, 500)
       }
@@ -547,7 +557,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
       const q = new URL(request.url).searchParams, log = hub.store.get(HUB_ID), parts = { history: hub.history, followups: hub.followups, observations: hub.observations, autoMemory: hub.autoMemory }
       if (q.has('window')) return json(historyWindowDetail(log, parts, q.get('window')))
       if (q.has('conversation')) return json(conversationDetail(log, parts, q.get('conversation')))
-      return json(workersView(log, parts, { day: q.get('day') || undefined }))
+      return json({ ...workersView(log, parts, { day: q.get('day') || undefined }), jobs: hub.background?.list?.() ?? [] })
     } catch (error) { return json({ error: String(error?.message ?? error) }, 400) }
   } })
   const disposeWorkersView = ctx.connection.fetch.register({ path: WORKERS_VIEW_PATH, methods: ['GET'], requestBody: 'buffered',
@@ -622,6 +632,8 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'computerJoin':
           case 'ownerHere':
           case 'computerAsk': {
+            // The page reports owner activity on every pointer/key press; without the optional computers service there is nothing to record, so accept the heartbeat as a silent no-op instead of surfacing a failed request.
+            if (body.op === 'ownerHere' && !computers) return json({ ok: false })
             if (!computers) throw new Error('当前环境没有开启电脑')
             if (body.op === 'computerPair') {
               const { code, expiresAt } = computers.createPairing(), commands = computers.program?.commands(code, '127.0.0.1:18199')
@@ -697,6 +709,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           }
           case 'answerDecision': return json(actions.answerDecision(body))
           case 'cancelWake': return json(actions.ownerCancelWake(body))
+          case 'openThread': return json(actions.ownerOpenThread(body))
           case 'updateThread': {
             if (body.state === 'done' && store.get(body.projectId).gitlab) {
               if (!gitlab) throw new Error('GitLab 服务尚未就绪')
@@ -727,6 +740,10 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'aboutAck': return json(hubOnly().aboutAck(body))
           case 'assistantLook': return json(lookOnly().save(body.look))
           case 'assistantLookDraft': return json(await lookOnly().draft(body.sentence))
+          // 后台作业: run one worker now with a recorded job, list the ledger, or cancel a running job.
+          case 'backgroundRun': return json({ ok: true, job: backgroundOnly().run(String(body.kind ?? ''), { input: body.input ?? null, trigger: 'owner' }) })
+          case 'backgroundCancel': return json({ ok: true, job: await backgroundOnly().cancel(String(body.jobId ?? '')) })
+          case 'backgroundJobs': return json(body.jobId ? { ok: true, job: backgroundOnly().get(String(body.jobId)) ?? null } : { ok: true, jobs: backgroundOnly().list() })
           case 'buttonSent': return json(hubOnly().cannedText(body))
           case 'hubMemoryForget': return json(hubOnly().memoryForget(body))
           case 'hubMemoryRestore': return json(hubOnly().memoryRestore(body))

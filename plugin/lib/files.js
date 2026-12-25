@@ -1,4 +1,7 @@
-/** Explicit project publication; working directories are never scanned. */
+/**
+ * Project file publication. Explicit publish tools remain; since ticket #6 the driver also publishes what a member
+ * produced in its own work folder/this turn (ProjectFiles.collectWorkspace) when the woken turn ends.
+ */
 import { constants } from 'node:fs'
 import { mkdir, lstat, realpath, open, link, unlink, readdir } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
@@ -9,6 +12,34 @@ import { TextDecoder } from 'node:util'
 
 export const MAX_FILE_BYTES = 64 * 1024 * 1024
 export const FILE_CHUNK_BYTES = 512 * 1024
+// ponytail: one turn auto-publishes at most this many small files, top-level-first by path; raise if tasks deliver bigger trees.
+const AUTO_PUBLISH_MAX = 20
+const AUTO_PUBLISH_MAX_BYTES = 2 * 1024 * 1024
+const AUTO_PUBLISH_SKIP_DIRS = new Set(['.git', 'node_modules', '.dsh', '.mira', '.cache', '.verify'])
+const workspaceFingerprint = info => `${info.size}:${info.mtimeMs}:${info.ctimeMs}`
+
+/** Regular files under a work folder (relative POSIX paths), skipping symlinks and tool/VCS internals. Never follows links. */
+async function walkWorkspace(root, rel, out, depth = 0) {
+  if (depth > 8 || out.length >= 2000) return
+  let entries
+  try { entries = await readdir(join(root, rel), { withFileTypes: true }) } catch { return }
+  for (const entry of entries) {
+    if (out.length >= 2000) return
+    if (entry.isSymbolicLink()) continue
+    const child = rel ? `${rel}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      if (AUTO_PUBLISH_SKIP_DIRS.has(entry.name)) continue
+      await walkWorkspace(root, child, out, depth + 1)
+      continue
+    }
+    if (!entry.isFile()) continue
+    try {
+      filePath(child)
+      const info = await lstat(join(root, child))
+      if (info.isFile() && !info.isSymbolicLink()) out.push({ rel: child, info })
+    } catch { /* vanished or not a shareable path */ }
+  }
+}
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const lockContext = new AsyncLocalStorage()
 // macOS ships no flock command. There open() itself can take the same kind of lock: held until the file is closed or the process ends.
@@ -54,7 +85,7 @@ export class FileBlobs {
   async initialize() {
     await mkdir(this.root, { recursive: true, mode: 0o700 })
     const info = await lstat(this.root)
-    if (!info.isDirectory() || await realpath(this.root) !== this.root || info.uid !== process.getuid() || (info.mode & 0o077)) fail('文件存储不是受保护的规范目录')
+    if (!info.isDirectory() || await realpath(this.root) !== this.root || (process.platform !== 'win32' && (info.uid !== process.getuid() || (info.mode & 0o077)))) fail('文件存储不是受保护的规范目录')
   }
   scope(projectId) {
     if (typeof projectId !== 'string' || !projectId || projectId.length > 160 || !projectId.isWellFormed()) fail('项目身份无效')
@@ -73,6 +104,7 @@ export class FileBlobs {
     if (this.sharedLock) return this.sharedLock(run)
     await this.initialize()
     if (process.platform === 'darwin') return this.openLock(run)
+    if (process.platform === 'win32') return this.winLock(run)
     const child = spawn('flock', ['-x', join(this.root, '.quota.lock'), '-c', 'echo locked; read'], { stdio: ['pipe', 'pipe', 'ignore'] })
     let timer, settled = false
     try {
@@ -88,6 +120,19 @@ export class FileBlobs {
       child.stdin.end()
       await new Promise(resolve => { const timer = setTimeout(() => { child.kill('SIGKILL');resolve() }, 2000);child.once('exit', () => { clearTimeout(timer);resolve() }) })
     }
+  }
+  // ponytail: Windows exclusive-create lockfile; a crashed holder leaves a stale lock (upgrade: pid/mtime reclaim).
+  async winLock(run) {
+    const path = join(this.root, '.quota.lock'), deadline = Date.now() + 15000
+    let handle
+    for (;;) {
+      try { handle = await open(path, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL, 0o600); break } catch (error) {
+        if (error?.code !== 'EEXIST') throw error
+        if (Date.now() > deadline) throw new Error('文件存储锁等待超时')
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+    }
+    try { return await run() } finally { await handle.close(); await unlink(path).catch(() => {}) }
   }
   async openLock(run) {
     const path = join(this.root, '.quota.lock'), deadline = Date.now() + 15000
@@ -117,7 +162,7 @@ export class FileBlobs {
   }
   async usage() { return (await this.listObjects()).reduce((sum, object) => sum + object.size, 0) }
   async deleteObject(object) {
-    if (typeof object.key !== 'string' || !object.key.startsWith(this.root + '/')) fail('垃圾回收对象超出存储目录')
+    if (typeof object.key !== 'string' || !object.key.startsWith(this.root + sep)) fail('垃圾回收对象超出存储目录')
     const info = await lstat(object.key)
     if (!info.isFile() || info.isSymbolicLink()) fail('垃圾回收对象不是普通文件')
     await unlink(object.key)
@@ -128,7 +173,7 @@ export class FileBlobs {
     if (create) await mkdir(path, { mode: 0o700 }) .catch(error => { if (error.code !== 'EEXIST') throw error })
     let info
     try { info = await lstat(path) } catch (error) { if (error.code === 'ENOENT') fail('项目文件内容不存在');throw error }
-    if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) fail('项目文件目录不受保护')
+    if (!info.isDirectory() || (process.platform !== 'win32' && (info.uid !== process.getuid() || (info.mode & 0o077)))) fail('项目文件目录不受保护')
     return path
   }
   async read(projectId, sha256) {
@@ -162,8 +207,10 @@ export class FileBlobs {
         else if (this.quotaBytes !== undefined && await this.usage() > this.quotaBytes) fail('文件存储配额已满', 'FILE_QUOTA_EXCEEDED')
         try { await link(temp, dest) }
         catch (error) { if (error.code !== 'EEXIST') throw error;await this.read(projectId, sha256) }
-        const dir = await open(parent, constants.O_RDONLY | constants.O_DIRECTORY)
-        try { await dir.sync() } finally { await dir.close() }
+        if (process.platform !== 'win32') { // NTFS has no directory fsync; it fails EPERM
+          const dir = await open(parent, constants.O_RDONLY | constants.O_DIRECTORY)
+          try { await dir.sync() } finally { await dir.close() }
+        }
         return sha256
       })
     } finally { await handle.close().catch(() => {});await unlink(temp).catch(() => {}) }
@@ -262,6 +309,58 @@ export class ProjectFiles {
   async publishArtifact(projectId, key, input) {
     if (Object.hasOwn(input, 'sha256')) fail('文件摘要由节点传输层提供，不接受模型参数', 'FORBIDDEN')
     return this.uploadedArtifact ? this.publishBlob(projectId, key, { ...input, sha256: this.uploadedArtifact.sha256 }) : this.publishWorkspace(projectId, key, input)
+  }
+  /** Ticket #6: what the work folder held before a woken turn (relative path → size/mtime fingerprint). */
+  async snapshotWorkspace(projectId, key) {
+    const seen = new Map()
+    if (!this.workspace || !key?.startsWith('w:')) return seen
+    let root
+    try { root = await realpath(await this.workspace(this.store.get(projectId), key)) } catch { return seen }
+    const entries = []
+    await walkWorkspace(root, '', entries)
+    for (const entry of entries) seen.set(entry.rel, workspaceFingerprint(entry.info))
+    return seen
+  }
+
+  /**
+   * Ticket #6: publish files a member created or changed in its work folder/turn as task deliveries, through publishBlob
+   * (same blob store, revisions, events, writer check). With `before` only new/changed files are taken; with `sinceAt`
+   * (a turn adopted after a restart) only files touched since then. Unchanged content already published is skipped.
+   */
+  async collectWorkspace(projectId, key, { before, sinceAt } = {}) {
+    if (!this.workspace || !key?.startsWith('w:')) return []
+    this.writer(projectId, key)
+    const project = this.store.get(projectId)
+    let root
+    try { root = await realpath(await this.workspace(project, key)) } catch { return [] }
+    const entries = []
+    await walkWorkspace(root, '', entries)
+    entries.sort((a, b) => a.rel.localeCompare(b.rel))
+    const published = []
+    for (const entry of entries) {
+      if (published.length >= AUTO_PUBLISH_MAX) break
+      if (before !== undefined) {
+        if (before.get(entry.rel) === workspaceFingerprint(entry.info)) continue
+      } else if (Number.isFinite(sinceAt) && entry.info.mtimeMs < sinceAt - 2000) continue
+      if (entry.info.size > AUTO_PUBLISH_MAX_BYTES) continue
+      let bytes
+      try { bytes = await readWorkspaceFile(root, entry.rel) } catch { continue }
+      if (bytes.length > AUTO_PUBLISH_MAX_BYTES) continue
+      const existing = project.files?.get(entry.rel)
+      const current = existing?.versions.at(-1)
+      const sha256 = hash(bytes)
+      if (current?.sha256 === sha256) continue
+      let sha
+      try { sha = await this.blobs.put(projectId, bytes) } catch { continue }
+      try {
+        await this.publishBlob(projectId, key, { path: entry.rel, sha256: sha, expected_revision: current?.revision ?? 0 })
+        published.push(entry.rel)
+      } catch (error) {
+        if (error?.code === 'FILE_CONFLICT' || error?.code === 'FORBIDDEN') continue
+        throw error
+      }
+    }
+    return published
   }
   attachments(projectId, paths = []) {
     if (!Array.isArray(paths) || paths.length > 8) fail('每条消息最多附加8份文件')

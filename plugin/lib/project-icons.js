@@ -63,9 +63,9 @@ export class ProjectIcons {
    * library), and those whose model-picked icon or colour another project already wears (both are there to tell
    * projects apart; a colour may repeat only once all nine are in use). What the owner picked is never re-picked, and
    * claims its icon and colour before the model's picks do. Not the personal assistant's own log; the trash is not in
-   * the list. Each is tried once per process.
+   * the list. Each is tried once per process; `force` (an owner-triggered run) ignores that memory.
    */
-  pending() {
+  pending(force = false) {
     const list = [...this.store.projects.values()].filter(p => !p.hub)
     const mine = list.filter(p => p.icon && p.iconBy === 'human')
     const ownerIcons = new Set(mine.map(p => p.icon)), ownerColors = new Set(mine.map(p => p.color))
@@ -74,16 +74,18 @@ export class ProjectIcons {
     const seenIcons = new Set(), seenColors = new Set()
     return list.filter(p => {
       // No icon yet, or a model-picked one from before the library (an emoji): pick from the library.
-      if (!p.icon || (p.iconBy !== 'human' && !PROJECT_ICONS.includes(p.icon))) return !this.tried.has(p.id)
+      if (!p.icon || (p.iconBy !== 'human' && !PROJECT_ICONS.includes(p.icon))) return force || !this.tried.has(p.id)
       const iconClash = ownerIcons.has(p.icon) || seenIcons.has(p.icon)
       const colorClash = colorsLeft && (ownerColors.has(p.color) || seenColors.has(p.color))
       seenIcons.add(p.icon); seenColors.add(p.color)
-      return p.iconBy !== 'human' && (iconClash || colorClash) && !this.tried.has(p.id)
+      return p.iconBy !== 'human' && (iconClash || colorClash) && (force || !this.tried.has(p.id))
     })
   }
 
-  async tick() {
-    for (const project of this.pending().slice(0, this.perTick)) {
+  /** `force` (an owner-triggered run) skips the once-per-process memory, covers every pending project, and rethrows a failure or rejected answer so the background job records it. */
+  async tick({ force = false } = {}) {
+    const pickedList = []
+    for (const project of this.pending(force).slice(0, force ? Number.MAX_SAFE_INTEGER : this.perTick)) {
       this.tried.add(project.id)
       const before = project.icon ?? null
       const others = [...this.store.projects.values()].filter(p => !p.hub && p.id !== project.id && p.icon)
@@ -102,15 +104,22 @@ export class ProjectIcons {
         }
       } catch (error) {
         this.logger?.warn?.('项目图标没选出来', error)
+        if (force) throw error
         continue
       }
-      if (!picked || taken.has(picked.icon)) { this.logger?.warn?.('项目图标：模型的回答没通过检查，先用默认图标'); continue }
+      if (!picked || taken.has(picked.icon)) {
+        this.logger?.warn?.('项目图标：模型的回答没通过检查，先用默认图标')
+        if (force) throw new Error('项目图标：模型的回答没通过检查')
+        continue
+      }
       // A colour still taken while others are free: the first free one (a mechanical tie-break, not a judgement).
       if (colorTaken(picked)) picked = { ...picked, color: free[0] }
       // The owner (or anyone) may have changed it while the model was thinking: then theirs stays.
       const current = this.store.get(project.id)
       if (!current || (current.icon ?? null) !== before) continue
       this.store.append(project.id, { type: 'project.icon', ...picked, by: { kind: 'assistant' } })
+      pickedList.push({ projectId: project.id, icon: picked.icon, color: picked.color })
     }
+    return { picked: pickedList }
   }
 }

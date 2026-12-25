@@ -68,7 +68,9 @@ function registrations(repository) {
   return entries
 }
 
-const shellPath = path => /^[\w./-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`
+const shellPath = path => process.platform === 'win32'
+  ? (/^[\w./\\:-]+$/.test(path) ? path : `"${path.replace(/"/g, '""')}"`)
+  : (/^[\w./-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`)
 
 /**
  * What acceptance did to a task's code, in one line for whoever reports it (Mira, the executor). Without GitLab

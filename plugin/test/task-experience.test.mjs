@@ -106,7 +106,7 @@ test('continuity tells each role to use only its available reading tools', () =>
 test('driver observes nested children and publishes their lifecycle changes without navigation or a new turn', async () => {
   const agents = new Map([['child', { status: 'idle' }], ['grandchild', { status: 'running' }]])
   let changes = 0
-  const runtime = { async listChildren(id) { return (id === 'main' ? ['child'] : id === 'child' ? ['grandchild'] : ['main']).map(id => ({ id, mode: 'continuable' })) } }
+  const runtime = { async observeSession(id) { return { projections: { values: { subagentCatalog: (id === 'main' ? ['child'] : id === 'child' ? ['grandchild'] : []).map(id => ({ id, mode: 'continuable', createdAt: 1 })) } }, dispose() {} } } }
   const driver = new Driver({ get: () => runtime, agents, logger: { warn() {} } }, { touch() { changes++ } }, x => x)
   await driver.refreshChildren(['main'])
   const descendants = driver.descendantsOf('main')

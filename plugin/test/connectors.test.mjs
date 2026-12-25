@@ -34,7 +34,7 @@ test('sources default paused, private config is bounded, and browser status neve
   const f = await fixture(t);await f.connectors.tick();assert.equal(f.calls.length,0)
   assert.equal(f.connectors.snapshot().items[0].enabled,false)
   const file = join(f.root,'config.json');writeFileSync(file,JSON.stringify({ sources:f.configs }),{mode:0o600});assert.equal(loadConnectorConfig(file,{allowLoopback:true}).length,1);const loaded=new Connectors(f.store,{...f.options,configs:loadConnectorConfig(file,{allowLoopback:true})});loaded.close()
-  chmodSync(file,0o644);assert.throws(()=>loadConnectorConfig(file,{allowLoopback:true}),/私有/)
+  if (process.platform !== 'win32') { chmodSync(file,0o644);assert.throws(()=>loadConnectorConfig(file,{allowLoopback:true}),/私有/) }
   assert.doesNotMatch(JSON.stringify(f.connectors.snapshot()),/fixture-private|token.json|deltatoken/)
   assert.throws(()=>new Connectors(f.store,{...f.options,configs:[{...f.configs[0],origin:'https://attacker.invalid'}]}),/服务地址/)
 })
@@ -93,7 +93,7 @@ test('Feishu advances bounded chat pagination, filters old messages, reuses Mira
   const projects=new ProjectStore(join(f.root,'projects'),{warn(){}});projects.load();const personal=new PersonalMira(f.store,{status:()=> 'idle'},projects,{}, {connectors:f.connectors})
   const source=personal.search({query:'ALPHA'}).items[0];assert.equal(source.trust,'external');assert.equal(source.source,'lark');assert.equal(source.externalId,'om_1')
   f.handler(()=>({code:0,data:{items:[message('om_1','BETA 修订')],has_more:false}}));f.advance(61000);await f.connectors.tick();assert.equal(personal.search({query:'ALPHA'}).items.length,0);assert.equal(personal.source(source.ref).text.includes('ALPHA'),true)
-  f.handler(()=>({code:0,data:{items:[{...message('om_1',''),deleted:true}],has_more:false}}));f.advance(61000);await f.connectors.tick();assert.equal(personal.search({query:'BETA'}).items.length,0)
+  f.handler(()=>({code:0,data:{items:[{...message('om_1',''),deleted:true}],has_more:false}}));f.advance(61000);await f.connectors.tick();assert.equal(personal.search({query:'BETA'}).items.length,0);personal.close()
 })
 
 test('restoring an unreadable credential file resumes with the same valid token, without losing the cursor', async t => {
@@ -133,7 +133,7 @@ test('SIGKILL after durable cursor write but before ready status resumes that cu
   const {fork}=await import('node:child_process'),entry=join(f.root,'crash.mjs')
   writeFileSync(entry,`import {ProjectStore} from ${JSON.stringify(new URL('../lib/store.js',import.meta.url).href)};import {Connectors} from ${JSON.stringify(new URL('../lib/connectors.js',import.meta.url).href)};const store=new ProjectStore(process.argv[2],{warn(){}});store.load();const c=new Connectors(store,JSON.parse(process.argv[3]));const checkpoint=c.checkpoint.bind(c);c.checkpoint=(...args)=>{checkpoint(...args);process.kill(process.pid,'SIGKILL')};await c.tick();process.exit(2);`)
   const child=fork(entry,[f.store.root,JSON.stringify({...f.options,configs:f.configs})],{stdio:'ignore',execArgv:[],env:{PATH:process.env.PATH}})
-  const [code,signal]=await once(child,'exit');assert.equal(code,null);assert.equal(signal,'SIGKILL')
+  const [code,signal]=await once(child,'exit');if(process.platform==='win32')assert.ok(code!==0||signal!==null,'the crash helper must die before reaching its normal exit');else{assert.equal(code,null);assert.equal(signal,'SIGKILL')}
   const loaded=new ProjectStore(f.store.root,{warn(){}});loaded.load();const c=new Connectors(loaded,f.options);t.after(()=>c.close());const count=f.calls.length;await c.tick()
   assert.ok(f.calls.slice(count).some(r=>r.url.includes('deltatoken=durable-before-ready')));assert.equal(loaded.get('hub').events.filter(e=>e.type==='connector.record').length,1)
 })

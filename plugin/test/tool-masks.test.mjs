@@ -29,10 +29,10 @@ function setup(t) {
   // A DSH agent as far as masking goes: the tools it would be offered (DSH's own among them) and its restrictions.
   const agent = id => {
     const masks = []
-    return { id, masks, ctx: { tools: { schemas: () => [...plugin.map(t => ({ name: t.name })), { name: 'bash' }, { name: 'web_search' }], restrict: filter => { masks.push(filter) } } } }
+    return { id, masks, ctx: { tools: { getAll: () => [...plugin.map(t => ({ name: t.name })), { name: 'bash' }, { name: 'web_search' }], restrict: filter => { masks.push(filter) } } } }
   }
-  const offered = a => new Set(a.ctx.tools.schemas().map(s => s.name).filter(name => !a.masks.some(m => m.deny?.includes(name))))
-  return { store, plugin, projectTools, hubTools, agent, offered }
+  const offered = a => new Set(a.ctx.tools.getAll().map(s => s.name).filter(name => !a.masks.some(m => m.deny?.includes(name))))
+  return { store, hubStore, plugin, projectTools, hubTools, agent, offered }
 }
 
 test('a project Session is offered only its own role\'s plugin tools: never Mira\'s, never another role\'s, DSH\'s own untouched', t => {
@@ -56,8 +56,23 @@ test('a project Session is offered only its own role\'s plugin tools: never Mira
   assert.ok(!f.projectTools.some(x => x.definition.name === 'add_member'))
 })
 
-test('masking names only tools the Session was offered, and does nothing when none are foreign', t => {
+test('hub Mira is offered all her hub tools and no project tool, even when the project tools share the plugin registry', t => {
   const f = setup(t)
-  const bare = { id: 's-worker', ctx: { tools: { schemas: () => [{ name: 'bash' }], restrict: () => { throw Error('nothing to mask') } } } }
-  assert.doesNotThrow(() => maskPluginTools(bare, f.plugin), 'a tool DSH did not offer is never named (DSH rejects unknown names)')
+  const hubProjectId = f.hubStore.projects.keys().next().value
+  f.hubStore.append(hubProjectId, { type: 'session.bound', key: MIRA, sessionId: 's-hub-mira', assignee: MIRA })
+  const mira = f.agent('s-hub-mira');maskPluginTools(mira, f.plugin)
+  const names = f.offered(mira)
+  for (const { definition } of f.hubTools) assert.ok(names.has(definition.name), 'hub Mira keeps ' + definition.name)
+  for (const { definition } of f.projectTools) assert.ok(!names.has(definition.name), 'hub Mira must not be offered project tool ' + definition.name)
+})
+
+test('masking denies every plugin tool the Session may not see and never names DSH\'s own tools', t => {
+  const f = setup(t)
+  let filter
+  const bare = { id: 's-worker', ctx: { tools: { restrict: value => { filter = value } } } }
+  maskPluginTools(bare, f.plugin)
+  assert.ok(filter.deny.includes('hub_search'), 'Mira\'s tools are denied even though this session only lists DSH root tools')
+  assert.ok(filter.deny.includes('open_thread'), 'the coordinator\'s tools are denied too')
+  assert.ok(!filter.deny.includes('bash'), 'DSH\'s own tools are never named')
+  assert.ok(!filter.deny.some(name => name === 'read' || name === 'web_search'))
 })

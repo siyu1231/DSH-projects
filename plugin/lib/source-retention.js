@@ -17,10 +17,10 @@ function sanitized(event, target, plan) {
 function regular(path) {
   let stat
   try { stat = lstatSync(path) } catch (e) { if (e.code === 'ENOENT') return null;throw e }
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid()) throw Error('保留清理文件归属无效')
+  if (!stat.isFile() || stat.isSymbolicLink() || (process.platform !== 'win32' && stat.uid !== process.getuid())) throw Error('保留清理文件归属无效')
   return stat
 }
-function syncDirectory(path) { const fd = openSync(path, constants.O_RDONLY);try { fsyncSync(fd) } finally { closeSync(fd) } }
+import { syncDirectory, syncFile } from './durable-fs.js'
 export function retentionPolicy(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['rawDays', 'summaryDays'].includes(k))) throw Error('文字保留设置字段无效')
   const policy = { rawDays: 0, summaryDays: 0, ...value }
@@ -78,7 +78,7 @@ export class SourceRetention {
   validateJournal() {
     if (realpathSync(dirname(this.file)) !== join(realpathSync(this.store.root), 'hub') || !regular(this.file)) throw Error('原日志位置或归属无效')
   }
-  sync() { this.validateJournal();const fd = openSync(this.file, constants.O_RDONLY | constants.O_NOFOLLOW);try { fsyncSync(fd) } finally { closeSync(fd) };syncDirectory(dirname(this.file)) }
+  sync() { this.validateJournal();syncFile(this.file);syncDirectory(dirname(this.file)) }
   append(event) { this.validateJournal();const result = this.store.append('hub', event);this.sync();return result }
   policy() { return { ...retentionPolicy(this.saved?.policy ?? {}), revision: this.saved?.seq ?? 0 } }
   epoch() { return this.lastCompletedSeq ?? 0 }
@@ -125,7 +125,7 @@ export class SourceRetention {
     this.validateJournal()
     mkdirSync(this.root, { recursive: true, mode: 0o700 })
     const stat = lstatSync(this.root)
-    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || stat.mode & 0o077) throw Error('保留清理目录须为私有实际目录')
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (process.platform !== 'win32' && (stat.uid !== process.getuid() || stat.mode & 0o077))) throw Error('保留清理目录须为私有实际目录')
     const marker = join(this.root, 'owner.json'), expected = { component: 'mira-source-retention', hubRoot: realpathSync(this.store.root), version: 1 }
     if (regular(marker)) {
       if (JSON.stringify(JSON.parse(readFileSync(marker, 'utf8'))) !== JSON.stringify(expected)) throw Error('保留清理目录归属无效')
@@ -144,7 +144,8 @@ export class SourceRetention {
   rewrite(plan) {
     const temporary = join(this.root, plan.purgeId + '.next')
     if (regular(temporary)) unlinkSync(temporary)
-    const input = openSync(this.file, constants.O_RDONLY | constants.O_NOFOLLOW), identity = fstatSync(input)
+    let input = openSync(this.file, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const identity = fstatSync(input)
     let output
     try {
       output = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
@@ -167,10 +168,12 @@ export class SourceRetention {
       }
       if (pending.length) line(pending)
       if (seen.size !== targets.size) throw Error('清理来源不完整')
+      // Windows refuses replacing a journal while a read handle to it remains open.
+      closeSync(input);input = undefined
       fsyncSync(output);closeSync(output);output = undefined
       this.replaceJournal(temporary, identity)
     } finally {
-      closeSync(input);if (output !== undefined) closeSync(output)
+      if (input !== undefined) closeSync(input);if (output !== undefined) closeSync(output)
       if (regular(temporary)) { unlinkSync(temporary);syncDirectory(this.root) }
     }
   }

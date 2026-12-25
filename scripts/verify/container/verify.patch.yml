@@ -1,0 +1,22 @@
+# Extra DSH patch overlay for the isolated verification lane.
+# Applied after the shipped web profile layer; the profile stays fresh and in
+# $DSH_HOME under /verify. Only the default model and its local deterministic
+# provider are redirected, telemetry is disabled, and nothing else changes.
+- id: agent-default-model
+  config:
+    provider: mira-stub
+    model: mira-stub-model
+- id: llm-pi-ai
+  config:
+    providers:
+      mira-stub:
+        displayName: MIRA Local Deterministic Stub
+        apiKeyEnv: MIRA_STUB_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:4010/v1
+        models:
+          - id: mira-stub-model
+            name: MIRA Stub Model
+- id: session-telemetry-otel
+  config:
+    mode: DISABLED

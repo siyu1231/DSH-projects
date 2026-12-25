@@ -442,6 +442,7 @@ export class PersonalMira {
     if (current?.provider === selection?.provider && current?.model === selection?.model) return { ok: true, unchanged: true, text: `${who}已经配置为 ${label}` }
     ;(projectId ? this.projects : this.hubStore).append(project.id, { type: 'member.model', memberId: member.id, modelSelection: selection,
       by: messageId !== undefined ? { kind: 'assistant', id: MIRA } : { kind: 'human', id: 'owner' }, ...(messageId !== undefined ? { sourceMessageId: messageId } : {}) })
+    ;(projectId ? this.projectActions.driver : this.driver).syncModel?.(project.id, member.id)
     if (messageId === undefined) return { ok: true, memberId: member.id, modelSelection: selection }
     return { ...this.recordAction({ kind: 'model', text: projectId ? `把${who}换成了 ${label}` : `把我自己的模型换成了 ${label}`, sub: '下一步起生效，不换会话；正在跑的这一步会先跑完', projectId: projectId ?? null, messageId }),
       effect: `${who}已开着的会话（包括进行中的任务）下一步就用 ${label}，不需要新任务或新会话；正在跑的这一步先跑完。` }
@@ -505,8 +506,22 @@ function listed(projects) {
 /**
  * DSH's own tools personal Mira may use besides hers: look things up on the web and arrange her own later turns.
  * Commands and file writes stay with project executors, since she reads untrusted Feishu and screen text.
+ * Names follow DSH 0.3's catalog (schedule_view / schedule_edit).
  */
-export const PERSONAL_NATIVE_TOOLS = ['web_search', 'web_fetch', 'schedule_list', 'schedule_create', 'schedule_update', 'schedule_delete']
+export const PERSONAL_NATIVE_TOOLS = ['web_search', 'web_fetch', 'schedule_list', 'schedule_create', 'schedule_view', 'schedule_edit']
+
+/**
+ * DSH's own tools personal Mira must never see. Listed explicitly because under DSH 0.3's PTC root
+ * `ctx.tools.getAll()` only lists the reserved `run_code` program entry, so diffing offered tools misses all of them;
+ * `run_code` itself must never be named to `restrict()` (DSH throws and the guard would never install). The guard below
+ * stays the final allow-list for offered-but-unlisted tools and for tools called from a PTC program.
+ */
+export const PERSONAL_DENIED_NATIVE_TOOLS = [
+  'apply_patch', 'ask_user_question', 'bash', 'cancel_wake', 'cordis_inspect', 'create_goal', 'edit', 'get_goal', 'glob', 'grep',
+  'inbox_read', 'job_kill', 'job_list', 'job_output', 'list_agents', 'list_subagent_models', 'memory_note', 'memory_read',
+  'memory_write', 'message_thread', 'open_thread', 'plugin_manager', 'present', 'react', 'read', 'read_image', 'read_thread',
+  'schedule_wake', 'send_message', 'skill', 'subagent', 'subagent_fork', 'todo_write', 'update_goal', 'wait_agent', 'workflow', 'write',
+]
 
 /** True when `filePath` is an absolute path to an existing file inside `root`, after resolving `..` and symlinks. */
 function insideRoot(filePath, root) {
@@ -524,10 +539,13 @@ function insideRoot(filePath, root) {
  */
 export function restrictPersonalAgent(agent, hubTools, attachmentRoot) {
   const allowed = new Set([...hubTools, ...PERSONAL_NATIVE_TOOLS, ...(attachmentRoot ? ['read'] : [])])
-  agent.ctx.tools.presentAs('native')
-  const denied = agent.ctx.tools.schemas().map(t => t.name).filter(name => !allowed.has(name))
-  if (denied.length) agent.ctx.tools.restrict({ deny: denied })
+  // Offered tools the diff can see (plugin project tools, any future native tool on the native root) plus the explicit list.
+  const offered = agent.ctx.tools.getAll().map(t => t.name).filter(name => name !== 'run_code' && !allowed.has(name))
+  const denied = [...new Set([...offered, ...PERSONAL_DENIED_NATIVE_TOOLS.filter(name => !allowed.has(name))])]
+  agent.ctx.tools.restrict({ deny: denied })
   agent.ctx.tools.guard(exec => {
+    // `run_code` is the PTC program entry, not a tool Mira chose; the tools the program calls are guarded on their own names.
+    if (exec.name === 'run_code') return
     if (!allowed.has(exec.name)) return '个人助理不直接跑命令或改文件；要动手的事用 hub_task_open 交给项目，或由用户操作'
     if (exec.name === 'read' && !insideRoot(exec.arguments?.file_path, attachmentRoot)) return `个人助理只能读用户发给她的附件（消息里给出的保存路径，绝对路径）；${hubTools.has('hub_mac_files') ? '用户自己电脑上的文件用 hub_mac_files 读，' : ''}别的文件交给项目执行者去读`
   })

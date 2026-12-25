@@ -145,15 +145,20 @@ test('Mira moves an assistant to a model DSH offers on the owner\'s words, keepi
 
 test('a running session follows its member\'s model from the next step; with none configured DSH keeps its own', async t => {
   const f = fixture(t)
-  let selection
-  const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: (_ctx, value) => { selection = value } })
+  const selects = []
+  let liveAgent
+  const driver = new Driver({ logger: { warn() {} }, get: () => undefined, agents: { get: id => id === 's-task' ? liveAgent : undefined } }, f.store, c => c, { installModelSelection: () => {} })
+  driver.modelCatalog = async () => CATALOG
+  f.actions.driver = driver; f.personal.driver = driver
   f.store.append(f.projectId, { type: 'session.bound', key: workerKey(f.threadId), sessionId: 's-task', assignee: 'engineer' })
-  driver.registerScoped({ id: 's-task', ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => undefined } })
-  assert.equal(selection.current, undefined)
+  liveAgent = { id: 's-task', ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => undefined }, model: { select: value => selects.push(value) } }
+  driver.registerScoped(liveAgent)
+  assert.deepEqual(selects, [], 'with none configured DSH keeps its own')
   await f.personal.setModel({ projectId: f.projectId, member: '工程师', model: 'pro' })
-  assert.deepEqual(selection.current, { provider: 'ds', model: 'pro' })
+  assert.deepEqual(selects.at(-1), { provider: 'ds', model: 'pro' })
+  // DSH 0.3 has no public clear-to-default; a live session keeps its last selection, only new sessions fall back.
   await f.personal.setModel({ projectId: f.projectId, member: '工程师', model: 'default' })
-  assert.equal(selection.current, undefined)
+  assert.deepEqual(selects, [{ provider: 'ds', model: 'pro' }])
 })
 
 test('a task session is titled with the task alone; one still titled 项目 · 任务 · 成员 is shortened when it comes up, the owner\'s own title stays', t => {

@@ -11,10 +11,10 @@ import { ObservationClient, ObservationRunner, ScreenpipeObservationSource, Mira
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jL1kAAAAASUVORK5CYII=', 'base64')
 async function setup(t, policy = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'mira-device-outbox-'));t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = mkdtempSync(join(tmpdir(), 'mira-device-outbox-'))
   const store = new ProjectStore(join(root, 'hub'), { warn() {} });store.load();ensureHub(store)
   const projects = new ProjectStore(join(root, 'projects'), { warn() {} });projects.load()
-  const service = new Observations(store, projects, { root: join(root, 'images') });t.after(() => service.close())
+  const service = new Observations(store, projects, { root: join(root, 'images') })
   service.hello('device-a', '设备甲')
   await service.configure({ deviceId: 'device-a', expectedRevision: 0, requestId: 'configure-initial', policy: { enabled: true, uploadImages: true, ...policy } })
   const calls = [], credential = 'fixture-secret-never-persist', clients = []
@@ -31,7 +31,7 @@ async function setup(t, policy = {}) {
     const c = new ObservationClient({ directory: join(root, 'device'), serverUrl: 'http://127.0.0.1/', deviceId: 'device-a', token: () => credential, fetch: fetcher, ...options })
     clients.push(c);return c
   }
-  t.after(() => { for (const c of clients) if (!c.closed) c.close() })
+  t.after(() => { try { for (const c of clients) if (!c.closed) c.close() } finally { try { service.close() } finally { rmSync(root, { recursive: true, force: true }) } } })
   const item = (eventId, extra = {}) => ({ eventId, source: 'screen', occurredAt: Date.now() - 1000, app: '编辑器', title: '结果界面', text: '观察内容仅作资料', ...extra })
   const first = client();await first.tick()
   return { root, store, service, first, client, calls, item, intercept: fn => { intercept = fn } }
@@ -205,7 +205,7 @@ test('runner separates sampling and upload deadlines, and does not read while th
 test('Screenpipe adapter starts from now, stages selected bytes before cursor advance, and survives source-file removal', async t => {
   const f = await setup(t), dbPath = join(f.root, 'screenpipe.sqlite'), imageRoot = join(f.root, 'capture')
   mkdirSync(imageRoot);const file = join(imageRoot, 'frame.png');writeFileSync(file, png)
-  const db = new DatabaseSync(dbPath);t.after(() => db.close())
+  const db = new DatabaseSync(dbPath);t.after(() => { try { db.close() } catch {} })
   db.exec(`CREATE TABLE frames (id INTEGER PRIMARY KEY,timestamp TEXT,app_name TEXT,device_name TEXT,window_name TEXT,window_name_redacted_at TEXT,
     snapshot_path TEXT,image_redacted_at TEXT,accessibility_text TEXT,accessibility_redacted_at TEXT,content_hash TEXT)`)
   const insert = db.prepare('INSERT INTO frames VALUES (?,?,?,?,?,NULL,?,NULL,?,NULL,?)')
@@ -222,6 +222,7 @@ test('Screenpipe adapter starts from now, stages selected bytes before cursor ad
   insert.run(3, new Date().toISOString(), '编辑器', '主显示器', '同图页面', file, '同图', 'new')
   await source.collect(resumed, async () => { throw Error('unchanged frame must not be read') })
   assert.equal(resumed.checkpoint('screenpipe-frames').id, 3)
+  db.close()
 })
 
 test('completed-window source handles blank lines and journal rotation without resending or skipping new windows', async t => {

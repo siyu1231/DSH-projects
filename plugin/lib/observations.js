@@ -1,4 +1,5 @@
 /** Device observations are evidence, never owner instructions or project Library files. */
+import { syncDirectory, syncFile } from './durable-fs.js'
 import { createHash } from 'node:crypto'
 import { openSync, fsyncSync, closeSync } from 'node:fs'
 import { join, dirname } from 'node:path'
@@ -135,10 +136,8 @@ export class Observations {
   }
   sync() {
     // An upload ACK must survive a host crash, not just reach the JS projection.
-    const fd = openSync(join(this.store.root, 'hub/events.jsonl'), 'r')
-    try { fsyncSync(fd) } finally { closeSync(fd) }
-    const dir = openSync(dirname(join(this.store.root, 'hub/events.jsonl')), 'r')
-    try { fsyncSync(dir) } finally { closeSync(dir) }
+    syncFile(join(this.store.root, 'hub/events.jsonl'))
+    syncDirectory(dirname(join(this.store.root, 'hub/events.jsonl')))
   }
   policy(deviceId) {
     const saved = this.policies.get(key(deviceId))
@@ -319,8 +318,7 @@ export class Observations {
       const live = new Set(this.liveKeys())
       for (const object of await this.blobs.listObjects()) if (targets.has(object.key) && !live.has(object.key)) await this.blobs.deleteObject(object)
       if (this.blobs instanceof FileBlobs && targets.size) {
-        const directory = openSync(this.blobs.scope(this.scope(deviceId)), 'r')
-        try { fsyncSync(directory) } finally { closeSync(directory) }
+        syncDirectory(this.blobs.scope(this.scope(deviceId)))
       }
       return { ok: true, through }
     })

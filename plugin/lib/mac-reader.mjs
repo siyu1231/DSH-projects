@@ -8,7 +8,7 @@
 import { appendFileSync, realpathSync, renameSync, statSync } from 'node:fs'
 import { open, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, relative, resolve, sep } from 'node:path'
+import { join, parse, relative, resolve, sep } from 'node:path'
 
 export const READER_OPS = ['roots', 'list', 'search', 'read']
 const ROOT_NAME = /^[a-z][a-z0-9-]{0,31}$/
@@ -28,6 +28,7 @@ const DENY_NAME = [
   // Cookie exports and saved browser logins (Playwright storage state) carry live sessions; the whole home folder reaches Downloads.
   /(^|[._-])(cookies?|storage-?state)([._-][^/]*)?\.(txt|json)$/i,
 ]
+const wire = rel => sep === '/' ? rel : rel.split(sep).join('/')
 const denied = rel => rel.split(sep).some(part => DENY_SEGMENT.has(part.toLowerCase()) || DENY_NAME.some(re => re.test(part)))
 /** Inside the whole home folder (全部文件): ~/Library (mail, messages, browser and app data) and anything hidden (dot folders hold settings and keys). */
 const wholeOff = rel => { const parts = rel.split(sep).filter(Boolean);return parts[0] === 'Library' || parts.some(part => part.startsWith('.')) }
@@ -148,7 +149,7 @@ export class MacReader {
       // The whole home folder is a root only when this machine's owner marked it `whole` (全部文件); then ~/Library and every
       // hidden folder stay out (see wholeOff). Anything above the home folder is never a root.
       if (root.whole === true) { if (dir !== home) throw Error(`${root.name} 标为全部文件，路径必须正好是个人目录`) }
-      else if (dir === home || home.startsWith(dir.endsWith(sep) ? dir : dir + sep)) throw Error(`${root.name} 太宽：不能放行整个个人目录或它的上级`)
+      else if (dir === home || parse(dir).root === dir || home.startsWith(dir.endsWith(sep) ? dir : dir + sep)) throw Error(`${root.name} 太宽：不能放行整个个人目录、盘符根目录或它的上级`)
       if (denied(dir)) throw Error(`${root.name} 指向存密钥的位置，不能放行`)
       this.folders.set(root.name, { name: root.name, label: root.label.trim(), dir, whole: root.whole === true })
     }
@@ -220,7 +221,7 @@ export class MacReader {
     }
     entries.sort((a, b) => b.at - a.at)
     const cap = whole(limit, 100, 1, 300)
-    return { root, path: at.rel, total: entries.length, truncated: entries.length > cap, entries: entries.slice(0, cap).map(({ at: _at, ...entry }) => entry) }
+    return { root, path: wire(at.rel), total: entries.length, truncated: entries.length > cap, entries: entries.slice(0, cap).map(({ at: _at, ...entry }) => entry) }
   }
 
   /** Files under a folder, newest first: by content (`query`), by name, by modified time, or any mix. */
@@ -236,7 +237,7 @@ export class MacReader {
     const consider = (rel, info) => {
       // Whole milliseconds, so `continueWith.until` can name a point between two files exactly.
       const at = Math.floor(info.mtimeMs)
-      if (part && !rel.toLowerCase().includes(part)) return
+      if (part && !wire(rel).toLowerCase().includes(part)) return
       if (at < from || at > to) return
       files.push({ path: rel, size: info.size, at })
     }
@@ -267,7 +268,7 @@ export class MacReader {
     if (rounds > 1) walkedAt = this.now()
     const deadline = Math.max(started + this.budgetMs, walkedAt + this.budgetMs / 2)
     files.sort((a, b) => b.at - a.at || (a.path < b.path ? -1 : 1))
-    const show = file => ({ path: file.path, size: file.size, mtime: iso(file.at) })
+    const show = file => ({ path: wire(file.path), size: file.size, mtime: iso(file.at) })
     if (!needle) {
       const cap = whole(limit, 30, 1, 100)
       return { root, total: files.length, complete: walked, truncated: files.length > cap, files: files.slice(0, cap).map(show) }
@@ -283,7 +284,7 @@ export class MacReader {
       scanned++;last = file
       if (result?.partial) cut = true
       if (result?.hits.length) found.push({ ...show(file), ...(result.partial ? { partial: true } : {}), hits: result.hits })
-      else if (result?.partial) unfinished.push(file.path)
+      else if (result?.partial) unfinished.push(wire(file.path))
     }
     const more = !walked || scanned < files.length
     return {
@@ -371,7 +372,7 @@ export class MacReader {
       const head = decode(raw.subarray(0, Math.min(lead, bytesRead))), body = decode(bytes)
       const text = head + body + decode(window.subarray(consumed, consumed + PAD))
       const nextOffset = start + consumed
-      return { root, path: at.rel, size, mtime: iso(at.stat.mtimeMs), offset: start, nextOffset, eof: nextOffset >= size, text: shown(text, hidden(text), head.length, head.length + body.length) }
+      return { root, path: wire(at.rel), size, mtime: iso(at.stat.mtimeMs), offset: start, nextOffset, eof: nextOffset >= size, text: shown(text, hidden(text), head.length, head.length + body.length) }
     } finally { await handle.close() }
   }
 }

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, extname, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { defaultFolder, folderName as folderNameFor } from './folders.js'
@@ -95,6 +95,8 @@ const ENV_NAMES = new Set([
   'http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY', 'NODE_USE_ENV_PROXY',
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
 ])
+/** Variables Windows programs need to find their own installation, user profile, temp files and DLLs. */
+const WIN_ENV_NAMES = new Set(['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'USERNAME', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMDATA', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS'])
 /** Locale and desktop-session names, and the runners' own settings (their keys and endpoints are theirs to have). */
 const ENV_PREFIXES = ['LC_', 'XDG_', 'ANTHROPIC_', 'CLAUDE_', 'OPENAI_', 'CODEX_', 'KIMI_', 'OPENCODE_', 'QWEN_', 'GROK_', 'FACTORY_', 'QODER_', 'CODEBUDDY_']
 /** Markers of the Claude Code session this server may itself have been started from; a child must not inherit them. */
@@ -110,8 +112,14 @@ export function runnerEnv(env) {
   const result = {}
   for (const [key, value] of Object.entries(env)) {
     if (ENV_NEVER.has(key) || key.startsWith('CLAUDECODE_')) continue
+    if (process.platform === 'win32' && WIN_ENV_NAMES.has(key.toUpperCase())) {
+      // Windows spells the same variable Path/PATH and has USERPROFILE instead of HOME; runners expect both forms.
+      result[key.toUpperCase() === 'PATH' ? 'PATH' : key] = value
+      continue
+    }
     if (ENV_NAMES.has(key) || ENV_PREFIXES.some(prefix => key.startsWith(prefix))) result[key] = value
   }
+  if (process.platform === 'win32' && result.HOME === undefined && typeof env.USERPROFILE === 'string') result.HOME = env.USERPROFILE
   return result
 }
 
@@ -223,12 +231,16 @@ export class ExternalRuntime {
     const now = Date.now()
     if (this.checked && now - this.checked.at < 60_000) return this.checked.value
     const runnable = file => { try { accessSync(file, constants.X_OK); return true } catch { return false } }
+    const candidates = file => process.platform === 'win32' && !extname(file)
+      ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map(ext => file + ext)
+      : [file]
     const value = {}
     for (const provider of LEGACY_PROVIDERS) {
       const executable = this.executables[provider]
-      value[provider] = executable.includes('/')
-        ? runnable(executable)
-        : (process.env.PATH ?? '').split(delimiter).some(dir => dir && runnable(join(dir, executable)))
+      const names = candidates(executable)
+      value[provider] = isAbsolute(executable) || executable.includes('/') || (process.platform === 'win32' && executable.includes('\\'))
+        ? names.some(runnable)
+        : (process.env.PATH ?? '').split(delimiter).some(dir => dir && names.some(name => runnable(join(dir, name))))
     }
     // oar's runners answer asynchronously: the last answer is used and a fresh one is asked for in the background.
     if (!this.oarState || now - this.oarState.at >= 60_000) this.refreshOar()
@@ -321,7 +333,8 @@ export class ExternalRuntime {
   async startBridge(project, key, binding) {
     const dir = mkdtempSync(join(tmpdir(), 'mira-runtime-'))
     chmodSync(dir, 0o700)
-    const socketPath = join(dir, 'bridge.sock')
+    // Windows cannot bind a Unix socket file; Node exposes named pipes through the same socketPath APIs.
+    const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\mira-project-${process.pid}-${randomUUID()}` : join(dir, 'bridge.sock')
     const configDir = join(this.root, project.id, binding.sessionId)
     mkdirSync(configDir, { recursive: true, mode: 0o700 })
     const configPath = join(configDir, 'mcp.json')
@@ -359,7 +372,7 @@ export class ExternalRuntime {
       server.once('error', reject)
       server.listen(socketPath, () => { server.removeListener('error', reject); resolve() })
     })
-    chmodSync(socketPath, 0o600)
+    if (process.platform !== 'win32') chmodSync(socketPath, 0o600)
     return {
       socketPath, configPath, closed: false,
       close: async function () {

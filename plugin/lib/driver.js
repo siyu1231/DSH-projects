@@ -28,6 +28,8 @@ const DEBOUNCE_MS = 250
 const HANDOFF_MS = 5_000
 const MAX_ROUNDS = 6
 const CHILDREN_TTL_MS = 8_000
+/** Ticket #6: how long a wake of an interrupted turn waits at start-up for DSH's own auto-resume to pick the session up. */
+const ADOPT_WAIT_MS = 15_000
 /** What happens inside tasks reaches the project assistant once things go quiet, and at the latest after this long. */
 const DIGEST_QUIET_MS = 10 * 60_000
 const DIGEST_MAX_MS = 30 * 60_000
@@ -58,6 +60,10 @@ export class Driver {
     this.children = new Map()
     /** session id → { provider, model } the session last sent a request with */
     this.models = new Map()
+    /** Ticket #6: sessions that answered in a turn whose wake this process has not adopted yet (DSH auto-resume after a restart). */
+    this.replies = new Set()
+    /** agent id → the last agent/error message; DSH's loop swallows a failed turn, so whenIdle alone cannot tell us. */
+    this.errors = new Map()
     this.installModelSelection = text.installModelSelection
     this.handoffMs = text.handoffMs ?? HANDOFF_MS
     /** Replacement sessions made by opening the project conversation; their first wake still carries the continuity notice. */
@@ -101,19 +107,29 @@ export class Driver {
   /** Runtime status per session key for the UI: running, queued or idle. */
   status(projectId, key) {
     const slot = this.slots.get(`${projectId}|${key}`)
-    const binding = this.store.projects?.get(projectId)?.sessions.get(key)
+    const project = this.store.projects?.get?.(projectId)
+    const binding = project?.sessions?.get?.(key)
+    // Ticket #6: a wake held at start-up until the interrupted session settles is queued work, not an executing round.
+    if (slot?.running && slot?.waiting) return 'queued'
     // DSH can resume a parent on a subagent completion without a Driver wake.
-    if (slot?.running || (binding && this.ctx.agents.get(binding.sessionId)?.status === 'running')) return 'running'
-    return slot && slot.timer !== null ? 'queued' : 'idle'
+    if (slot?.running || (binding && this.ctx.agents?.get?.(binding.sessionId)?.status === 'running')) return 'running'
+    if (slot && slot.timer !== null) return 'queued'
+    // Ticket #6: before the first timer fires after a restart, a batch that was in flight (or still unread) is queued.
+    if (!project?.hub && key.startsWith('w:') && project?.inflight?.has?.(key)) return 'queued'
+    return 'idle'
   }
 
-  /** Re-announce unread inbox items after a Host restart (at-least-once). */
+  /** Re-announce unread inbox items and take up in-flight turns after a Host restart (at-least-once). */
   recover() {
     for (const project of this.store.projects.values()) {
       const keys = new Set()
       for (const event of project.events) for (const key of event.to ?? []) keys.add(key)
+      for (const key of project.inflight?.keys?.() ?? []) keys.add(key)
+      // A task's reply only ever reaches the project assistant as a digest (events to: []), so its pending wake has no
+      // key in any event.to: keep it when the digest timer was in memory at the stop.
+      if (!project.hub && this.store.unread(project, COORDINATOR).some(e => e.digest === true)) keys.add(COORDINATOR)
       for (const key of keys) {
-        if (this.store.unread(project, key).length > 0) this.schedule(project.id, key, 'recover')
+        if (project.inflight?.has?.(key) || this.store.unread(project, key).length > 0) this.schedule(project.id, key, 'recover')
       }
     }
   }
@@ -163,7 +179,29 @@ export class Driver {
   /** v4: the project assistant answered in text in its own conversation, so the woken turn needs no nudge. */
   replied(sessionId) {
     const turn = this.turns.get(sessionId)
-    if (turn !== undefined) { turn.platform = true; turn.replied = true }
+    if (turn !== undefined) {
+      if (turn.replied) return
+      turn.platform = true
+      turn.replied = true
+      // Ticket #6: a reply that arrives before the turn ends is durable, so a stop right after it does not re-announce the batch.
+      if (turn.started !== false && this.store.projects?.get(turn.projectId)?.inflight?.has?.(turn.key)) {
+        try { this.store.append(turn.projectId, { type: 'turn.replied', key: turn.key, sessionId }) } catch { /* the project may be gone */ }
+      }
+      return
+    }
+    if (this.replies.has(sessionId)) return
+    const binding = this.store.bySession?.(sessionId)
+    if (binding?.key?.startsWith('w:')) {
+      this.replies.add(sessionId)
+      if (this.store.projects?.get(binding.projectId)?.inflight?.has?.(binding.key)) {
+        try { this.store.append(binding.projectId, { type: 'turn.replied', key: binding.key, sessionId }) } catch { /* the project may be gone */ }
+      }
+    }
+  }
+
+  /** Ticket #6: did this session answer while its interrupted turn was still waiting to be adopted (DSH auto-resume)? */
+  wasReplied(sessionId) {
+    return this.replies.has(sessionId)
   }
 
   /** The woken turn an Agent is running now, if the driver started it. */
@@ -182,22 +220,13 @@ export class Driver {
     if (member?.active === false) throw new Error('这位成员已移出项目')
     if (member?.modelSelection && !this.installModelSelection) throw new Error('成员模型选择服务尚未就绪')
     if (this.installModelSelection) {
-      // Outermost waterfalls override DSH's ordinary session default without changing the global default.
-      // DSH reads `current` before every step, so a member's model change reaches a running session on its next step
-      // (DSH notes the switch in the session); no model configured leaves the session on its own model.
-      const driver = this, { projectId, key } = binding
-      const selection = {
-        assembled: undefined,
-        get current() {
-          const now = driver.store.projects.get(projectId)
-          // A task's own pick wins over its member's.
-          const own = key.startsWith('w:') ? now?.threads.get(key.slice(2))?.modelSelection : undefined
-          const configured = own ?? now?.members.find(m => m.id === driver.assigneeOf(now, key))?.modelSelection
-          // The reasoning level goes along: the override drops the conversation's own level, so it must carry the configured one.
-          return configured ? { provider: configured.provider, model: configured.model, ...(typeof configured.reasoningEffort === 'string' && configured.reasoningEffort ? { reasoningEffort: configured.reasoningEffort } : {}) } : undefined
-        },
+      // DSH 0.3: the agent owns its selection; installModelSelection only adds the switch notice.
+      // A configured task/member pick is pushed into the agent before its first wake. Absent one, the session keeps its own model.
+      this.installModelSelection(agent.ctx)
+      const desired = this.configuredSelection(binding.projectId, binding.key)
+      if (desired) {
+        try { agent.model?.select?.(desired) } catch (error) { this.ctx.logger.warn(`mira-projects: could not select the configured model for ${agent.id}`, error) }
       }
-      this.installModelSelection({ on: (event, listener, options) => agent.ctx.on(event, listener, { ...options, prepend: true }) }, selection)
     }
     this.watchModel(agent)
     this.text.toolPolicy?.(agent)
@@ -269,6 +298,11 @@ export class Driver {
     try { note(agent.session?.requestHeader?.()?.config) } catch { /* no header yet */ }
     try {
       agent.ctx?.on?.('agent/status', () => this.store.touch())
+      // Ticket #6: DSH's agent loop swallows a failed turn (whenIdle resolves), so remember the error for run() to record.
+      agent.ctx?.on?.('agent/error', (payload) => {
+        const error = payload?.error
+        this.errors?.set(agent.id, String(error?.message ?? error ?? 'agent failed'))
+      })
       agent.ctx?.on?.('agent/request', async (_payload, next) => {
         const resolved = await next()
         try { note(resolved) } catch { /* display only */ }
@@ -297,8 +331,35 @@ export class Driver {
   }
 
   async modelCatalog() {
-    if (!this.controller?.modelCatalog) throw new Error('DSH 模型列表尚未就绪')
-    return this.controller.modelCatalog()
+    const controller = this.ctx.get?.('modelController')
+    if (typeof controller?.catalog !== 'function') throw new Error('DSH 模型列表尚未就绪')
+    return controller.catalog()
+  }
+
+  /** The task's own pick wins over its member's; undefined leaves the session on its own model. */
+  configuredSelection(projectId, key) {
+    const now = this.store.projects.get(projectId)
+    const own = key.startsWith('w:') ? now?.threads.get(key.slice(2))?.modelSelection : undefined
+    const configured = own ?? now?.members.find(m => m.id === this.assigneeOf(now, key))?.modelSelection
+    return configured ? { provider: configured.provider, model: configured.model, ...(typeof configured.reasoningEffort === 'string' && configured.reasoningEffort ? { reasoningEffort: configured.reasoningEffort } : {}) } : undefined
+  }
+
+  /**
+   * Push a changed task model (key 'w:<thread>') or member model (key = member id) into its live sessions.
+   * DSH uses the selection from the next step; a task's own pick still wins over its member's.
+   * Switching back to default cannot clear an already recorded selection in DSH 0.3, so only new sessions follow it.
+   */
+  syncModel(projectId, key) {
+    const project = this.store.get(projectId)
+    if (project === undefined) return
+    for (const [bindingKey, binding] of project.sessions) {
+      if (bindingKey !== key && this.assigneeOf(project, bindingKey) !== key) continue
+      const agent = this.ctx.agents?.get?.(binding.sessionId)
+      const desired = this.configuredSelection(projectId, bindingKey)
+      if (agent !== undefined && desired) {
+        try { agent.model?.select?.(desired) } catch (error) { this.ctx.logger.warn(`mira-projects: could not switch the model of ${agent.id}`, error) }
+      }
+    }
   }
 
   /** A member's model: the newest of its sessions that has one, else the default. */
@@ -470,18 +531,124 @@ export class Driver {
     }
   }
 
+  /** Ticket #6: DSH's own restart recovery status for a session ('awaiting-decision' | 'queued' | 'resuming' | 'resumed' | 'failed'), else undefined. */
+  autoResumeStatus(sessionId) {
+    try {
+      const items = this.ctx.get?.('sessionAutoResume')?.view?.items
+      return Array.isArray(items) ? items.find(item => item?.sessionId === sessionId)?.status : undefined
+    } catch { return undefined }
+  }
+
+  async snapshotFiles(projectId, key) {
+    try { return await this.files?.snapshotWorkspace?.(projectId, key) } catch (error) {
+      this.ctx.logger?.debug?.(`mira-projects: could not look at the work folder of ${key}: ${String(error?.message ?? error)}`)
+      return undefined
+    }
+  }
+
+  /** Ticket #6: publish what the member produced in its work folder/this turn at the end of the turn, into the same file store. */
+  async collectFiles(projectId, key, options) {
+    if (!key.startsWith('w:')) return
+    try {
+      const published = await this.files?.collectWorkspace?.(projectId, key, options)
+      if (published?.length) this.store.touch?.()
+    } catch (error) {
+      this.ctx.logger?.debug?.(`mira-projects: could not collect the work folder of ${key}: ${String(error?.message ?? error)}`)
+    }
+  }
+
+  /**
+   * Ticket #6: this key had a turn in flight when the host stopped. DSH's auto-resume may continue that session on
+   * its own: adopt that turn (no second wake, no second set of tool calls) and finish its bookkeeping here. When
+   * nothing continues on its own, report the cut and let run() re-announce the same items through the normal path.
+   * Returns 'done' (batch finished), 'retry' (re-announce) or 'stop'.
+   */
+  async recoverTurn(projectId, key, slot, flight) {
+    await this.devices?.assertStopped(projectId, key)
+    const project = this.store.get(projectId)
+    const { agent } = await this.ensureAgent(project, key)
+    this.registerScoped(agent)
+    slot.waiting = true
+    try {
+      const started = Date.now()
+      for (;;) {
+        if (this.stopped) return 'stop'
+        if (agent.status === 'running') break
+        const state = this.autoResumeStatus(agent.id)
+        if (state !== 'queued' && state !== 'resuming') break
+        if (Date.now() - started >= ADOPT_WAIT_MS) break
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
+    } finally {
+      slot.waiting = false
+    }
+    if (this.stopped) return 'stop'
+    const through = Number.isSafeInteger(flight.through) ? flight.through : 0
+    const answered = () => this.replies.has(agent.id) || this.store.get(projectId)?.inflight?.get(key)?.replied === true || flight.replied === true
+    if (agent.status !== 'running') {
+      if (answered()) {
+        // The interrupted turn had already answered (auto-resume finished, or the reply was recorded before the stop).
+        await this.collectFiles(projectId, key, { sinceAt: flight.at })
+        this.replies.delete(agent.id)
+        this.errors?.delete(agent.id)
+        slot.wokenThrough = Math.max(slot.wokenThrough ?? 0, through)
+        if (this.store.get(projectId)?.inflight?.has?.(key)) this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: false, nudged: false, cursor: through })
+        return 'done'
+      }
+      this.replies.delete(agent.id)
+      this.errors?.delete(agent.id)
+      try { this.store.append(projectId, { type: 'turn.cut', key, error: '宿主重启中断了本轮，重新唤醒' }) } catch { /* the project may be gone */ }
+      return 'retry'
+    }
+    // DSH is continuing the interrupted turn in this session: adopt it rather than waking the member a second time.
+    const turn = { projectId, key, platform: answered(), replied: answered(), readThrough: 0, wokenBy: [], ownerWords: [], adopted: true, started: false, through }
+    this.turns.set(agent.id, turn)
+    try {
+      await agent.whenIdle()
+      if (this.stopped) return 'stop'
+      const replied = turn.replied || answered()
+      const failure = this.errors?.get(agent.id)
+      this.replies.delete(agent.id)
+      this.errors?.delete(agent.id)
+      if (failure !== undefined && !replied) {
+        this.store.append(projectId, { type: 'turn.failed', key, sessionId: agent.id, error: failure })
+        return 'done'
+      }
+      if (!replied) {
+        this.store.append(projectId, { type: 'turn.cut', key, error: '中断后的续跑没有交付回复' })
+        return 'retry'
+      }
+      await this.collectFiles(projectId, key, { sinceAt: flight.at })
+      const cursor = Math.max(through, turn.steered ? slot.wokenThrough ?? 0 : 0)
+      slot.wokenThrough = Math.max(slot.wokenThrough ?? 0, cursor)
+      this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: false, nudged: false, cursor })
+      return 'done'
+    } finally {
+      this.turns.delete(agent.id)
+    }
+  }
+
   async run(projectId, key, slot) {
     slot.running = true
     this.store.touch()
     try {
       for (let round = 0; round < MAX_ROUNDS && !this.stopped; round++) {
         slot.again = false
-        const project = this.store.get(projectId)
+        let project = this.store.get(projectId)
         // v4 harness: the owner is driving this task. Nothing is dispatched to an executor, and what arrives stays
         // unread, until the owner hands it back (which wakes this key again).
         if (key.startsWith('w:') && project.threads?.get(key.slice(2))?.heldAt) break
         // It runs on one of the owner's computers, and that one cannot take work now: what arrives stays unread until it can.
         if (this.computers?.waiting(project, key)) break
+        // Ticket #6: a turn was in flight when the host stopped. Adopt DSH's auto-resumed turn, or cut and re-announce.
+        const flight = project.inflight?.get?.(key)
+        if (flight !== undefined && !this.external?.handles?.(project, key)) {
+          const outcome = await this.recoverTurn(projectId, key, slot, flight)
+          if (outcome === 'stop') break
+          if (outcome === 'retry') continue
+          project = this.store.get(projectId)
+          slot.reason = 'recover'
+        }
         let unread = this.store.unread(project, key)
         let newest = unread.at(-1)?.seq ?? 0
         if (unread.length === 0 || newest <= slot.wokenThrough) break
@@ -519,12 +686,19 @@ export class Driver {
         }
         slot.wokenThrough = newest
         // The tasks whose news woke this turn: a chat post in a turn woken by one task alone is about that task (actions.assistantPost).
-        const turn = { projectId, key, platform: false, replied: false, readThrough: 0, wokenBy: [...new Set(unread.map(e => e.threadId).filter(id => typeof id === 'string'))],
+        const turn = { projectId, key, platform: false, replied: false, readThrough: 0, started: true, through: newest, wokenBy: [...new Set(unread.map(e => e.threadId).filter(id => typeof id === 'string'))],
           // The owner's own chat words that woke it: a task it opens carries them even when none was cited (open_thread).
           ownerWords: unread.filter(e => e.type === 'message.posted' && e.author?.kind === 'human' && !e.threadId).map(e => e.messageId) }
         // A human message addressed to this member (an @, or a line in its thread) deserves a visible answer or an explicit no_reply.
         const addressed = unread.some(e => e.type === 'message.posted' && e.author?.kind === 'human' && Array.isArray(e.to) && e.to.includes(key)) || this.text.addressed?.(unread) === true
         this.turns.set(agent.id, turn)
+        // Ticket #6: what the work folder held before this turn, and a durable record of the batch, so a restart neither drops nor repeats it.
+        const filesBefore = key.startsWith('w:') ? await this.snapshotFiles(projectId, key) : undefined
+        this.errors?.delete(agent.id)
+        this.replies.delete(agent.id)
+        try {
+          this.store.append(projectId, { type: 'turn.started', key, sessionId: agent.id, through: newest, addressed, ...(key.startsWith('w:') ? { workspace: project.threads?.get(key.slice(2))?.workspace?.cwd } : {}) })
+        } catch { /* a store that does not project turns still runs the wake */ }
         const notice = this.pendingContinuity.delete(agent.id) || continuity
         const where = this.computers?.note(project, key) ?? ''
         const text = this.text.wakeText(project, key, unread, slot.reason, [returning ? RETURN_NOTICE : notice ? this.text.continuityNotice(project, key) : '', where, cutNotice(project, key)].filter(Boolean).join('\n\n'))
@@ -534,17 +708,31 @@ export class Driver {
           await agent.whenIdle()
           let nudged = false
           let unanswered = false
-          if (!turn.platform && !this.stopped) {
+          let failure = this.errors?.get(agent.id)
+          if (failure === undefined && !turn.platform && !turn.replied && !this.stopped) {
             nudged = true
             agent.followup(this.makeMessage([{ type: 'text', text: this.text.nudge }]))
             await agent.whenIdle()
-          } else if ((addressed || turn.published) && !turn.replied && !this.stopped) {
+            failure = this.errors?.get(agent.id)
+          } else if (failure === undefined && (addressed || turn.published) && !turn.replied && !this.stopped) {
             // bug 19 (cloud-run-10 R6): 「@Mira 帮我记一句」 got a memory_write and no reply, so the owner saw nothing.
             // One follow-up asks for a line (or an explicit no_reply); the turn is recorded as unanswered either way.
             unanswered = true
             nudged = true
             agent.followup(this.makeMessage([{ type: 'text', text: addressed ? this.text.unanswered : this.text.delivered }]))
             await agent.whenIdle()
+            failure = this.errors?.get(agent.id)
+          }
+          // Ticket #6: the host is stopping mid-turn (DSH settles the interrupted turn without an answer). Leave the
+          // batch in flight and unacknowledged: the next host adopts the auto-resumed turn or re-announces the batch.
+          if (this.stopped) break
+          if (failure !== undefined) {
+            // Ticket #6: DSH's agent loop swallows a failed turn (whenIdle resolves without an answer). Record it as failed,
+            // do not nudge it into a retry, do not collect half-written files and do not acknowledge the batch.
+            this.errors?.delete(agent.id)
+            this.replies.delete(agent.id)
+            this.store.append(projectId, { type: 'turn.failed', key, sessionId: agent.id, error: failure })
+            break
           }
           await this.devices?.assertStopped(projectId, key)
           // Its computer went away in the middle: what it was asked stays unread and is taken up again when that one is back.
@@ -554,10 +742,14 @@ export class Driver {
             break
           }
           slot.lost = 0
-          if (turn.readThrough > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: turn.readThrough })
+          // Ticket #6: files the member produced in its own work folder/turn become task deliveries through the existing file store.
+          if (key.startsWith('w:')) await this.collectFiles(projectId, key, { before: filesBefore })
           // Words handed to this round in the middle, which it ended without answering: let them wake it properly.
           if (turn.steered && !turn.replied && turn.steeredFrom !== undefined) slot.wokenThrough = turn.steeredFrom
-          this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged, ...(unanswered ? { unanswered: true } : {}) })
+          // Ticket #6: one event both acknowledges an answered turn and closes it (no window where items are acked but the turn never ended).
+          const cursor = turn.replied ? Math.max(newest, slot.wokenThrough ?? 0) : (turn.readThrough > 0 ? turn.readThrough : 0)
+          this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged, ...(unanswered ? { unanswered: true } : {}), ...(cursor > 0 ? { cursor } : {}) })
+          if (turn.readThrough > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: turn.readThrough })
         } finally {
           this.turns.delete(agent.id)
         }
@@ -599,7 +791,7 @@ export class Driver {
     if (agent?.status !== 'running') return false
     const turn = this.turns.get(agent.id)
     if (turn === undefined || turn.key !== key) return false
-    try { agent.followup(this.makeMessage([{ type: 'text', text: this.text.steerText(project, key, event) }])) }
+    try { agent.steer(this.makeMessage([{ type: 'text', text: this.text.steerText(project, key, event) }])) }
     catch (error) { this.ctx.logger.warn(`mira-projects: could not hand ${key} the owner's words mid-round`, error); return false }
     turn.steered = Math.max(turn.steered ?? 0, event.seq)
     const slot = this.slots.get(`${projectId}|${key}`)
@@ -637,8 +829,8 @@ export class Driver {
 
   /** Refresh child lists for the given session ids when the cache is stale; never throws. */
   async refreshChildren(sessionIds, visited = new Set()) {
-    const runtime = this.ctx.get('subagents')
-    if (runtime === undefined || typeof runtime.listChildren !== 'function') return
+    const query = this.ctx.get('sessionQuery')
+    if (query === undefined || typeof query.observeSession !== 'function') return
     const now = Date.now()
     await Promise.all([...new Set(sessionIds.filter(Boolean))].map(async (sessionId) => {
       if (visited.has(sessionId)) return
@@ -651,11 +843,17 @@ export class Driver {
       const entry = { at: now, rows: cached?.rows ?? [], pending: true }
       this.children.set(sessionId, entry)
       try {
-        const rows = await runtime.listChildren(sessionId)
-        entry.rows = rows.map((row) => {
+        const observation = await query.observeSession(sessionId)
+        let rows
+        try {
+          rows = observation?.projections?.values?.subagentCatalog
+        } finally {
+          try { observation?.dispose?.() } catch { /* lease already released */ }
+        }
+        entry.rows = (Array.isArray(rows) ? rows : []).map((row) => {
           const live = this.ctx.agents.get(row.id)
           return {
-            id: row.id, label: row.label ?? '', mode: row.mode ?? 'unknown', createdAt: row.createdAt ?? null,
+            id: row.id, label: row.label ?? row.name ?? '', mode: row.mode ?? 'unknown', createdAt: row.createdAt ?? null,
             running: live !== undefined && live.status !== 'idle',
             status: live?.status ?? 'not_loaded',
           }

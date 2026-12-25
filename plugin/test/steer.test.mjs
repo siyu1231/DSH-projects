@@ -16,7 +16,7 @@ function world(t, { status = 'running' } = {}) {
   const store = new ProjectStore(root, { warn() {} }); store.load()
   const project = store.get(store.createProject({ name: '插话' }).projectId)
   const got = []
-  const agent = { id: 'session-c', session: { id: 'session-c' }, status, followup(m) { got.push(m.content[0].text) }, async whenIdle() {} }
+  const agent = { id: 'session-c', session: { id: 'session-c' }, status, followup(m) { got.push(m.content[0].text) }, steer(m) { got.push(m.content[0].text) }, async whenIdle() {} }
   const driver = new Driver({ logger: { warn() {} }, sessions: { async flush() {} }, agents: { get: id => id === 'session-c' ? agent : undefined, withoutInitiator: fn => fn() } }, store, content => ({ content }))
   store.append(project.id, { type: 'session.bound', key: 'coordinator', sessionId: 'session-c', generation: 1 })
   const say = text => store.append(project.id, { type: 'message.posted', messageId: 'm_' + got.length + text.length, threadId: null, author: { kind: 'human', id: 'owner' }, trust: 'principal', text, to: ['coordinator'] })

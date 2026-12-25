@@ -30,7 +30,8 @@ test('explicit import preserves the selected commit/history and excludes uncommi
   await checkoutRepository({ destination: dest, repository: imported, bytes: bundle, branch: 'codex/repo-qa' })
   assert.equal(git(dest, 'rev-parse', 'HEAD'), f.first)
   assert.equal(await readFile(join(dest, 'README.md'), 'utf8'), 'IMPORTED_SOURCE_V1\n')
-  assert.equal((await lstat(join(dest, 'readme-link'))).isSymbolicLink(), true)
+  // Windows Git checks symlinks out as plain files unless core.symlinks is enabled by the host.
+  if (process.platform !== 'win32') assert.equal((await lstat(join(dest, 'readme-link'))).isSymbolicLink(), true)
   await assert.rejects(readFile(join(dest, 'untracked-secret')))
   assert.equal(git(dest, 'remote'), '')
   assert.equal(git(f.source, 'rev-parse', 'HEAD'), f.second)
