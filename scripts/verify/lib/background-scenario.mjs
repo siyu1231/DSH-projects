@@ -119,7 +119,7 @@ async function runJob(ev, options, kind, { input, expected = 'succeeded', timeou
 
 async function personalSession(options) { return await apiGet(options, '/api/mira-projects/personal') }
 
-async function openMira(page, ev, options, expectedSid) {
+export async function openMira(page, ev, options, expectedSid) {
   await settleShell(page, ev.data.interactions)
   if (expectedSid) {
     try { const s = await chatState(page, expectedSid, TOOL); if (s.sessionId === expectedSid && s.composer.found) return expectedSid } catch { /* not on screen yet */ }
