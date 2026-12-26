@@ -119,9 +119,9 @@ test('the next Feishu read reaches back 15 minutes, waits its interval, and a fa
 
 test('a real device outbox sends Feishu observations through the entrance into Mira\'s hub', async t => {
   const f = await setup(t)
-  const directory = mkdtempSync(join(tmpdir(), 'mira-outbox-'));t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const directory = mkdtempSync(join(tmpdir(), 'mira-outbox-'))
   const client = new ObservationClient({ directory, serverUrl: `http://127.0.0.1:${f.port}/`, deviceId: 'mac-1', token: () => TOKEN })
-  t.after(() => client.close())
+  t.after(() => { client.close();rmSync(directory, { recursive: true, force: true }) })
   await client.tick()
   await f.observations.configure({ deviceId: 'mac-1', policy: { enabled: true }, expectedRevision: 0, requestId: 'enable' })
   await client.tick()
@@ -255,9 +255,9 @@ test('a direct chat is titled with who it is with, learned from the other side\'
 
 test('a Feishu message first sent before these marks is not sent again and does not stall the read', async t => {
   const f = await setup(t)
-  const directory = mkdtempSync(join(tmpdir(), 'mira-outbox-'));t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const directory = mkdtempSync(join(tmpdir(), 'mira-outbox-'))
   const client = new ObservationClient({ directory, serverUrl: `http://127.0.0.1:${f.port}/`, deviceId: 'mac-1', token: () => TOKEN })
-  t.after(() => client.close())
+  t.after(() => { client.close();rmSync(directory, { recursive: true, force: true }) })
   await client.tick()
   await f.observations.configure({ deviceId: 'mac-1', policy: { enabled: true }, expectedRevision: 0, requestId: 'enable' })
   await client.tick()
@@ -273,8 +273,9 @@ test('a Feishu message first sent before these marks is not sent again and does 
 })
 
 test('the always-on screen source reads once a minute, keeps the latest frame of every window it saw, skips unchanged ones and clips the text', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'mira-screen-'));t.after(() => rmSync(root, { recursive: true, force: true }))
-  const dbPath = join(root, 'db.sqlite'), db = new DatabaseSync(dbPath);t.after(() => db.close())
+  const root = mkdtempSync(join(tmpdir(), 'mira-screen-'))
+  const dbPath = join(root, 'db.sqlite'), db = new DatabaseSync(dbPath)
+  t.after(() => { db.close();rmSync(root, { recursive: true, force: true }) })
   db.exec(`CREATE TABLE frames (id INTEGER PRIMARY KEY,timestamp TEXT,app_name TEXT,device_name TEXT,window_name TEXT,window_name_redacted_at TEXT,
     snapshot_path TEXT,image_redacted_at TEXT,accessibility_text TEXT,accessibility_redacted_at TEXT,content_hash INTEGER)`)
   const insert = db.prepare('INSERT INTO frames VALUES (?,?,?,?,?,NULL,NULL,NULL,?,NULL,?)')

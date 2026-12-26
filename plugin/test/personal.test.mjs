@@ -9,6 +9,7 @@ import { ensureHub, HubActions, hubWakeText, renderHubItem } from '../lib/hub.js
 import { PersonalMira, restrictPersonalAgent } from '../lib/personal.js'
 import { renderItem } from '../lib/protocol.js'
 import { ownerWords } from '../lib/auto-memory.js'
+import { Shots } from '../lib/shots.js'
 
 function setup(t) {
   const root = mkdtempSync(join(tmpdir(), 'mira-personal-')); t.after(() => { personal.index.close(); rmSync(root, { recursive: true, force: true }) })
@@ -54,6 +55,30 @@ test('search scopes same-named records by project and occurrence time, excluding
   assert.equal(f.personal.search({ query: '不存在的XYZ' }).items.length, 0)
   assert.throws(() => f.personal.search({ since: '2026-01-01T00:00:00' }), /时区/)
   assert.throws(() => f.personal.source(a + '#999999'), /来源不存在/)
+})
+
+test('screenshots read from the screen are searchable beside the picture and cleared with it', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'mira-shot-search-')), PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 1)])
+  const store = new ProjectStore(root, { warn() {} });store.load()
+  const hubStore = new ProjectStore(join(root, '_hub'), { warn() {} });hubStore.load();ensureHub(hubStore)
+  const driver = { deliver() {}, status: () => 'idle' }, actions = new Actions(store, driver)
+  const shots = new Shots({ hubStore, projects: store, root: join(root, '_shots'), complete: async () => '{"pick":"a","others":[],"why":"截图来问"}' })
+  const personal = new PersonalMira(hubStore, driver, store, actions, { shots });t.after(() => { personal.close();rmSync(root, { recursive: true, force: true }) })
+  const f = { root, hubStore }
+  const out = await shots.ask({ deviceId: 'dev-t16' }, { image: PNG.toString('base64'), text: 'MIRA_T16_OCR 发票金额 128 元', app: 'MockNotes', title: 'MIRA_T16_WINDOW 报销单' })
+  assert.equal(f.hubStore.get('hub').events.findLast(e => e.type === 'shot.matched').text, undefined, 'the text read from the screen stays beside the picture, not in the log')
+  const found = personal.search({ query: 'MIRA_T16_OCR' })
+  assert.equal(found.items.length, 1)
+  const item = found.items[0]
+  assert.equal(item.kind, 'shot.matched');assert.equal(item.trust, 'external')
+  assert.match(item.title, /^截图：MIRA_T16_WINDOW 报销单$/)
+  assert.match(item.text, /MIRA_T16_OCR 发票金额 128 元/)
+  assert.equal(item.media.url, '/api/mira-projects/shot/image?id=' + out.id)
+  assert.equal(item.media.mime, 'image/png');assert.equal(item.happenedAt, item.receivedAt)
+  assert.equal(personal.search({ query: 'MIRA_T16_WINDOW' }).items[0].ref, item.ref)
+  assert.equal(personal.source(item.ref).text, item.text)
+  rmSync(join(f.root, '_shots', out.id + '.json'))
+  assert.equal(personal.search({ query: 'MIRA_T16_OCR' }).items.length, 0, 'clearing the picture clears the text read from it')
 })
 
 test('replies cite only evidence provided to that session and preserve exact origin records', t => {

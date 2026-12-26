@@ -204,6 +204,12 @@ export class Shots {
     }
   }
 
+  /** What was read from a kept picture (text, app, window), or null once the picture and its text are cleared. */
+  read(id) {
+    if (!ID.test(String(id ?? ''))) return null
+    try { return JSON.parse(readFileSync(join(this.root, `${id}.json`), 'utf8')) } catch { return null }
+  }
+
   /** The picture itself, for the owner's page only. */
   image(id) {
     if (!ID.test(String(id ?? ''))) throw new Error('截图编号无效')
