@@ -50,6 +50,19 @@ try {
   // Ticket #11: background scenario control (success / invalid-json / http-500 / slow) lives in the control dir.
   const controlDir = path.join(VERIFY_DIR, 'control');
   fs.mkdirSync(controlDir, { recursive: true });
+  // Ticket #14: local Claude Code / Codex CLI stubs. Only these wrappers are put in front of
+  // the Web process PATH; they exec the deterministic stub inside /verify, never a real CLI.
+  const binDir = path.join(VERIFY_DIR, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  const cliStub = path.join(VERIFY_DIR, 'harness', 'container', 'external-cli-stub.mjs');
+  const wrappers = {};
+  for (const provider of ['claude', 'codex']) {
+    const wrapper = path.join(binDir, provider);
+    fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${cliStub}" ${provider} "$@"\n`);
+    fs.chmodSync(wrapper, 0o755);
+    wrappers[provider] = wrapper;
+  }
+  fs.writeFileSync(path.join(logsDir, 'external-cli-wrappers.json'), JSON.stringify({ node: process.execPath, stub: cliStub, wrappers, pathPrefix: binDir }, null, 2) + '\n');
   const stub = await startStub({ port: STUB_PORT, host: '127.0.0.1', logPath: path.join(logsDir, 'model-stub.log'), controlPath: path.join(controlDir, 'stub-scenario.json'), scriptPath: path.join(VERIFY_DIR, 'config', 'stub-script.json') });
   log(`model stub listening on 127.0.0.1:${stub.port} model=${STUB_MODEL_ID}`);
   // Ticket #12: connector settings/credentials are private files owned by this container uid (0700/0600).
@@ -123,7 +136,9 @@ try {
   const ENV_ALLOW = { MIRA_DIGEST_QUIET_MS: /^\d+$/, MIRA_DIGEST_MAX_MS: /^\d+$/ };
   const spawnWeb = (gen) => {
     log(`starting DSH Web generation=${gen}: node ${args.join(' ')}`);
-    const child = spawn(process.execPath, args, { cwd: VERIFY_DIR, env: { ...process.env, ...webEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Ticket #14: the Web process (and every generation after a restart) sees /verify/bin first on PATH,
+    // so Runtime.available() and the external runtime find the local CLI stubs.
+    const child = spawn(process.execPath, args, { cwd: VERIFY_DIR, env: { ...process.env, ...webEnv, PATH: `${binDir}${process.env.PATH ? ':' + process.env.PATH : ''}` }, stdio: ['ignore', 'pipe', 'pipe'] });
     current = child;
     log(`DSH Web generation=${gen} spawned pid=${child.pid}`);
     child.stdout.on('data', (chunk) => { webLog.write(chunk); process.stdout.write(chunk); });

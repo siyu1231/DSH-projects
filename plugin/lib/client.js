@@ -2089,6 +2089,7 @@ window.__ModuleLoader__.load({
 			if (t.state === "review_ready") return ["待验收", "wait"];
 			if (t.state === "blocked") return [t.experience?.reason || "等你", "wait"];
 			if (t.state === "failed") return ["失败", "fail"];
+			if (isOutside(t) && t.lastTurn?.failed) return ["失败", "fail"];
 			if (t.experience?.execution?.phase === "queued") return ["排队中", "run"];
 			return ["进行中", "run"];
 		}
@@ -2108,6 +2109,7 @@ window.__ModuleLoader__.load({
 			if (t.state === "review_ready") return "review";
 			if (t.state === "blocked") return "decision";
 			if (t.state === "failed") return "failed";
+			if (isOutside(t) && t.lastTurn?.failed) return "failed";
 			if (t.experience?.execution?.phase === "queued") return "queued";
 			return "working";
 		}
@@ -2849,6 +2851,7 @@ window.__ModuleLoader__.load({
 			// A board of what the owner needs, in the order they read it: where it stands, why it exists, what came out, how it went.
 			return h(React.Fragment, null,
 				h(TaskBanner, { project, thread, action: reviewAction }),
+				turnFailureNotice(thread) ? h("div", { className: "mp-notice mp-warn", role: "alert" }, turnFailureNotice(thread)) : null,
 				acceptError ? h("p", { className: "mp-error", role: "alert" }, acceptError) : null,
 				brief || asked.length || related ? h(CardGroup, { label: "背景" },
 					brief ? h("div", { className: "mp4-says" }, h(Clamp, { text: brief })) : null,
@@ -2983,6 +2986,10 @@ window.__ModuleLoader__.load({
 				action || null);
 		}
 
+		/** An outside runner's failed round, shown where the task is read: its sign-in hint or error, cleared by the next successful round. */
+		function turnFailureNotice(thread) {
+			return isOutside(thread) && thread.lastTurn?.failed ? `唤醒失败：${thread.lastTurn.error || "未知错误"}` : null;
+		}
 		/** The banner's two lines: the state in words, then when it was delivered and how many files, or what is happening now. */
 		function bannerOf(project, thread) {
 			const exp = thread.experience || {}, summary = exp.summary || {}, files = deliveredFiles(project, thread);
@@ -2992,7 +2999,7 @@ window.__ModuleLoader__.load({
 			if (thread.state === "review_ready") return ["已交付，待验收", files.length ? `${when} 交付了 ${files.length} 个文件` : `${when} 交付`];
 			// The head already says it waits on the owner; the detail says what about, not the same words again.
 			if (thread.state === "blocked") return ["待拍板", [exp.reason, summary.progress, summary.next].find(x => x && !/^等你(拍板|回答)/.test(x)) || ""];
-			if (thread.state === "failed") return ["执行失败", summary.next || ""];
+			if (thread.state === "failed" || (isOutside(thread) && thread.lastTurn?.failed)) return ["执行失败", summary.next || ""];
 			return [taskPill(thread)[0], (exp.execution?.active ? exp.execution.label : summary.next) || ""];
 		}
 
@@ -6610,6 +6617,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 
 		exports.apply = apply;
 		exports.inject = inject;
+		exports.turnFailureNotice = turnFailureNotice;
 		exports.executionRows = executionRows; exports.threadCardsFromResult = threadCardsFromResult; exports.ListThreadsView = ListThreadsView;
 		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.boardColumn = boardColumn; exports.boardColumns = boardColumns; exports.assigneeChoices = assigneeChoices; exports.TASK_STATE_OPTIONS = TASK_STATE_OPTIONS; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow; exports.taskBrief = taskBrief; exports.waitsOnYou = waitsOnYou;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
