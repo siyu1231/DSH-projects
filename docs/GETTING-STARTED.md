@@ -189,4 +189,4 @@ dsh --profile web
 
 都在运行它的那台机器上。项目和任务是一条事件日志；飞书和电脑文件是只读接入，只读你允许的部分。模型的 key 只放在那台机器上，不进仓库。删一个项目是移进回收站，随时能恢复。
 
-插件数据默认在 `$DSH_HOME/mira-projects`（没有设置 `DSH_HOME` 时是 `~/.dsh/mira-projects`），也可以用插件配置 `dataDir` 指定。桌面版和独立 Web 共用同一套插件代码，但各自使用独立的 `DSH_HOME` / 数据目录，不要共用。隔离验收没有实际启动桌面版外壳，桌面端的启动与 profile 加载仍有未实跑验收的残余风险。
+插件数据默认在 `$DSH_HOME/mira-projects`（没有设置 `DSH_HOME` 时是 `~/.dsh/mira-projects`），也可以用插件配置 `dataDir` 指定。桌面版和独立 Web 共用同一套插件代码，但各自使用独立的 `DSH_HOME` / 数据目录，不要共用。隔离验收没有实际启动桌面版外壳，桌面端的启动与 profile 加载仍有未实跑验收的残余风险。最终合并 tip 的验收结果以 [docs/verify/ACCEPTANCE.md](verify/ACCEPTANCE.md) 为准；合并前 #7、#16 的分票运行只作分票证据，不算合并后 E2E。
