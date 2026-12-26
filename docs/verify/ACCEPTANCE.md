@@ -1,11 +1,8 @@
 # Final acceptance record — dsh-mira-projects on DSH 0.3.x (ticket #17)
 
-> **STATUS: PENDING — the final integrated isolated run has not been executed yet.**
+> **STATUS: PASS — final integrated isolated Web E2E run `20261226T114419-8110d517` passed 40/40 steps on frozen clean HEAD `6c6db9a01fc85c011a9d439a2118ad34e3b2a045`.**
 >
-> This file is the prepared framework for the ticket #17 final acceptance record. It is not evidence
-> that a run passed. Fill every Pending value only from the final fresh run on the clean integrated
-> HEAD, after the lead releases final verification and `node scripts/verify/verify.mjs` passes. If
-> any step does not pass, the status stays FAILED/PENDING and this file must not claim acceptance.
+> This record was filled only after the single fresh official run on the merged clean tip passed, with the scoped Node 24 unit tests green. The run directory was not modified after the run. Updating this record and the final-run wording is a docs-only commit on top of the frozen E2E HEAD; the final docs tip is reported with delivery. Earlier pre-merge ticket #7 / #16 runs are per-ticket evidence only and are not substituted for this merged run.
 
 Scope: `dsh-mira-projects` supports DSH 0.3.x only, minimum `0.3.0-rc.5`; Node `^24.22.3 || >=26.13.1`;
 Cordis `~4.2.1`. Desktop and standalone Web share plugin code but each deployment uses its own
@@ -15,151 +12,157 @@ Cordis `~4.2.1`. Desktop and standalone Web share plugin code but each deploymen
 
 | Item | Required fact | Final value |
 |---|---|---|
-| Final status | PASS only after every step and scoped unit test passes | Pending |
-| Real run ID | `YYYYMMDDTHHmmss-<8 hex>` from the fresh lane run | Pending |
-| Final clean HEAD | Full commit SHA; `git status --porcelain` empty before the run | Pending |
-| Branch / merge state | `ticket-17` merged with latest `integrate/dsh-0.3` (including ticket #7 and #16) | Pending |
-| Run started / finished / duration | ISO timestamps and duration from `run.json` | Pending |
-| Run directory | `.verify/runs/<run-id>/` (gitignored; raw evidence retained) | Pending |
-| Diff baseline | `9b64432`; record `git diff --name-status 9b64432 <final-head>` and `--stat` | Pending |
+| Final status | PASS only after every step and scoped unit test passes | **PASS** — official lane exit code `0`; `run.json` status `passed`, 40/40 steps passed, 0 failed; valid scoped Node 24 unit tests green. |
+| Real run ID | `YYYYMMDDTHHmmss-<8 hex>` from the fresh lane run | `20261226T114419-8110d517` |
+| Final clean HEAD | Full commit SHA; `git status --porcelain` empty before the run | `6c6db9a01fc85c011a9d439a2118ad34e3b2a045` (frozen E2E HEAD; working tree clean before and after the run). This ACCEPTANCE update is a docs-only commit on top; the final docs tip SHA is reported with delivery. |
+| Branch / merge state | `ticket-17` merged with latest `integrate/dsh-0.3` (including ticket #7 and #16) | Local branch `ticket-17`; `integrate/dsh-0.3` tip `da20e0be92e325ca54c3ed1072a83d79640f86d2` (tickets #7 and #16) was merged into `ticket-17`; frozen clean tip `6c6db9a01fc85c011a9d439a2118ad34e3b2a045` contains that merged 40-step lane. |
+| Run started / finished / duration | ISO timestamps and duration from `run.json` | `2026-12-26T11:44:19.151Z` → `2026-12-26T12:40:05.644Z`; `durationMs` `3346494` (55 min 46.494 s). Host launch wrapper exited `0` at `2026-12-26T20:40:09.5246687+08:00`. |
+| Run directory | `.verify/runs/<run-id>/` (gitignored; raw evidence retained) | `E:/code/DSH-projects/.worktrees/ticket-17/.verify/runs/20261226T114419-8110d517/` (gitignored; retained intact). |
+| Diff baseline | `9b64432`; record `git diff --name-status 9b64432 <final-head>` and `--stat` | `9b64432701e6d9ab4c44d6982e209eef6ab4f274` (verified ancestor). At frozen E2E HEAD `6c6db9a`: 78 files changed, 12580 insertions(+), 291 deletions(-). Captured outputs: `.verify/t17-audit/diff-name-status-6c6db9a.txt` and `.verify/t17-audit/diff-stat-6c6db9a.txt`; reproduce with `git diff --name-status 9b64432 6c6db9a` and `git diff --stat 9b64432 6c6db9a`. The post-PASS docs-only commit modifies only the already-added `docs/verify/ACCEPTANCE.md` and the final-run wording in `docs/VERIFY.md`, adding no product or verification changes. |
 
 ## 2. Versions (observed, not planned)
 
-Evidence: the final run’s `evidence/versions.json` and `run.json` (`versions`, `planned`).
+Evidence: `evidence/versions.json`, `evidence/browser-profile.json`, and `run.json` (`versions`, `planned`, `host`, `browser`). Docker server observed on the host: `29.3.1`.
 
 | Component | Required target | Observed in final run |
 |---|---|---|
-| Host Node (orchestrator) | 24.22.3+ on Node 24 (or 26.13.1+) | Pending |
-| In-container Node | Matches host-scoped requirement | Pending |
-| DSH (`@deepseek-ai/dsh`) | 0.3.x, minimum `0.3.0-rc.5` (lane pins `0.3.0-rc.5`) | Pending |
-| npm / pnpm | From evidence; lane pins pnpm `10.34.10` | Pending |
-| Plugin (`dsh-mira-projects`) | Locally built candidate from final HEAD | Pending |
-| Model provider | Local deterministic stub only: `mira-stub` / `mira-stub-model` | Pending |
-| Browser | Headless Chromium used by the lane | Pending |
+| Host Node (orchestrator) | 24.22.3+ on Node 24 (or 26.13.1+) | `v24.22.3` on `win32` / `x64` (`run.json.host.node`). |
+| In-container Node | Matches host-scoped requirement | `v24.22.3`; npm `11.19.1` (`evidence/versions.json`, `run.json.versions.container`). |
+| DSH (`@deepseek-ai/dsh`) | 0.3.x, minimum `0.3.0-rc.5` (lane pins `0.3.0-rc.5`) | `@deepseek-ai/dsh@0.3.0-rc.5`, installed `0.3.0-rc.5`; entry `install/node_modules/@deepseek-ai/dsh/lib/bin.js`. |
+| npm / pnpm | From evidence; lane pins pnpm `10.34.10` | npm `11.19.1` in container; pnpm `10.34.10` observed installed (`pnpm@10.34.10`, entry `install/node_modules/pnpm/bin/pnpm.cjs`). |
+| Plugin (`dsh-mira-projects`) | Locally built candidate from final HEAD | `dsh-mira-projects@0.1.0`, requested `link:/verify/plugin`; `bundleActivated: true`; bundles `@deepseek-ai/dsh-base`, `@deepseek-ai/dsh-web-app`, `dsh-mira-projects`; isolated profile manifest `dsh-home/profiles/web/package.json`. |
+| Model provider | Local deterministic stub only: `mira-stub` / `mira-stub-model` | Local deterministic stub only: provider `mira-stub`, model `mira-stub-model`, reply `MIRA_STUB_OK`, endpoint `http://127.0.0.1:4010/v1` inside the container (`evidence/model-stub-probe.json`, `logs/model-stub.log`). |
+| Browser | Headless Chromium used by the lane | Headless Chrome/Chromium `Chrome/158.0.8127.108`, executable `C:/Program Files/Google/Chrome/Application/chrome.exe`, private headless profile under the run directory (`evidence/browser-profile.json`, `evidence/browser-render.json`, `evidence/web-rendered.png`). |
 
 ## 3. Verification entry points and results
 
 ### 3.1 Scoped Node 24 unit tests (temp directories only)
 
-- Exact command(s) and workdir(s): Pending
-- Scope: all existing and newly added tests on the final tip, excluding only the genuinely optional
-  old bridge tests `device-bridge.test.mjs` and `device-driver.test.mjs`; take the union with the
-  final tip’s script/test list. Lane self-tests: `scripts/verify/*.test.mjs`.
-- Final counts: Pending (tests / pass / fail / skipped), duration: Pending
-- Saved log path: Pending
-- Environment: temporary directories only; no real user profile or `.dsh` data accessed.
+Host Node executable: `E:/code/tools/node-v24.22.3-win-x64/node.exe` (`v24.22.3`). Valid runs used temporary directories under the OS temp root outside the worktree; the invalid host `NODE_EXTRA_CA_CERTS` value was removed from each process environment. Temporary dependencies were installed only for the sweep and removed afterwards:
+
+- Dependency install (workdir `E:/code/DSH-projects/.worktrees/ticket-17/plugin`): `node E:/code/tools/node-v24.22.3-win-x64/node_modules/npm/bin/npm-cli.js install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund` → exit `0`, `added 165 packages in 35s`. No `package-lock.json` was created and `package.json` was unchanged. Log: `.verify/t17-unit/20261226T194021/logs/npm-install.log`.
+- Lane self-tests (workdir `E:/code/DSH-projects/.worktrees/ticket-17`):
+
+```text
+node --test scripts/verify/automation-scenario.test.mjs scripts/verify/browser-driver.test.mjs scripts/verify/connector-mock.test.mjs scripts/verify/execution-script-write.test.mjs scripts/verify/external-scenario.test.mjs scripts/verify/files-scenario.test.mjs scripts/verify/owner-scenario.test.mjs scripts/verify/preview-notice.test.mjs scripts/verify/stub-model.test.mjs scripts/verify/t16-device.test.mjs scripts/verify/verify.test.mjs
+```
+
+  Result: exit `0`; tests `123`, pass `123`, fail `0`, cancelled `0`, skipped `0`, todo `0`; runner `duration_ms` `4066.0709`. Log: `.verify/t17-unit/20261226T194021/logs/verify-tests-os-temp.log`.
+- Regular plugin sweep (workdir `E:/code/DSH-projects/.worktrees/ticket-17/plugin`): `node --experimental-sqlite --import ./test/setup.mjs --test <90 selected test files>`. The expanded argv was all 92 `test/*.test.mjs` files on the final tip except only the genuinely optional old bridge tests `test/device-bridge.test.mjs` and `test/device-driver.test.mjs` → 90 files, including the ticket #7 additions (`agent-opening`, `model-effort`, `native-task-avatar`, `stub-script-notice`). Equivalent selection of that exact 90-file scope:
+
+```powershell
+$tests = @(Get-ChildItem test -Filter *.test.mjs | Where-Object { $_.Name -notin @("device-bridge.test.mjs", "device-driver.test.mjs") } | ForEach-Object { "test/$($_.Name)" })
+node --experimental-sqlite --import ./test/setup.mjs --test @tests
+```
+
+  Result: exit `0`; tests `730`, pass `723`, fail `0`, cancelled `0`, skipped `7`, todo `0`; runner `duration_ms` `68069.0061`. Log: `.verify/t17-unit/20261226T194021/logs/plugin-tests-os-temp.log`.
+
+- Scope: all existing and newly added tests on the final tip, excluding only the two optional old bridge tests above; no other exclusions. Lane self-tests: the 11 `scripts/verify/*.test.mjs` files. Plugin sweep: the 90 selected `plugin/test/*.test.mjs` files.
+- Final counts: lane `123/123` passed in `4066.0709 ms`; plugin `730` tests, `723` passed, `7` skipped, `0` failed in `68069.0061 ms`. Both exit code `0`.
+- Saved logs: `.verify/t17-unit/20261226T194021/logs/verify-tests-os-temp.log` and `.verify/t17-unit/20261226T194021/logs/plugin-tests-os-temp.log` (under the ticket-17 worktree, gitignored).
+- Environment: temporary directories only; no real user profile or `.dsh` data accessed. After the sweep, the verified resolved `plugin/node_modules` was removed; no lockfile remains and `plugin/package.json` is unchanged. The OS temporary test root was removed; `.verify` logs were retained.
+- Excluded history, not counted green: the first plugin sweep placed `TMPDIR` under the worktree and hit one harness-environment failure in `test/task-runner.test.mjs:312` (the plain-folder Git probe walked up to the parent worktree). That attempt is retained as `.verify/t17-unit/20261226T194021/logs/plugin-tests.log` (`730` tests, `722` pass, `1` fail, `7` skipped) and is not acceptance evidence. An earlier lane test log `logs/verify-tests.log` also used an in-repo temp path and is not the accepted run. The valid reruns used the OS temp root outside the repository and passed as recorded above. Earlier failed empty dependency-install trials were removed and are not results.
 
 ### 3.2 Formal isolated Web E2E
 
-- Entry point: `node scripts/verify/verify.mjs` from the final clean checkout root (host Node 24).
-- Fresh run ID / exit code / overall status: Pending
-- Shell: real DSH 0.3.0-rc.5 Web in an unprivileged Linux container, driven by real headless Chromium;
-  model replies come from the local deterministic stub; no host fallback.
-- Self-test of the lane itself (`scripts/verify/*.test.mjs`): Pending
+- Entry point: `node scripts/verify/verify.mjs` from the final clean checkout root `E:/code/DSH-projects/.worktrees/ticket-17` with host Node `v24.22.3` (`E:/code/tools/node-v24.22.3-win-x64/node.exe`), `NODE_EXTRA_CA_CERTS` unset for the process.
+- Fresh run ID / exit code / overall status: `20261226T114419-8110d517` / exit code `0` / `passed` (`run.json` status `passed`, 40/40 steps passed, `failure: null`). This was the one fresh official run on the frozen clean tip; it ran to terminal PASS and was not rerun. Host console log: `.verify/t17-audit/official-verify-console.log`; launch record: `.verify/t17-audit/official-run-launch.txt`.
+- Shell: real DSH 0.3.0-rc.5 Web in an unprivileged Linux container, driven by real headless Chromium; model replies come from the local deterministic stub; no host fallback. Teardown removed only the owned run container and per-run image and kept the complete run directory.
+- Self-test of the lane itself (`scripts/verify/*.test.mjs`): passed `123/123`, exit `0`, runner duration `4066.0709 ms`; accepted log `.verify/t17-unit/20261226T194021/logs/verify-tests-os-temp.log`.
 
 ## 4. Docker isolation configuration and observed checks
 
-Expected contract (from `verify.mjs`); observed values and proof paths are to be copied from the final
-`run.json` (`isolation.contract`, `isolation.observed.checks`) and `artifacts`.
+Expected contract and observed values below are copied from `run.json` (`isolation.contract`, `isolation.observed`), `resources`, `images`, and `teardown`; evidence paths are relative to the final run directory unless stated otherwise.
 
 | Item | Expected contract | Observed in final run | Evidence |
 |---|---|---|---|
-| Container and image | Per-run names labeled with the run ID; removed after teardown | Pending | `artifacts` docker inspect initial/final |
-| User | `1000:1000`, unprivileged | Pending | inspect + `artifacts.inContainerEnv` |
-| Capabilities | `--cap-drop ALL` | Pending | inspect checks |
-| Privilege escalation | `no-new-privileges` | Pending | inspect checks |
-| Root filesystem | Read-only | Pending | inspect checks |
-| Network / port | Bridge network, loopback publish `127.0.0.1::3080/tcp` only | Pending | inspect checks |
-| Bind mounts | Exactly one: `<repo>/.verify/runs/<run-id>` → `/verify` rw; no real profile, home, `.dsh` or Docker socket | Pending | inspect + `/proc/self/mountinfo` snapshot |
-| Environment allowlist | Only the lane’s explicit variables; `DSH_HOME=/verify/dsh-home`, `TMPDIR=/verify/tmp`, `npm_config_cache=/verify/npm-cache`, `HOME`/XDG under `/verify/home`, `DSH_TELEMETRY_MODE=DISABLED`, npm registry mirror, `CI=true`, `NO_COLOR=1` | Pending | `artifacts.inContainerEnv` + inspect |
-| Model credential | Local placeholder `MIRA_STUB_API_KEY` only; no host credentials passed | Pending | inspect + env snapshot |
-| Teardown scope | Removes only the owned run container and per-run image; run directory retained | Pending | final inspect/cleanup record + host audit |
+| Container and image | Per-run names labeled with the run ID; removed after teardown | Observed container `mira-verify-20261226T114419-8110d517-web` (id `e208192235ae39321fadd2e332f8a533e143436f467c2d1c7b01daf95fb611ed`) and per-run image `mira-verify-20261226t114419-8110d517-node24:local` (id `sha256:3c3446932650b01f120226fc970aa9f0c9194c77fc908a0649c70f3145de9609`), both labeled `mira.verify.owned=true`, `mira.verify.run-id=20261226T114419-8110d517`, `mira.verify.ticket=16`. Teardown inspected ownership and reported both `removed: true`; run data was kept. | `run.json` (`resources`, `images.run`, `teardown`), `evidence/docker-inspect-initial.json`, `evidence/docker-inspect-final.json`, `.verify/t17-audit/post/containers.jsonl`, `.verify/t17-audit/post/images.jsonl` |
+| User | `1000:1000`, unprivileged | Observed container user `1000:1000`, non-root; in-container self-check `uid=1000`, `gid=1000`. | `evidence/docker-inspect-initial.json`, `evidence/docker-inspect-final.json`, `logs/container-env-isolation.json`, `logs/container-main.log` |
+| Capabilities | `--cap-drop ALL` | Observed `CapDrop: [ALL]`, `CapAdd: []`; none added, not privileged. | inspect checks (`run.json.isolation.observed.checks`), initial/final inspect JSON |
+| Privilege escalation | `no-new-privileges` | Observed `no-new-privileges:true`; not privileged. | inspect checks, initial/final inspect JSON |
+| Root filesystem | Read-only | Observed `ReadonlyRootfs: true`; in-container mountinfo shows read-only root and writable `/verify`. | inspect checks, initial/final inspect JSON, `logs/container-mountinfo.txt` |
+| Network / port | Bridge network, loopback publish `127.0.0.1::3080/tcp` only | Observed bridge network only, no host pid/ipc/uts/user namespaces or host devices; exactly one mapping `127.0.0.1:9632 -> 3080/tcp`; container IP `172.17.0.3`; Docker default bridge (existing; not created or modified). | `evidence/docker-inspect-initial.json`, `evidence/docker-inspect-final.json`, `run.json` (`resources`, `isolation.observed.checks`) |
+| Bind mounts | Exactly one: `<repo>/.verify/runs/<run-id>` → `/verify` rw; no real profile, home, `.dsh` or Docker socket | Observed exactly one bind mount: `E:/code/DSH-projects/.worktrees/ticket-17/.verify/runs/20261226T114419-8110d517` → `/verify` read-write. No Docker socket, real user home, real `.dsh` or real profile mounted. | initial/final inspect JSON, `logs/container-mountinfo.txt`, `run.json` (`isolation`) |
+| Environment allowlist | Only the lane’s explicit variables; `DSH_HOME=/verify/dsh-home`, `TMPDIR=/verify/tmp`, `npm_config_cache=/verify/npm-cache`, `HOME`/XDG under `/verify/home`, `DSH_TELEMETRY_MODE=DISABLED`, npm registry mirror, `CI=true`, `NO_COLOR=1` | Observed contract applied: `DSH_HOME=/verify/dsh-home`, `TMPDIR=/verify/tmp`, `npm_config_cache=/verify/npm-cache`, `HOME=/verify/home`, `XDG_CONFIG_HOME=/verify/home/.config`, `XDG_CACHE_HOME=/verify/home/.cache`, `XDG_DATA_HOME=/verify/home/.local/share`, `XDG_STATE_HOME=/verify/home/.local/state`, `DSH_TELEMETRY_MODE=DISABLED`, npm registry `https://registry.npmmirror.com`, `CI=true`, `NO_COLOR=1`; all checked from inspect and from inside the container, resolving under `/verify`. No forbidden host namespaces, host devices or host credentials applied. | `logs/container-env-isolation.json`, `logs/container-main.log`, initial/final inspect JSON, `run.json` (`isolation.contract`, `isolation.observed.checks`) |
+| Model credential | Local placeholder `MIRA_STUB_API_KEY` only; no host credentials passed | Observed only the local placeholder `MIRA_STUB_API_KEY` (not a secret; value not copied here) for the loopback stub; no host credentials present by contract/inspect/env checks. Stub answered locally inside the container. | `logs/container-env-isolation.json`, `evidence/docker-inspect-initial.json`, `evidence/docker-inspect-final.json`, `evidence/model-stub-probe.json`, `logs/model-stub.log` |
+| Teardown scope | Removes only the owned run container and per-run image; run directory retained | Observed `teardown.container` inspected/owned/removed true; `teardown.image` inspected/owned/removed true; `data`: run directory and all evidence kept. Post-run host inventory has no ticket-17 container or per-run image; all pre-existing resources are unchanged. | `run.json` (`teardown`), `.verify/t17-audit/pre/*.jsonl`, `.verify/t17-audit/post/*.jsonl` |
+
+Observed isolation verification results: `dockerInspectInitial` `ok: true`, `problems: []`; `dockerInspectFinal` `ok: true`, `problems: []`; `inContainer` `ok: true`, `problems: []`, `uid: 1000`, `gid: 1000`, node `v24.22.3`. All nine contract checks passed. Unauthenticated HTTP index returned `401`; launch token plus HttpOnly SameSite=Strict session cookie yielded the real DSH Web application shell (authenticated index `200`, 49521 bytes); details in `evidence/web-session.json`, `evidence/web-index.headers.json`, `evidence/web-launch.json`. Raw logs can contain ephemeral test tokens or session names; they stay only in the gitignored run directory.
 
 ## 5. Steps and results of the final run
 
-Authoritative source: the final run’s `run.json` `steps[]` (status, duration, errors) and `artifacts`.
-The final list must contain every pre-existing lane step plus ticket #7 `model-selection` and ticket
-#16 `device-observation-computers` / `device-observation-computers-after-restart`; expected total 40.
-Overall steps passed/total: Pending. For each row fill result, duration and concrete evidence paths
-(JSON evidence, screenshots, logs, data snapshots) from the final run.
+Authoritative source: `run.json` `steps[]` (status, duration, errors) and `artifacts` / `evidence`. The final list contains all 40 steps: the pre-existing lane plus ticket #7 `model-selection` and ticket #16 `device-observation-computers` / `device-observation-computers-after-restart`. Overall steps passed/total: **40/40**, failed `0`, `failure: null`. All evidence paths below are relative to `.verify/runs/20261226T114419-8110d517/` unless prefixed `.verify/t17-audit/`.
 
 | # | Step | Expected check | Result | Duration | Evidence paths |
 |---|---|---|---|---|---|
-| 1 | `docker-preflight` | Docker Desktop/Linux containers reachable; pinned base image digest; pre-existing Docker resources recorded. | Pending | Pending | Pending |
-| 2 | `image-build` | Per-run image built from the pinned base; isolated config overlay only. | Pending | Pending | Pending |
-| 3 | `container-create` | Disposable unprivileged container created with the isolation contract (no host profile/data mount). | Pending | Pending | Pending |
-| 4 | `npm-install` | npm install of the harness dependencies inside the container. | Pending | Pending | Pending |
-| 5 | `plugin-install` | Locally built dsh-mira-projects installed into the disposable /verify profile only. | Pending | Pending | Pending |
-| 6 | `version-check` | Observed Node/DSH/plugin/npm versions match the upgrade target. | Pending | Pending | Pending |
-| 7 | `config-dump` | DSH config overlay points at the local stub and the isolated data root. | Pending | Pending | Pending |
-| 8 | `model-stub-probe` | Local deterministic mira-stub answers mira-stub-model with MIRA_STUB_OK. | Pending | Pending | Pending |
-| 9 | `launch-runtime` | DSH Web process starts inside the container with DSH_HOME under /verify. | Pending | Pending | Pending |
-| 10 | `web-startup` | Real Web serves the authenticated session and the persistent URL launches. | Pending | Pending | Pending |
-| 11 | `web-auth-handshake` | Pairing/auth handshake completes against the isolated profile. | Pending | Pending | Pending |
-| 12 | `http-route-roundtrip` | HTTP route roundtrip against the running Web. | Pending | Pending | Pending |
-| 13 | `browser-render` | Headless Chromium renders the real Web UI with the plugin loaded. | Pending | Pending | Pending |
-| 14 | `owner-flow` | Owner creates project/task/board entities through the real UI. | Pending | Pending | Pending |
-| 15 | `project-chat` | Project conversation streams and persists through a page reload. | Pending | Pending | Pending |
-| 16 | `mira-assistant` | Mira hub conversation, scripted tool call, memory and look persistence. | Pending | Pending | Pending |
-| 17 | `background-jobs` | Background workers via the DSH 0.3 side-call contract, failure/cancel/retrigger. | Pending | Pending | Pending |
-| 18 | `automations` | Native schedule service creates, pauses and re-enables project automations. | Pending | Pending | Pending |
-| 19 | `web-restart` | Full stop/relaunch of the independent DSH Web process in the same container and run directory. | Pending | Pending | Pending |
-| 20 | `automation-after-restart` | Automations reconcile and still fire/pause after the Web restart. | Pending | Pending | Pending |
-| 21 | `owner-flow-after-restart` | Fresh browser against restarted Web still shows owner flow state. | Pending | Pending | Pending |
-| 22 | `project-chat-after-restart` | Project conversation persists after restart. | Pending | Pending | Pending |
-| 23 | `mira-assistant-after-restart` | Mira hub history, memory and settings persist after restart. | Pending | Pending | Pending |
-| 24 | `background-jobs-after-restart` | Background job records and outputs persist after restart. | Pending | Pending | Pending |
-| 25 | `gitlab-integration` | Ticket-linked GitLab sync against a loopback mock, with failure/recovery checks. | Pending | Pending | Pending |
-| 26 | `task-execution` | Worker session rounds, pending-restart digest and resume/complete after Web restart. | Pending | Pending | Pending |
-| 27 | `files-attachments` | Native composer uploads, shared files list, previews, downloads and task deliverables. | Pending | Pending | Pending |
-| 28 | `device-observation-computers` | Ticket #16: mock device enabled in the UI; observations + PNG stored, window summary scheduled, retention saved, mock computer listed and ran a routed task; device screenshot question answered from searchable records; 「截图来问」 pasted a mock screenshot into the native composer. | Pending | Pending | Pending |
-| 29 | `files-web-restart` | Full Web restart for the files persistence check. | Pending | Pending | Pending |
-| 30 | `files-attachments-after-restart` | Attachments, deliverables, previews and downloads persist after restart. | Pending | Pending | Pending |
-| 31 | `device-observation-computers-after-restart` | Ticket #16: refreshed Web still shows mock observations + image, scheduled summary, saved retention dialog, searchable screenshot/observation contents in assistant history, the online mock computer and its routed task reply. | Pending | Pending | Pending |
-| 32 | `collab` | Mid-round steer receipts, subagent persistence and quiet-task digest follow-up. | Pending | Pending | Pending |
-| 33 | `role-isolation` | Coordinator/member/Mira tool-offer isolation observed in model requests. | Pending | Pending | Pending |
-| 34 | `connectors` | Read-only Feishu/mail connectors against loopback mocks, failures, dedupe and hub_search. | Pending | Pending | Pending |
-| 35 | `connectors-restart` | Restart only the DSH Web child process; mocks and /verify data stay up. | Pending | Pending | Pending |
-| 36 | `connectors-after-restart` | Connector config/policies/observations persist; sync resumes without duplicates. | Pending | Pending | Pending |
-| 37 | `startup-log-check` | logs/dsh-web.log scanned after render for forbidden startup errors. | Pending | Pending | Pending |
-| 38 | `external-runners` | Claude Code / Codex handoff via local CLI stubs only, retry notices and reply writeback. | Pending | Pending | Pending |
-| 39 | `isolation-evidence` | Final in-container env, mountinfo and docker inspect re-check; only owned resources removed. | Pending | Pending | Pending |
-| 40 | `model-selection` | Ticket #7: real 0.3 catalog listed and member effort saved; native session menu switched model mid-stream (next step used alternate model), then model + effort high mid-stream (next step used think/high); avatars/tags/task controls matched actual requests and choices survived reload. | Pending | Pending | Pending |
+| 1 | `docker-preflight` | Docker Desktop/Linux containers reachable; pinned base image digest; pre-existing Docker resources recorded. | passed | 148 ms | `run.json` (`host`, `images`, `resources`); `logs/host.log`; `.verify/t17-audit/pre/containers.jsonl`, `pre/images.jsonl`, `pre/volumes.jsonl`, `pre/networks.jsonl` |
+| 2 | `image-build` | Per-run image built from the pinned base; isolated config overlay only. | passed | 1313 ms | `logs/docker-build.log`; `harness/Dockerfile`; `run.json` (`images`); `config/verify.patch.yml` |
+| 3 | `container-create` | Disposable unprivileged container created with the isolation contract (no host profile/data mount). | passed | 506 ms | `evidence/docker-inspect-initial.json`; `run.json` (`resources`, `isolation`); `logs/dsh-command.txt` |
+| 4 | `npm-install` | npm install of the harness dependencies inside the container. | passed | 164674 ms | `logs/npm-install.log`; `install/` |
+| 5 | `plugin-install` | Locally built dsh-mira-projects installed into the disposable /verify profile only. | passed | 4464 ms | `logs/plugin-install.log`; `dsh-home/profiles/web/package.json`; `evidence/versions.json` |
+| 6 | `version-check` | Observed Node/DSH/plugin/npm versions match the upgrade target. | passed | 1816 ms | `evidence/versions.json`; `run.json` (`versions`, `planned`) |
+| 7 | `config-dump` | DSH config overlay points at the local stub and the isolated data root. | passed | 1556 ms | `evidence/dsh-config-dump.txt`; `config/verify.patch.yml` |
+| 8 | `model-stub-probe` | Local deterministic mira-stub answers mira-stub-model with MIRA_STUB_OK. | passed | 218 ms | `evidence/model-stub-probe.json`; `logs/model-stub.log`; `config/stub-script.json` |
+| 9 | `launch-runtime` | DSH Web process starts inside the container with DSH_HOME under /verify. | passed | 1 ms | `logs/dsh-command.txt`; `logs/container-main.log`; `logs/dsh-web.log` |
+| 10 | `web-startup` | Real Web serves the authenticated session and the persistent URL launches. | passed | 44628 ms | `evidence/web-startup.txt`; `evidence/web-launch.json`; `evidence/web-session.json`; `logs/dsh-web.log` |
+| 11 | `web-auth-handshake` | Pairing/auth handshake completes against the isolated profile. | passed | 4971 ms | `evidence/web-session.json`; `evidence/web-launch.json`; `evidence/web-index.headers.json`; `evidence/web-index.html` |
+| 12 | `http-route-roundtrip` | HTTP route roundtrip against the running Web. | passed | 31 ms | `evidence/http-route-roundtrip.json` |
+| 13 | `browser-render` | Headless Chromium renders the real Web UI with the plugin loaded. | passed | 20155 ms | `evidence/browser-render.json`; `evidence/web-rendered.png`; `evidence/browser-profile.json` |
+| 14 | `owner-flow` | Owner creates project/task/board entities through the real UI. | passed | 62634 ms | `evidence/owner-flow.json`; `evidence/owner-*.png` (15 screenshots) |
+| 15 | `project-chat` | Project conversation streams and persists through a page reload. | passed | 63860 ms | `evidence/project-chat.json`; `evidence/chat-*.png`; `logs/model-stub.log` |
+| 16 | `mira-assistant` | Mira hub conversation, scripted tool call, memory and look persistence. | passed | 94558 ms | `evidence/mira-assistant.json`; `evidence/mira-*.png` (14 screenshots); `logs/model-stub.log` |
+| 17 | `background-jobs` | Background workers via the DSH 0.3 side-call contract, failure/cancel/retrigger. | passed | 71203 ms | `evidence/background-jobs.json`; `evidence/background-*.png`; `logs/model-stub.log` |
+| 18 | `automations` | Native schedule service creates, pauses and re-enables project automations. | passed | 153474 ms | `evidence/automation.json`; `evidence/automation-*.png`; `control/` |
+| 19 | `web-restart` | Full stop/relaunch of the independent DSH Web process in the same container and run directory. | passed | 46166 ms | `evidence/web-restart.json`; `control/restart-status.json`; `logs/dsh-web.log`; `evidence/state-before-restart.json` |
+| 20 | `automation-after-restart` | Automations reconcile and still fire/pause after the Web restart. | passed | 354563 ms | `evidence/automation-after-restart.json`; `evidence/automation-restart-*.png` |
+| 21 | `owner-flow-after-restart` | Fresh browser against restarted Web still shows owner flow state. | passed | 29454 ms | `evidence/owner-flow-after-restart.json`; `evidence/owner-restart-*.png`; `evidence/state-before-restart.json`; `evidence/state-after-restart.json`; `evidence/state-final.json` |
+| 22 | `project-chat-after-restart` | Project conversation persists after restart. | passed | 78662 ms | `evidence/project-chat-after-restart.json`; `evidence/chat-restart-*.png` |
+| 23 | `mira-assistant-after-restart` | Mira hub history, memory and settings persist after restart. | passed | 41584 ms | `evidence/mira-assistant-after-restart.json`; `evidence/mira-restart-*.png` |
+| 24 | `background-jobs-after-restart` | Background job records and outputs persist after restart. | passed | 61772 ms | `evidence/background-jobs-after-restart.json`; `evidence/background-restart-*.png` |
+| 25 | `gitlab-integration` | Ticket-linked GitLab sync against a loopback mock, with failure/recovery checks. | passed | 108602 ms | `evidence/gitlab-integration.json`; `evidence/gitlab-*.png`; `mock-gitlab/requests.jsonl`; `mock-gitlab/control.json`; `logs/model-stub.log` |
+| 26 | `task-execution` | Worker session rounds, pending-restart digest and resume/complete after Web restart. | passed | 374710 ms | `evidence/task-execution.json`; `evidence/exec-*.png`; `evidence/exec-restart-pending.json`; `evidence/exec-restart-running.json`; `logs/model-stub.log` |
+| 27 | `files-attachments` | Native composer uploads, shared files list, previews, downloads and task deliverables. | passed | 39029 ms | `evidence/files-attachments.json`; `evidence/files-*.png`; `downloads/files/` |
+| 28 | `device-observation-computers` | Ticket #16: mock device enabled in the UI; observations + PNG stored, window summary scheduled, retention saved, mock computer listed and ran a routed task; device screenshot question answered from searchable records; 「截图来问」 pasted a mock screenshot into the native composer. | passed | 179943 ms | `evidence/device.json`; `evidence/device-*.png`; `logs/device-token-file.json`; `logs/mock-device-t16.log`; `mock-t16/`; `config/device-tokens.json`; `logs/model-stub.log` |
+| 29 | `files-web-restart` | Full Web restart for the files persistence check. | passed | 46735 ms | `evidence/files-web-restart.json`; `control/restart-status.json`; `logs/dsh-web.log` |
+| 30 | `files-attachments-after-restart` | Attachments, deliverables, previews and downloads persist after restart. | passed | 55830 ms | `evidence/files-attachments-after-restart.json`; `evidence/files-restart-*.png`; `downloads/files-restart/` |
+| 31 | `device-observation-computers-after-restart` | Ticket #16: refreshed Web still shows mock observations + image, scheduled summary, saved retention dialog, searchable screenshot/observation contents in assistant history, the online mock computer and its routed task reply. | passed | 30892 ms | `evidence/device-after-restart.json`; `evidence/device-*-after-restart.png`; `logs/device-token-file.json`; `logs/mock-device-t16.log`; `mock-t16/` |
+| 32 | `collab` | Mid-round steer receipts, subagent persistence and quiet-task digest follow-up. | passed | 315258 ms | `evidence/collab.json`; `evidence/collab-*.png`; `evidence/collab-restart-persisted.json`; `collab-repo/`; `logs/model-stub.log` |
+| 33 | `role-isolation` | Coordinator/member/Mira tool-offer isolation observed in model requests. | passed | 29066 ms | `evidence/role-isolation.json`; `evidence/role-*.png`; `logs/model-stub.log` |
+| 34 | `connectors` | Read-only Feishu/mail connectors against loopback mocks, failures, dedupe and hub_search. | passed | 208573 ms | `evidence/connectors.json`; `evidence/connectors-*.png`; `config/connectors.json`; `logs/connector-mock.log` |
+| 35 | `connectors-restart` | Restart only the DSH Web child process; mocks and /verify data stay up. | passed | 48854 ms | `evidence/connectors-restart.json`; `control/restart-status.json`; `logs/dsh-web.log` |
+| 36 | `connectors-after-restart` | Connector config/policies/observations persist; sync resumes without duplicates. | passed | 34406 ms | `evidence/connectors-after-restart.json`; `evidence/connectors-restart-*.png`; `config/connectors.json`; `logs/connector-mock.log` |
+| 37 | `startup-log-check` | logs/dsh-web.log scanned after render for forbidden startup errors. | passed | 64 ms | `evidence/startup-log-check.json`; `logs/dsh-web.log` |
+| 38 | `external-runners` | Claude Code / Codex handoff via local CLI stubs only, retry notices and reply writeback. | passed | 317740 ms | `evidence/external-runners.json`; `evidence/external-*.png`; `evidence/external-restart-after-claude.json`; `evidence/external-restart-final.json`; `logs/external-cli-wrappers.json`; `logs/external-cli-stub.jsonl` |
+| 39 | `isolation-evidence` | Final in-container env, mountinfo and docker inspect re-check; only owned resources removed. | passed | 59 ms | `evidence/docker-inspect-initial.json`; `evidence/docker-inspect-final.json`; `logs/container-env-isolation.json`; `logs/container-mountinfo.txt`; `logs/container-main.log`; `evidence/web-session.json`; `run.json` (`isolation`, `teardown`) |
+| 40 | `model-selection` | Ticket #7: real 0.3 catalog listed and member effort saved; native session menu switched model mid-stream (next step used alternate model), then model + effort high mid-stream (next step used think/high); avatars/tags/task controls matched actual requests and choices survived reload. | passed | 253306 ms | `evidence/model-selection.json`; `evidence/model-*.png`; `config/stub-script.json`; `logs/model-stub.log` |
 
-Evidence index (all paths under the final run directory; exact list from `run.json` `artifacts`):
-Pending. At minimum include `run.json`, `logs/`, `evidence/` JSON and screenshots, `downloads/`,
-the retained DSH profile under `dsh-home/`, and data snapshots (e.g. before restart, after restart,
-final).
+Evidence index: `run.json` is the complete authoritative index (`artifacts`, `evidence`, `steps`, `isolation`, `teardown`); `runtime.json` records the loopback port and container IP. The retained run directory contains: `evidence/` with 226 files (structured JSON results, state/Docker/model snapshots and screenshots such as `web-rendered.png`, `owner-*.png`, `owner-restart-*.png`, `chat-*.png`, `chat-restart-*.png`, `mira-*.png`, `mira-restart-*.png`, `background-*.png`, `background-restart-*.png`, `automation-*.png`, `automation-restart-*.png`, `gitlab-*.png`, `exec-*.png`, `files-*.png`, `files-restart-*.png`, `device-*.png`, `device-after-restart.json`, `device-*-after-restart.png`, `collab-*.png`, `role-*.png`, `connectors-*.png`, `external-*.png`, `model-*.png`, and restart/state JSON `state-before-restart.json`, `state-after-restart.json`, `state-final.json`); `logs/` (15 files: `host.log`, `docker-build.log`, `npm-install.log`, `plugin-install.log`, `dsh-command.txt`, `dsh-web.log`, `container-main.log`, `container-mountinfo.txt`, `container-env-isolation.json`, `model-stub.log`, `device-token-file.json`, `mock-device-t16.log`, `connector-mock.log`, `external-cli-wrappers.json`, `external-cli-stub.jsonl`); `config/` (`verify.patch.yml`, `stub-script.json`, `device-tokens.json`, `connectors.json`); `control/` (restart/stub/mock control records); `downloads/` (21 files; `files/` and `files-restart/` attachment deliverables); retained isolated DSH profile `dsh-home/` (151 files, including `dsh-home/profiles/web/package.json`); `mock-gitlab/` (`requests.jsonl`, `control.json`); `mock-t16/`; `collab-repo/`; isolated `browser*` profiles; and disposable runtime assets `harness/`, `plugin/`, `install/`, `npm-cache/`, `tmp/`. Data snapshots: `evidence/state-before-restart.json`, `evidence/state-after-restart.json`, `evidence/state-final.json`, plus per-feature restart JSONs (`web-restart.json`, `automation-after-restart.json`, `project-chat-after-restart.json`, `mira-assistant-after-restart.json`, `background-jobs-after-restart.json`, `exec-restart-pending.json`, `exec-restart-running.json`, `files-web-restart.json`, `files-attachments-after-restart.json`, `device-after-restart.json`, `collab-restart-persisted.json`, `connectors-restart.json`, `connectors-after-restart.json`, `external-restart-after-claude.json`, `external-restart-final.json`).
 
 ## 6. Retained test data and cleanup
 
-- Run directory retained at: Pending
-- Confirmed contents at completion (record file counts / sizes): Pending
-- Unit test log retained at: Pending
-- Only the owned container and per-run image were removed by teardown: Pending
-- Note: raw evidence under the run directory may contain ephemeral test tokens; it is gitignored and
-  never copied into the repository.
+- Run directory retained at: `E:/code/DSH-projects/.worktrees/ticket-17/.verify/runs/20261226T114419-8110d517/` (gitignored, retained intact; never cleaned or edited after the run).
+- Confirmed contents at completion: 53,588 files, 1,575,771,689 bytes total (~1.47 GiB). Evidence directory: 226 files, 19,391,471 bytes. Logs: 15 files, 1,748,594 bytes. Downloads: 21 files, 20,446 bytes. Config: 4 files. Retained isolated `dsh-home/`: 151 files, 2,779,344 bytes. `run.json`: 66,969 bytes; `runtime.json`: 138 bytes. Disposable runtime assets retained under `install/` (760,455,790 bytes), `npm-cache/` (389,861,404 bytes), `plugin/`, `harness/`, `tmp/`, `mock-t16/`, `mock-gitlab/`, `collab-repo/`, and private `browser*` profiles.
+- Unit test logs retained at: `E:/code/DSH-projects/.worktrees/ticket-17/.verify/t17-unit/20261226T194021/logs/` (`npm-install.log`, `verify-tests-os-temp.log`, `plugin-tests-os-temp.log`; plus non-accepted history `plugin-tests.log` and `verify-tests.log`). The temporary `plugin/node_modules` and OS temporary test root were removed; no `plugin/package-lock.json` remains.
+- Only the owned container and per-run image were removed by teardown: `run.json.teardown` shows inspected/owned/removed true for both, and the run directory was kept. Post-run host Docker audit confirms the ticket-17 container and image are absent and all pre-existing resources are unchanged.
+- Note: raw evidence under the run directory may contain ephemeral test tokens; it is gitignored and never copied into the repository. This document contains no test tokens or session secrets.
 
 ## 7. Safety confirmations
 
-Each confirmation must cite the observation that proves it; do not mark confirmed without proof.
+Each confirmation cites the observation that proves it.
 
 | Must confirm | Proof to cite from final run | Status |
 |---|---|---|
-| Real DSH Desktop profile was not auto-installed into or modified | Lane used only `/verify/dsh-home` in the container; final inspect/mountinfo; no host DSH launch | Pending |
-| Real DSH Web profile was not auto-installed into or modified | Same isolated-profile evidence; the lane never starts host DSH | Pending |
-| Real user `.dsh` / `mira-projects` data was never mounted or touched | Single run-dir bind mount in inspect + mountinfo; host state before/after | Pending |
-| Optional components (`container-node`, `postgres-lab`, device bridge `ProjectDeviceBridge` / `DeviceDockerHost`, remote nodes) were not changed and are not guaranteed | `git diff 9b64432 <final-head>` path scope; not loaded or verified; optional old bridge tests excluded | Pending |
-| Existing Docker resources (e.g. hindsight containers, images, volumes, backups) untouched | Host Docker inventory before/after; teardown removed only run-owned labeled resources | Pending |
-| No data migration, no real-profile installation, no push | Final diff (docs/code scope), command log, branch state | Pending |
+| Real DSH Desktop profile was not auto-installed into or modified | Lane ran only against `/verify/dsh-home` inside the disposable container (single run-dir bind mount, inspect checks, mountinfo, `dsh-home/profiles/web/package.json` inside the run directory); it never started host DSH or targeted a real Desktop profile. | Confirmed — Desktop profile was never an install or write target. |
+| Real DSH Web profile was not auto-installed into or modified | The only installed profile was the isolated `/verify/dsh-home/profiles/web` under the run directory (`logs/plugin-install.log`, `evidence/versions.json`, `dsh-home/profiles/web/package.json`); single run-dir mount and env checks exclude the real user profile. | Confirmed — real Web profile untouched; no real-profile installation performed. |
+| Real user `.dsh` / `mira-projects` data was never mounted or touched | Docker inspect initial/final and `logs/container-mountinfo.txt` show exactly one bind mount, the run directory to `/verify`; no real home or `.dsh` mount. `DSH_HOME=/verify/dsh-home`, `HOME`/XDG/TMPDIR/npm cache all under `/verify`; host Node only orchestrated the lane and wrote under this worktree’s `.verify`. | Confirmed — no real `.dsh` or `mira-projects` data mounted or accessed. |
+| Optional components (`container-node`, `postgres-lab`, device bridge `ProjectDeviceBridge` / `DeviceDockerHost`, remote nodes) were not changed and are not guaranteed | `git diff --name-status 9b64432 6c6db9a` (retained `.verify/t17-audit/diff-name-status-6c6db9a.txt`) has no path matching the optional runtime/device/remote-node sources (regex for `plugin/lib/devices.js`, `runtime/device-*`, `remote-device*`, `remote-node*`, runtime postgres/migration/control/host/gateway/containers/supervisor and `node-*`: 0 matches). Optional components are not adapted, loaded by default, or verified; only the optional old bridge tests `device-bridge.test.mjs` / `device-driver.test.mjs` were excluded from the sweep. | Confirmed — optional sources unchanged, unsupported and not guaranteed. |
+| Existing Docker resources (e.g. hindsight containers, images, volumes, backups) untouched | Host Docker inventories saved under `.verify/t17-audit/pre/` and `.verify/t17-audit/post/`: containers 2 before / 2 after with identical IDs, images and names (pre-existing stale ticket-7 `c4ef40903dfe` Exited(1) and `hindsight` `14037a5f41b7` Up; neither touched); images 6 before / 6 after with identical IDs after removing only the run-owned image (no added/removed foreign IDs); volumes identical (`hindsight-data`, `hindsight-models`); networks identical (`bridge`, `host`, `none`). `run.json.teardown` removed only owned labeled resources. | Confirmed — hindsight and all other pre-existing Docker resources untouched; stale ticket-7 container/images also left as found. |
+| No data migration, no real-profile installation, no push | Final diff is the documented code/verification upgrade plus this post-PASS docs-only update (`docs/verify/ACCEPTANCE.md` and `docs/VERIFY.md` wording); no migration of real data or migration script is part of the run steps, and no old data was moved. Installs occurred only in the disposable container `/verify` profile and as temporary `plugin/node_modules` removed afterwards. All work stayed on the local `ticket-17` branch; no `git push` was performed. | Confirmed — no migration, no real-profile installation, no push. |
 
 ## 8. Residual risk
 
-The real DSH Desktop shell was not launched. Desktop and standalone Web share the same plugin code,
-but desktop coverage is limited to shared code and unit tests; the final Web acceptance evidence does
-not claim a desktop-shell launch.
+The real DSH Desktop shell was not launched. Desktop and standalone Web share the same plugin code, but desktop coverage is limited to shared code and unit tests; the final Web acceptance evidence does not claim a desktop-shell launch.
 
----
+The acceptance environment used the lane-pinned DSH `0.3.0-rc.5` and Node `v24.22.3`. The supported Node 26 branch of the engines range was not exercised by this acceptance evidence. External model/connector/CLI integrations were exercised against the deterministic local model stub, loopback mocks and local CLI stubs, not live third-party services. Optional `container-node`, `postgres-lab`, device bridge and remote-node components remain out of scope and unsupported as stated in the README.
 
-Fill-in rule: replace every Pending with observed facts and real paths from the final run only after
-the integrated run passes. This template was prepared during docs work, before that run.
+— End of final acceptance record (ticket #17). —

@@ -209,10 +209,12 @@ run; delete it explicitly with `cleanup.mjs <run-id>` if you do not want it.
 ## Final acceptance record
 
 The committed final acceptance record is [`docs/verify/ACCEPTANCE.md`](verify/ACCEPTANCE.md).
-Until the final integrated run passes it is a clearly marked PENDING template; never fill it from
-an earlier ticket run or from a host-side smoke test.
+It now records the final integrated PASS run `20261226T114419-8110d517` on frozen clean HEAD
+`6c6db9a01fc85c011a9d439a2118ad34e3b2a045`, filled only after that fresh run completed. The
+acceptance evidence is that run, never an earlier pre-merge ticket run or a host-side smoke test; the
+post-PASS docs-only update of the record sits on top of the frozen E2E HEAD.
 
-The record for the final fresh run must contain, at minimum:
+The record for the final fresh run contains, at minimum:
 
 - **Run identity and clean candidate**: the real run id (`YYYYMMDDTHHmmss-<8 hex>`), pass status and
   timestamps, final clean HEAD commit, branch/merge state, and an auditable diff against the
@@ -231,7 +233,9 @@ The record for the final fresh run must contain, at minimum:
   `device-observation-computers-after-restart` steps.
 - **Scoped Node 24 unit tests**: the exact command(s) and test scope used on the final tip (all
   existing and newly added tests, excluding only the genuinely optional old device-bridge tests),
-  pass/fail/skip counts, duration and saved log.
+  pass/fail/skip counts, duration and saved log. The record also names the rejected first sweep
+  whose temporary directory was inside the worktree, so that non-accepted history is not mistaken
+  for green evidence.
 - **Retained test data**: the run directory path, confirmation it was kept (only the owned container
   and per-run image are removed by teardown), and what remains inside (`run.json`, `logs/`,
   `evidence/`, `downloads/`, `dsh-home/` profile data, `config/verify.patch.yml`, `harness/`, npm
