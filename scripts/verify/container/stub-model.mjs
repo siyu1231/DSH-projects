@@ -351,9 +351,19 @@ export function planFor(body, script) {
     const text = JSON.stringify({ pick: 'a', others: [], why: 'MIRA_T16_MOCK 截图问题归个人助理回答' });
     return { mode: 'mira_final', tools, lastRole, toolResults, prompt: { ...prompt, t16: 'shot-match' }, chunkDelayMs: 5, text, chunks: [text] };
   }
-  // Ticket #16: woken personal conversation (a device sent a screenshot question through shots.say).
-  // DSH 0.3 replays earlier turns, so anchor on the newest wake notice and the tool calls after it.
-  const wakeIndex = messages.findLastIndex((message) => message?.role === 'user' && textOf(message).includes('<mira-wake') && textOf(message).includes('reason="conversation"'));
+  // Ticket #16: screenshot question wake. Only the still-open turn's newest wake counts: DSH replays
+  // completed turns, so an older wake must never script a later typed or unrelated turn. A conversation
+  // wake is only a candidate until the real inbox shows the unique mock screenshot reminder beside it.
+  let wakeIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message?.role === 'assistant' && !(Array.isArray(message.tool_calls) && message.tool_calls.length > 0)) break;
+    if (message?.role !== 'user') continue;
+    const text = textOf(message);
+    if (!text.includes('<mira-wake')) continue;
+    if (text.includes('reason="conversation"')) wakeIndex = index;
+    break;
+  }
   if (personalAssistant && tools.includes('hub_inbox_read') && wakeIndex >= 0) {
     const after = messages.slice(wakeIndex + 1);
     const calls = [];
@@ -362,26 +372,30 @@ export function planFor(body, script) {
       for (const call of message.tool_calls) calls.push(call?.function?.name ?? call?.name ?? '');
     }
     const results = after.filter((message) => message?.role === 'tool').map(textOf);
-    const t16Prompt = { ...prompt, t16: 'shot-conversation', t16Calls: calls };
-    const toolCall = (id, name, args) => ({ mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, toolCallId: id, tool: { name, arguments: JSON.stringify(args) } });
-    if (!calls.includes('hub_inbox_read')) return toolCall(STUB_T16_CALL.inbox, 'hub_inbox_read', { limit: 10 });
+    if (!calls.includes('hub_inbox_read')) {
+      return { mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: { ...prompt, t16: 'wake-inbox-probe' }, chunkDelayMs: 5, toolCallId: STUB_T16_CALL.inbox, tool: { name: 'hub_inbox_read', arguments: JSON.stringify({ limit: 10 }) } };
+    }
     const inboxRaw = results[calls.indexOf('hub_inbox_read')];
     const inbox = parseT16ToolResult(inboxRaw);
     const inboxText = typeof inbox === 'string' ? inbox : String(inboxRaw ?? '');
     const messageId = /<item[^>]*kind="personal_message"[^>]*\bid="([^"]+)"/.exec(inboxText)?.[1] ?? null;
-    if (!messageId) return { mode: 'mira_final', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, text: 'MIRA_T16_NO_INBOX_MESSAGE', chunks: ['MIRA_T16_NO_INBOX_MESSAGE'] };
-    const searchIndex = calls.indexOf('hub_search');
-    if (searchIndex < 0) return toolCall(STUB_T16_CALL.search, 'hub_search', { query: STUB_T16_SEARCH_QUERY, limit: 20 });
-    const items = t16SearchItems(results[searchIndex]);
-    const refs = [...new Set(items.map((item) => item?.ref).filter((ref) => typeof ref === 'string' && ref.startsWith('hub#')))].slice(0, 6);
-    const shotItem = items.find((item) => item?.kind === 'shot.matched' && typeof item?.ref === 'string');
-    if (shotItem && !calls.includes('hub_source')) return toolCall(STUB_T16_CALL.source, 'hub_source', { ref: shotItem.ref });
-    if (!calls.includes('hub_reply')) {
-      const parts = t16Headlines(items);
-      const text = parts.length > 0 ? `${STUB_T16_SHOT_REPLY_OK}：${parts.join('；')}` : `${STUB_T16_SHOT_REPLY_OK}_EMPTY`;
-      return toolCall(STUB_T16_CALL.reply, 'hub_reply', { text, reply_to: messageId, refs });
+    const screenshotQuestion = messageId !== null && inboxText.includes('<screenshot-text>') && inboxText.includes('MIRA_T16_SHOT_OCR');
+    if (screenshotQuestion) {
+      const t16Prompt = { ...prompt, t16: 'shot-conversation', t16Calls: calls };
+      const toolCall = (id, name, args) => ({ mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, toolCallId: id, tool: { name, arguments: JSON.stringify(args) } });
+      const searchIndex = calls.indexOf('hub_search');
+      if (searchIndex < 0) return toolCall(STUB_T16_CALL.search, 'hub_search', { query: STUB_T16_SEARCH_QUERY, limit: 20 });
+      const items = t16SearchItems(results[searchIndex]);
+      const refs = [...new Set(items.map((item) => item?.ref).filter((ref) => typeof ref === 'string' && ref.startsWith('hub#')))].slice(0, 6);
+      const shotItem = items.find((item) => item?.kind === 'shot.matched' && typeof item?.ref === 'string');
+      if (shotItem && !calls.includes('hub_source')) return toolCall(STUB_T16_CALL.source, 'hub_source', { ref: shotItem.ref });
+      if (!calls.includes('hub_reply')) {
+        const parts = t16Headlines(items);
+        const text = parts.length > 0 ? `${STUB_T16_SHOT_REPLY_OK}：${parts.join('；')}` : `${STUB_T16_SHOT_REPLY_OK}_EMPTY`;
+        return toolCall(STUB_T16_CALL.reply, 'hub_reply', { text, reply_to: messageId, refs });
+      }
+      return { mode: 'mira_final', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, text: STUB_T16_REPLY_SENT, chunks: [STUB_T16_REPLY_SENT] };
     }
-    return { mode: 'mira_final', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, text: STUB_T16_REPLY_SENT, chunks: [STUB_T16_REPLY_SENT] };
   }
   // Ticket #16: owner types into Mira's own conversation (optionally with the pasted mock screenshot):
   // search the personal history through hub_search, read one source through hub_source, then answer.

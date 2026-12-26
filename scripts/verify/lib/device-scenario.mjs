@@ -541,7 +541,7 @@ export async function runDeviceBeforeRestart(page, options) {
     const stub1 = readStubLog(options.stubLogPath || path.join(options.runDir, 'logs', 'model-stub.log'))
     const shotMatchCalls = stub1.filter((e) => e.event === 'chat.completions' && e.prompt && e.prompt.t16 === 'shot-match')
     ev.check('model stub served the real screenshot-to-conversation side call', shotMatchCalls.length >= 1 && shotMatchCalls.some((e) => Array.isArray(e.textChunks) && e.textChunks.join('').includes('"pick":"a"')), shotMatchCalls.map((e) => ({ decision: e.decision, text: Array.isArray(e.textChunks) ? e.textChunks.join('').slice(0, 120) : null })).slice(-2), { pick: 'a' })
-    const wakeEntries = stub1.filter((e) => e.event === 'chat.completions' && e.prompt && e.prompt.t16 === 'shot-conversation')
+    const wakeEntries = stub1.filter((e) => e.event === 'chat.completions' && ['wake-inbox-probe', 'shot-conversation'].includes(e.prompt?.t16))
     const wakeCalls = wakeEntries.map((e) => e.toolCall && e.toolCall.name).filter(Boolean)
     ev.check('woken turn used real hub tools: inbox, search, source, reply', ['hub_inbox_read', 'hub_search', 'hub_source', 'hub_reply'].every((name) => wakeCalls.includes(name)), { calls: wakeCalls, final: wakeEntries.filter((e) => e.decision === 'mira_final').length }, { calls: ['hub_inbox_read', 'hub_search', 'hub_source', 'hub_reply'] })
     ev.check('woken turn ended with the deterministic final marker', wakeEntries.some((e) => e.decision === 'mira_final' && Array.isArray(e.textChunks) && e.textChunks.join('').includes(STUB_T16_REPLY_SENT)), wakeEntries.map((e) => ({ decision: e.decision, text: e.textChunks ? e.textChunks.join('').slice(0, 80) : null })).slice(-3), { final: STUB_T16_REPLY_SENT })

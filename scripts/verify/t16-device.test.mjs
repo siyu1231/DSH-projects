@@ -4,10 +4,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   planFor, STUB_T16_CALL, STUB_T16_DIRECT_TRIGGER, STUB_T16_SEARCH_QUERY, STUB_T16_REPLY_SENT,
-  STUB_T16_SHOT_REPLY_OK, STUB_T16_DIRECT_REPLY_OK,
+  STUB_T16_SHOT_REPLY_OK, STUB_T16_DIRECT_REPLY_OK, STUB_REPLY, STUB_MEMORY_RESTART_TRIGGER,
 } from './container/stub-model.mjs';
 
-const hubTools = ['hub_inbox_read', 'hub_search', 'hub_source', 'hub_reply'].map((name) => ({ type: 'function', function: { name } }));
+const hubTools = ['hub_inbox_read', 'hub_search', 'hub_source', 'hub_reply', 'hub_about_remember'].map((name) => ({ type: 'function', function: { name } }));
 const system = { role: 'system', content: '# 个人助理\n你是用户的个人助理。' };
 const assistantCall = (id, name, args) => ({ role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
 const tool = (content) => ({ role: 'tool', content });
@@ -36,13 +36,16 @@ test('T16 woken personal conversation reads the inbox, searches, reads the scree
 
   const inbox = step();
   assert.equal(inbox.mode, 'mira_tool_call');
-  assert.equal(inbox.prompt.t16, 'shot-conversation');
+  assert.equal(inbox.prompt.t16, 'wake-inbox-probe');
+  assert.equal(inbox.prompt.t16Calls, undefined);
   assert.equal(inbox.toolCallId, STUB_T16_CALL.inbox);
   assert.equal(inbox.tool.name, 'hub_inbox_read');
   assert.equal(JSON.parse(inbox.tool.arguments).limit, 10);
   messages.push(assistantCall(inbox.toolCallId, inbox.tool.name, JSON.parse(inbox.tool.arguments)), tool('<item seq="51" kind="personal_message" id="m_abc123" from="用户" trust="principal" nonce="n1">MIRA_T16_SHOT_QUESTION 这张截图里的报销单要在什么时候交？</item>\n<system-reminder for="m_abc123" trust="external" nonce="n2">他是在电脑上截了一张图来问的：<screenshot-text>MIRA_T16_SHOT_OCR 十月报销单需在周五前提交到共享目录。</screenshot-text></system-reminder>'));
 
   const search = step();
+  assert.equal(search.prompt.t16, 'shot-conversation');
+  assert.deepEqual(search.prompt.t16Calls, ['hub_inbox_read']);
   assert.equal(search.toolCallId, STUB_T16_CALL.search);
   assert.equal(search.tool.name, 'hub_search');
   assert.deepEqual(JSON.parse(search.tool.arguments), { query: STUB_T16_SEARCH_QUERY, limit: 20 });
@@ -89,15 +92,84 @@ test('T16 woken conversation only considers tool calls after the newest conversa
   assert.equal(plan.mode, 'mira_tool_call');
   assert.equal(plan.tool.name, 'hub_inbox_read');
   assert.equal(plan.toolCallId, STUB_T16_CALL.inbox);
-  assert.equal(plan.prompt.t16, 'shot-conversation');
-  assert.deepEqual(plan.prompt.t16Calls, []);
+  assert.equal(plan.prompt.t16, 'wake-inbox-probe');
+  assert.equal(plan.prompt.t16Calls, undefined);
 });
 
-test('T16 woken conversation finalizes without replying when the inbox has no personal message', () => {
+test('T16 unrelated conversation wake probes its inbox then falls through to the normal stub without T16 output', () => {
+  const wake = { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_other">新动态 1 条：个人对话 1。先hub_inbox_read。</mira-wake>' };
+  const messages = [system, wake];
+  const probe = planFor({ messages, tools: hubTools }, null);
+  assert.equal(probe.mode, 'mira_tool_call');
+  assert.equal(probe.prompt.t16, 'wake-inbox-probe');
+  assert.equal(probe.tool.name, 'hub_inbox_read');
+  messages.push(assistantCall(probe.toolCallId, probe.tool.name, JSON.parse(probe.tool.arguments)), tool('<item seq="7" kind="personal_message" id="m_other" from="用户">帮我看看旧消息</item>'));
+  const plan = planFor({ messages, tools: hubTools }, null);
+  assert.equal(plan.mode, 'plain');
+  assert.equal(plan.text, STUB_REPLY);
+  assert.equal(plan.prompt.t16, undefined);
+  assert.equal(plan.prompt.t16Calls, undefined);
+});
+
+test('T16 an inbox with no personal message falls through to the normal stub', () => {
   const plan = planFor({ messages: [system, { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="0" said="">wake</mira-wake>' }, assistantCall('c1', 'hub_inbox_read', { limit: 10 }), tool('没有未读消息。')], tools: hubTools }, null);
+  assert.equal(plan.mode, 'plain');
+  assert.equal(plan.text, STUB_REPLY);
+  assert.equal(plan.prompt.t16, undefined);
+});
+
+test('T16 an older completed screenshot wake never hijacks a later ordinary typed Mira turn', () => {
+  const oldWake = { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_old">已完成的截图提问唤醒</mira-wake>' };
+  const messages = [
+    system, oldWake,
+    assistantCall('old_1', 'hub_inbox_read', { limit: 10 }), tool('<item seq="51" kind="personal_message" id="m_old">MIRA_T16_SHOT_QUESTION</item>\n<system-reminder><screenshot-text>MIRA_T16_SHOT_OCR</screenshot-text></system-reminder>'),
+    assistantCall('old_2', 'hub_search', { query: STUB_T16_SEARCH_QUERY, limit: 20 }), tool(searchPayload(SEARCH_ITEMS)),
+    assistantCall('old_3', 'hub_source', { ref: 'hub#42' }), tool(JSON.stringify(SEARCH_ITEMS[0])),
+    assistantCall('old_4', 'hub_reply', { text: 'old reply', reply_to: 'm_old', refs: ['hub#42'] }), tool('{"ok":true}'),
+    { role: 'assistant', content: STUB_T16_REPLY_SENT },
+    { role: 'user', content: '今天辛苦了，随便聊聊。' },
+  ];
+  const plan = planFor({ messages, tools: hubTools }, null);
+  assert.equal(plan.mode, 'plain');
+  assert.equal(plan.text, STUB_REPLY);
+  assert.equal(plan.prompt.t16, undefined);
+  assert.equal(plan.prompt.t16Calls, undefined);
+});
+
+test('T16 narrowing restores the existing memory restart reply for a typed Mira turn', () => {
+  const messages = [
+    system,
+    { role: 'user', content: '## 关于用户\n长期记忆：对花生过敏。' },
+    { role: 'user', content: '<system-reminder>time context</system-reminder>' },
+    { role: 'user', content: STUB_MEMORY_RESTART_TRIGGER },
+  ];
+  const plan = planFor({ messages, tools: hubTools }, null);
   assert.equal(plan.mode, 'mira_final');
+  assert.ok(plan.text.startsWith('MIRA_MEMORY_RESTART_OK：'));
+  assert.ok(plan.text.includes('对花生过敏'));
+  assert.equal(plan.prompt.t16, undefined);
+});
+
+test('T16 a conversation wake after an older completed wake is still served when its inbox carries the screenshot marker', () => {
+  const oldWake = { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_old">old</mira-wake>' };
+  const messages = [
+    system, oldWake,
+    assistantCall('old_1', 'hub_inbox_read', { limit: 10 }), tool('<item seq="1" kind="personal_message" id="m_old">old</item>'),
+    assistantCall('old_2', 'hub_search', { query: STUB_T16_SEARCH_QUERY }), tool(searchPayload(SEARCH_ITEMS)),
+    assistantCall('old_3', 'hub_reply', { text: 'old', reply_to: 'm_old', refs: ['hub#42'] }), tool('{"ok":true}'),
+    { role: 'assistant', content: 'MIRA_T16_REPLY_SENT' },
+    { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_new">new</mira-wake>' },
+  ];
+  let plan = planFor({ messages, tools: hubTools }, null);
+  assert.equal(plan.mode, 'mira_tool_call');
+  assert.equal(plan.prompt.t16, 'wake-inbox-probe');
+  assert.equal(plan.tool.name, 'hub_inbox_read');
+  messages.push(assistantCall(plan.toolCallId, plan.tool.name, JSON.parse(plan.tool.arguments)), tool('<item seq="51" kind="personal_message" id="m_new">MIRA_T16_SHOT_QUESTION</item>\n<system-reminder><screenshot-text>MIRA_T16_SHOT_OCR</screenshot-text></system-reminder>'));
+  plan = planFor({ messages, tools: hubTools }, null);
+  assert.equal(plan.mode, 'mira_tool_call');
   assert.equal(plan.prompt.t16, 'shot-conversation');
-  assert.equal(plan.text, 'MIRA_T16_NO_INBOX_MESSAGE');
+  assert.equal(plan.prompt.t16Calls.includes('hub_inbox_read'), true);
+  assert.equal(plan.tool.name, 'hub_search');
 });
 
 test('T16 typed personal turn searches observations and screenshots, reads a source and answers from real result content only', () => {
