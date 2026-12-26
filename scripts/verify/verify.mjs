@@ -17,6 +17,7 @@ import { CHAT, runChatAfterRestart, runChatBeforeRestart } from './lib/chat-scen
 import { runExecution } from './lib/execution-scenario.mjs';
 import { runModelSelection } from './lib/model-scenario.mjs';
 import { runExternalRunners } from './lib/external-scenario.mjs';
+import { runFilesBeforeRestart, runFilesAfterRestart } from './lib/files-scenario.mjs';
 import { runCollab } from './lib/collab-scenario.mjs';
 import { runMiraAfterRestart, runMiraBeforeRestart, runRoleIsolation } from './lib/mira-scenario.mjs';
 import { runBackgroundAfterRestart, runBackgroundBeforeRestart } from './lib/background-scenario.mjs';
@@ -29,6 +30,7 @@ import {
   WEB_CONTAINER_PORT,
   expectedContainerName,
   expectedImageTag,
+  hostRunDirectories,
   inContainerProblems,
   inspectIsolation,
   looksLikeDockerUnavailable,
@@ -69,6 +71,7 @@ const USAGE = [
   'Ticket #14 adds external executors: Claude Code and Codex are picked through the existing 「由谁执行」 member setting with only local CLI stubs on /verify/bin in the container PATH; tasks are handed over with the project instructions, member role, task brief and workspace, the task UI shows the run log/output, sign-in and failed-exit notices are shown and retryable, a message sent while the runner is working is queued and delivered to the resumed session, and replies are written back and survive a full Web restart.',
   'It also creates project automations from the real Web UI/action API on the genuine DSH 0.3 schedule service: real due occurrences wake the project coordinator (inbox read + mirrored reply), pause deletes the native plan and stays silent past its would-be due time, re-enable registers a fresh generation, and a full Web restart reconciles active/completed/paused plans so the pending periodic plan and a re-enabled one-shot still fire.',
   'For ticket #12 it enables two read-only connectors (Feishu chat and Graph mail) from the real 邮件与飞书来源 dialog against isolated loopback mocks: observes the first and incremental Feishu poll, a mail timeout that leaves Feishu and Mira working, retry after recovery, mail tombstone/dedupe/retention, Mira hub_search over pulled records, a next_step card on the 待你决定 board and today view, an isolated Feishu HTTP 500 with retained records and mail still syncing, UI pause/re-enable, and a full DSH Web process restart that keeps configuration, policies and pulled observations.',
+  'Ticket #9 adds files and deliverables: uploads an image and a Markdown file through the real native composer file input, checks the native message card name/type/size and loaded thumbnail, project-file registration, the shared files list, inline previews, real browser downloads matching stored bytes, task deliverables collected from the worker workspace, and the same after a page refresh and a full Web process restart; storage is inside this profile data directory under /verify.',
   'Every run creates .verify/runs/<runId>/ (kept by default) and prints PASS/FAIL plus the run record path.',
   'Docker is required; there is no host fallback. Exit codes: 0 pass, 1 run failed, 2 usage/Node version error.',
   '',
@@ -160,7 +163,7 @@ async function main() {
     install: path.join(runDir, 'install'),
     plugin: path.join(runDir, 'plugin'),
   };
-  for (const dir of Object.values(runDirs)) fs.mkdirSync(dir, { recursive: true });
+  for (const dir of hostRunDirectories(runDirs)) fs.mkdirSync(dir, { recursive: true });
   fs.cpSync(path.join(SCRIPT_DIR, 'container'), path.join(runDirs.harness, 'container'), { recursive: true });
   fs.cpSync(path.join(SCRIPT_DIR, 'lib'), path.join(runDirs.harness, 'lib'), { recursive: true });
   fs.copyFileSync(path.join(SCRIPT_DIR, 'container', 'verify.patch.yml'), path.join(runDirs.config, 'verify.patch.yml'));
@@ -249,6 +252,12 @@ async function main() {
       gitlabMockRequests: 'mock-gitlab/requests.jsonl',
       taskExecution: 'evidence/task-execution.json',
       taskExecutionScreenshots: 'evidence/exec-*.png',
+      filesAttachments: 'evidence/files-attachments.json',
+      filesAttachmentsAfterRestart: 'evidence/files-attachments-after-restart.json',
+      filesScreenshots: 'evidence/files-*.png',
+      filesDownloads: 'downloads/files',
+      filesDownloadsAfterRestart: 'downloads/files-restart',
+      filesWebRestart: 'evidence/files-web-restart.json',
       externalRunners: 'evidence/external-runners.json',
       externalRunnersScreenshots: 'evidence/external-*.png',
       externalCliWrappers: 'logs/external-cli-wrappers.json',
@@ -496,8 +505,18 @@ async function main() {
       const installed = readJsonFile(installedManifest);
       if (installed.name !== PLUGIN_NAME) throw new LaneError('plugin-install-failed', `installed manifest names ${installed.name}, expected ${PLUGIN_NAME}`);
       if (!bundles.includes(PLUGIN_NAME)) throw new LaneError('plugin-not-activated', `dsh plugin add did not list ${PLUGIN_NAME} as an active bundle: ${JSON.stringify(bundles)}`);
+      // DSH_HOME is created by this uid-1000 command (never pre-created by the host).
+      // DSH attachment storage later chmods it 0700; verify that exact ownership now.
+      const homeCheck = runDocker(['exec', '--user', '1000:1000', containerName, 'node', '-e',
+        "const fs=require('node:fs');const p=process.env.DSH_HOME;const before=fs.statSync(p);fs.chmodSync(p,0o700);const after=fs.statSync(p);console.log(JSON.stringify({path:'dsh-home',uid:before.uid,gid:before.gid,modeAfter:(after.mode&0o777).toString(8)}));"], { timeoutMs: 30000 });
+      let homePrivacy = null;
+      try { homePrivacy = JSON.parse((homeCheck.stdout || '').trim()); } catch {}
+      if (homeCheck.error || homeCheck.status !== 0 || !homePrivacy || homePrivacy.uid !== 1000 || homePrivacy.gid !== 1000 || homePrivacy.modeAfter !== '700') {
+        throw new LaneError('dsh-home-permissions', `DSH_HOME must be created and chmod-able by container uid 1000: ${truncate((homeCheck.stderr || '') + (homeCheck.stdout || '') || homeCheck.error?.message)}`);
+      }
+      writeEvidence('dsh-home-privacy.json', JSON.stringify(homePrivacy, null, 2) + '\n');
       record.versions.plugin = { name: PLUGIN_NAME, version: installed.version, requested: dependency, bundleActivated: true, bundles, profileManifest: 'dsh-home/profiles/web/package.json' };
-      log(`local plugin installed and activated in the fresh profile: ${PLUGIN_NAME}@${installed.version} (${dependency})`);
+      log(`local plugin installed and activated in the fresh profile: ${PLUGIN_NAME}@${installed.version} (${dependency}); dsh-home owned by uid=${homePrivacy.uid} mode=${homePrivacy.modeAfter}`);
     });
 
     await step('version-check', async () => {
@@ -524,6 +543,7 @@ async function main() {
       if (dump.stderr.trim()) fs.writeFileSync(path.join(runDirs.logs, 'config-dump.stderr.log'), dump.stderr);
       const text = dump.stdout;
       const blocks = [
+        ['stub model accepts text and image input', /mira-stub:\n(?:.*\n){0,16}?\s+- id: mira-stub-model\n\s+name: MIRA Stub Model\n\s+input:\n\s+- text\n\s+- image\n/],
         ['default model uses stub provider', /- id: agent-default-model\n(?:.*\n){0,8}?\s+provider: mira-stub\n\s+model: mira-stub-model\n/],
         ['stub provider configured', /- id: llm-pi-ai\n(?:.*\n){0,16}?\s+mira-stub:\n\s+displayName: MIRA Local Deterministic Stub\n\s+apiKeyEnv: MIRA_STUB_API_KEY\n\s+api: openai-completions\n\s+baseURL: http:\/\/127\.0\.0\.1:4010\/v1\n(?:\s+compat:\n\s+supportsReasoningEffort: true\n)?\s+models:\n\s+- id: mira-stub-model\n/],
         ['telemetry disabled', /- id: session-telemetry-otel\n(?:.*\n){0,8}?\s+mode: DISABLED\n/],
@@ -536,7 +556,7 @@ async function main() {
       }
       if (problems.length > 0) throw new LaneError('config-dump', `composed config dump is missing: ${problems.join(', ')} (see evidence/dsh-config-dump.txt)`);
       record.evidence.configDump = { file: 'evidence/dsh-config-dump.txt', patchedBy: 'config/verify.patch.yml', checks };
-      log('composed config dump confirmed: agent-default-model -> mira-stub/mira-stub-model, llm-pi-ai stub provider, telemetry DISABLED');
+      log('composed config dump confirmed: agent-default-model -> mira-stub/mira-stub-model, llm-pi-ai stub provider (text+image input), telemetry DISABLED');
     });
 
     await step('model-stub-probe', async () => {
@@ -884,6 +904,7 @@ async function main() {
 
     const ownerShared = { projectId: null, taskId: null, workerIds: {} };
     let previousOwnerView = null;
+    let filesShared = null;
 
     await step('owner-flow', async () => {
       if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('owner-flow', 'Web origin, launch URL or session cookie is missing before owner flow');
@@ -1328,6 +1349,67 @@ async function main() {
       }
     });
 
+    await step('files-attachments', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('files-attachments', 'Web origin, launch URL or session cookie is missing');
+      const execution = record.evidence.taskExecution;
+      if (!execution || execution.status !== 'passed' || !execution.projectId || !execution.threadId) throw new LaneError('files-attachments', 'task-execution did not record a project and task id for deliverable verification');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-files'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runFilesBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'files', dshHome: runDirs.dshHome, runDir, projectId: execution.projectId, taskId: execution.threadId });
+        filesShared = result;
+        record.evidence.filesAttachments = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('files-attachments: native composer image+Markdown upload imported and registered, message card shows name/type/size with loaded thumbnail, shared files + task deliverables preview/download from real storage; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'files-attachments.json')); } catch {}
+        record.evidence.filesAttachments = { status: 'failed', evidence: 'evidence/files-attachments.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('files-attachments', 'real Web native attachments / files / deliverables verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/files-attachments.json, evidence/files-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
+
+    await step('files-web-restart', async () => {
+      if (!filesShared) throw new LaneError('files-web-restart', 'files flow did not complete before the full Web restart');
+      try {
+        const evidence = await restartWeb(undefined, 'files-web-restart.json');
+        record.evidence.filesWebRestart = { status: 'passed', ...evidence, evidence: 'evidence/files-web-restart.json' };
+        log('files-web-restart: stopped and relaunched the real DSH Web process for files persistence (generation ' + evidence.generation + ', pid ' + evidence.oldPid + ' -> ' + evidence.newPid + ', same container ' + evidence.sameContainer + '); evidence evidence/files-web-restart.json');
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'files-web-restart.json')); } catch {}
+        record.evidence.filesWebRestart = { status: 'failed', evidence: 'evidence/files-web-restart.json', failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500) };
+        throw new LaneError('files-web-restart', 'full DSH Web restart before files persistence check failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/files-web-restart.json)');
+      }
+    });
+
+    await step('files-attachments-after-restart', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('files-attachments-after-restart', 'restarted Web launch URL or session cookie is missing');
+      if (!filesShared) throw new LaneError('files-attachments-after-restart', 'files flow did not complete before the full Web restart');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-files-after-restart'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runFilesAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'files-restart', dshHome: runDirs.dshHome, runDir, shared: filesShared });
+        record.evidence.filesAttachmentsAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('files-attachments-after-restart: new browser on the restarted Web shows the native attachments, shared files list, task deliverables, previews and downloads; after page refresh the same bytes are still served from the profile; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'files-attachments-after-restart.json')); } catch {}
+        record.evidence.filesAttachmentsAfterRestart = { status: 'failed', evidence: 'evidence/files-attachments-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('files-attachments-after-restart', 'real Web files/deliverables persistence after full Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/files-attachments-after-restart.json, evidence/files-restart-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
     await step('collab', async () => {
       if (!launchUrl || !sessionCookieHeader) throw new LaneError('collab', 'restarted Web launch URL or session cookie is missing');
       let browser = null;

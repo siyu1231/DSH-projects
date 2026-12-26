@@ -19,6 +19,11 @@
         models:
           - id: mira-stub-model
             name: MIRA Stub Model
+            # The deterministic local stub accepts image parts and ignores their pixels, so
+            # the real DSH native prompt can carry uploaded images without contacting a model.
+            input:
+              - text
+              - image
           # Ticket #7: 0.3 catalog entries for model switching and reasoning effort.
           - id: mira-stub-alt
             name: MIRA Stub Alt

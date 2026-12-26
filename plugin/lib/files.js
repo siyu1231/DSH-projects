@@ -231,9 +231,22 @@ export class FileBlobs {
   }
 }
 
-const mimeFor = path => ({ md: 'text/markdown', txt: 'text/plain', js: 'text/javascript', mjs: 'text/javascript', ts: 'text/plain',
-  json: 'application/json', html: 'text/html', css: 'text/css', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
-  webp: 'image/webp', pdf: 'application/pdf' })[path.split('.').at(-1).toLowerCase()] ?? 'application/octet-stream'
+const MIMES = { md: 'text/markdown', markdown: 'text/markdown', txt: 'text/plain', log: 'text/plain', ts: 'text/plain', js: 'text/javascript', mjs: 'text/javascript',
+  json: 'application/json', html: 'text/html', htm: 'text/html', css: 'text/css', csv: 'text/csv', tsv: 'text/tab-separated-values', xml: 'text/xml',
+  yaml: 'text/yaml', yml: 'text/yaml', toml: 'text/plain', ini: 'text/plain', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+  gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', pdf: 'application/pdf', zip: 'application/zip',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' }
+export const mimeFor = path => { const name = String(path).split('/').at(-1); return name.includes('.') ? MIMES[name.split('.').at(-1).toLowerCase()] ?? 'application/octet-stream' : 'application/octet-stream' }
+const PREVIEW_IMAGES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml'])
+/** Ticket #9: a real MIME only for what may open in the browser; anything else stays an attachment download. */
+export function previewMime(file) {
+  const path = typeof file === 'string' ? file : file?.path ?? ''
+  const declared = typeof file === 'string' ? null : file?.mime
+  const mime = declared && declared !== 'application/octet-stream' ? declared : mimeFor(path)
+  return PREVIEW_IMAGES.has(mime) || mime.startsWith('text/') || mime === 'application/json' ? mime : null
+}
 const view = version => ({ ...version })
 export class ProjectFiles {
   constructor(store, driver, { blobs, workspace, uploadedArtifact } = {}) { this.store = store;this.driver = driver;this.blobs = blobs;this.workspace = workspace;this.uploadedArtifact = uploadedArtifact }
