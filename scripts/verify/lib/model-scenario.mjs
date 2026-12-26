@@ -145,7 +145,8 @@ async function readTaskRunner(page) {
   return callPage(page, () => {
     const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
     const pane = Array.from(document.querySelectorAll('.mp4-tabpane')).find(vis);
-    const root = pane ? pane.querySelector('.mp4-task-manage') : null;
+    // TaskRunner's model controls are siblings of TaskManage inside the task pane, not children of its small actions div.
+    const root = pane && pane.querySelector('.mp4-task-manage') ? pane : null;
     if (!root) return { missing: true };
     const norm = (v) => String(v || '').replace(/\s+/g, ' ').trim();
     const grab = (aria) => {
@@ -200,7 +201,8 @@ async function menuTarget(page, kind, wanted) {
     const buttons = Array.from(root.querySelectorAll('button')).filter(vis);
     let el = null;
     if (kind === 'root-model') {
-      el = buttons.find((b) => { const t = norm(b.innerText).toLowerCase(); const a = norm(b.getAttribute('aria-label')).toLowerCase(); return t === '模型' || t === 'model' || a === '模型' || a === 'model'; }) || null;
+      // DSH renders the model cell's label and current model as two inline spans (for example “模型MIRA Stub Think”), with the value carrying data-model-id. Select that cell by its label prefix plus the native value span, not by exact text.
+      el = buttons.find((b) => { const t = norm(b.innerText).toLowerCase(); const a = norm(b.getAttribute('aria-label')).toLowerCase(); return Boolean(b.querySelector('span[data-model-id]')) && (t.startsWith('模型') || t.startsWith('model') || a.startsWith('模型') || a.startsWith('model')); }) || null;
     } else if (kind === 'root-effort') {
       el = buttons.find((b) => { const t = norm(b.innerText).toLowerCase(); const a = norm(b.getAttribute('aria-label')).toLowerCase(); return t.includes('推理等级') || t.includes('effort') || a.includes('推理等级') || a.includes('effort'); }) || null;
     } else if (kind === 'model-radio') {
@@ -404,7 +406,9 @@ export async function runModelSelection(page, options) {
     const TA = thread.id;
     ev.data.taskId = TA;
     ev.data.workerId = worker.id;
-    ev.check('api.taskInheritsMemberModel', JSON.stringify(normSel(thread.modelSelection)) === JSON.stringify(normSel(savedSelection)) && thread.modelSelection.reasoningEffort === 'high', thread.modelSelection, savedSelection);
+    // A new task inherits its assignee instead of copying a selection onto the thread; the worker's real wake and first-step requests below prove the inherited Think/high route took effect.
+    ev.check('api.taskSelectionUnsetInheritsMemberAtRun', thread.modelSelection === null, thread.modelSelection, null);
+    ev.check('api.memberSelectionRemainsThinkHigh', worker.modelSelection && JSON.stringify(normSel(worker.modelSelection)) === JSON.stringify(normSel(savedSelection)) && worker.modelSelection.reasoningEffort === 'high', worker.modelSelection, savedSelection);
     await openTaskDetail(page, TA);
     await waitUntil(async () => { const r = await readTaskRunner(page); return r && !r.missing && r.model && r.model.value === '' ? r : null; }, 15000, 'TaskRunner shows default model before first run');
     const beforeRunner = await readTaskRunner(page);
@@ -513,9 +517,12 @@ export async function runModelSelection(page, options) {
     const events = readEvents(dshHome, projectId);
     const workerTurnEvents = events.filter((e) => String(e.key || '').startsWith('w:' + TA));
     ev.check('task.noWorkerTurnFailure', !workerTurnEvents.some((e) => e.type === 'turn.failed'), workerTurnEvents.filter((e) => e.type === 'turn.failed'), []);
-    const expectedActual = { provider, model: MOD.thinkModel, reasoningEffort: 'high', source: 'session' };
+    // Tasks expose the resolved running route as {provider,model,reasoningEffort} (HTTP taskModel);
+    // members additionally expose the driver's source:'session'. Both must agree with the real run.
+    const expectedRunning = { provider, model: MOD.thinkModel, reasoningEffort: 'high' };
+    const expectedActual = { ...expectedRunning, source: 'session' };
     ev.data.actual = { threadModel: thread.model, memberModel: memberNow && memberNow.model, threadModelSelection: thread.modelSelection, memberModelSelection: memberNow && memberNow.modelSelection };
-    ev.check('actual.taskModelIsResolvedRunningRoute', JSON.stringify(thread.model) === JSON.stringify(expectedActual), thread.model, expectedActual);
+    ev.check('actual.taskModelIsResolvedRunningRoute', JSON.stringify(thread.model) === JSON.stringify(expectedRunning), thread.model, expectedRunning);
     ev.check('actual.memberModelIsResolvedRunningRoute', memberNow && JSON.stringify(memberNow.model) === JSON.stringify(expectedActual), memberNow && memberNow.model, expectedActual);
     ev.check('actual.threadModelSelectionKeepsThinkHigh', JSON.stringify(normSel(thread.modelSelection)) === JSON.stringify({ provider, model: MOD.thinkModel, effort: 'high' }) && thread.modelSelection.reasoningEffort === 'high', thread.modelSelection, savedSelection);
     const modelEvents = events.filter((e) => e.type === 'thread.model' && e.threadId === TA && e.via === 'model-menu');
@@ -527,7 +534,8 @@ export async function runModelSelection(page, options) {
     const actualRunner = await readTaskRunner(page);
     ev.data.ui.taskAfterRun = actualRunner;
     ev.check('taskView.modelValueIsThink', actualRunner.model && actualRunner.model.value === thinkValue, actualRunner.model && actualRunner.model.value, thinkValue);
-    ev.check('taskView.modelTextShowsThinkHigh', actualRunner.model && actualRunner.model.label.includes(MOD.thinkName) && /high/i.test(actualRunner.model.label), actualRunner.model && actualRunner.model.label, thinkName + ' + high');
+    // The model select names the catalog model; effort is its own adjacent select, asserted below. " + "
+    ev.check('taskView.modelTextShowsThink', actualRunner.model && actualRunner.model.label.includes(MOD.thinkName), actualRunner.model && actualRunner.model.label, MOD.thinkName);
     ev.check('taskView.effortValueIsHigh', actualRunner.effort && actualRunner.effort.value === 'high', actualRunner.effort && actualRunner.effort.value, 'high');
     ev.check('taskView.noPaneErrorsAfterRun', actualRunner.errors.length === 0, actualRunner.errors, []);
     const triggerIdle = await readTrigger(page);
@@ -587,7 +595,7 @@ export async function runModelSelection(page, options) {
     ev.check('taskEdit.memberSelectionUnchangedHigh', memberAfterTaskEdit && JSON.stringify(normSel(memberAfterTaskEdit.modelSelection)) === JSON.stringify({ provider, model: MOD.thinkModel, effort: 'high' }), memberAfterTaskEdit && memberAfterTaskEdit.modelSelection, savedSelection);
     const mediumRunner = await readTaskRunner(page);
     ev.data.ui.taskAfterEdit = mediumRunner;
-    ev.check('taskView.mediumShownAfterEdit', mediumRunner.model && mediumRunner.model.value === thinkValue && /medium/i.test(mediumRunner.model.label) && mediumRunner.effort && mediumRunner.effort.value === 'medium', { model: mediumRunner.model, effort: mediumRunner.effort }, { model: thinkValue, effort: 'medium' });
+    ev.check('taskView.mediumShownAfterEdit', mediumRunner.model && mediumRunner.model.value === thinkValue && mediumRunner.model.label.includes(MOD.thinkName) && mediumRunner.effort && mediumRunner.effort.value === 'medium', { model: mediumRunner.model, effort: mediumRunner.effort }, { model: thinkValue, modelText: MOD.thinkName, effort: 'medium' });
     ev.check('taskEdit.noPaneErrors', mediumRunner.errors.length === 0, mediumRunner.errors, []);
     await ev.shot(page, '06-task-edit-think-medium');
 
@@ -605,7 +613,7 @@ export async function runModelSelection(page, options) {
     await waitUntil(async () => { const r = await readTaskRunner(page); return r && !r.missing && r.model && r.model.value === thinkValue && r.effort && r.effort.value === 'medium' ? r : null; }, 20000, 'TaskRunner restored Think/Medium after refresh');
     const runnerReloaded = await readTaskRunner(page);
     ev.data.ui.taskAfterReload = runnerReloaded;
-    ev.check('reload.taskViewRestoresThinkMedium', runnerReloaded.model.value === thinkValue && runnerReloaded.model.label.includes(MOD.thinkName) && /medium/i.test(runnerReloaded.model.label) && runnerReloaded.effort && runnerReloaded.effort.value === 'medium', runnerReloaded.model, { value: thinkValue, labelIncludes: [MOD.thinkName, 'medium'] });
+    ev.check('reload.taskViewRestoresThinkMedium', runnerReloaded.model.value === thinkValue && runnerReloaded.model.label.includes(MOD.thinkName) && runnerReloaded.effort && runnerReloaded.effort.value === 'medium', { model: runnerReloaded.model, effort: runnerReloaded.effort }, { modelValue: thinkValue, modelText: MOD.thinkName, effortValue: 'medium' });
     await ev.shot(page, '07-task-after-reload-think-medium');
 
     await clickTab(page, '项目设置', actions);
