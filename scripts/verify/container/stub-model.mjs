@@ -81,6 +81,9 @@ export const STUB_T16_CALL = {
   directSearch: 'call_mira_stub_t16_direct_search',
   directSource: 'call_mira_stub_t16_direct_source',
 };
+// hub_inbox_read caps one page at 60 unread items and reports the remainder in an exact trailing footer.
+const T16_INBOX_PAGE_LIMIT = 60;
+const T16_INBOX_MAX_PAGES = 20;
 export const BACKGROUND_MARKERS = [
   ['autoMemory', '你在给一位用户的个人助理整理长期记忆'],
   ['autoMemoryTidy', '你在整理一位用户的个人助理的长期记忆'],
@@ -190,6 +193,14 @@ export function t16ScreenshotInboxMessage(inboxText) {
     if (screenshotText && screenshotText[1].includes('MIRA_T16_SHOT_OCR')) return messageId;
   }
   return null;
+}
+// Only the exact final lines emitted by hub-tools.js authorize continuing the probe or ending it.
+function t16InboxFooter(inboxText) {
+  if (typeof inboxText !== 'string') return null;
+  const last = inboxText.split('\n').at(-1);
+  if (last === '未读已全部读完。' || last === '收件箱没有未读条目。') return { more: false, rest: 0 };
+  const more = /^还有 ([1-9]\d*) 条未读，再调用一次。$/.exec(last);
+  return more ? { more: true, rest: Number(more[1]) } : null;
 }
 
 // Prefer the screenshot record and synced observations over ordinary chat messages that happen to contain the marker.
@@ -418,13 +429,34 @@ export function planFor(body, script, options = {}) {
       for (const call of message.tool_calls) calls.push(call?.function?.name ?? call?.name ?? '');
     }
     const results = after.filter((message) => message?.role === 'tool').map(textOf);
-    if (!calls.includes('hub_inbox_read')) {
-      return { mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: { ...prompt, t16: 'wake-inbox-probe' }, chunkDelayMs: 5, toolCallId: STUB_T16_CALL.inbox, tool: { name: 'hub_inbox_read', arguments: JSON.stringify({ limit: 10 }) } };
+    const inboxIndexes = calls.map((name, index) => name === 'hub_inbox_read' ? index : -1).filter((index) => index >= 0);
+    const probeCall = (pageNumber) => ({
+      mode: 'mira_tool_call', tools, lastRole, toolResults,
+      prompt: { ...prompt, t16: 'wake-inbox-probe', t16InboxPage: pageNumber }, chunkDelayMs: 5,
+      // Each page is a new real tool call with its own id; earlier real results stay in messages.
+      toolCallId: pageNumber === 1 ? STUB_T16_CALL.inbox : `${STUB_T16_CALL.inbox}_page_${pageNumber}`,
+      tool: { name: 'hub_inbox_read', arguments: JSON.stringify({ limit: T16_INBOX_PAGE_LIMIT }) },
+    });
+    if (inboxIndexes.length === 0) return probeCall(1);
+    // Paging only follows the real hub_inbox_read results in this open turn. The first page may hold
+    // older unread mail; the screenshot reminder can only come from the latest real rendered page.
+    let messageId = null;
+    let awaitingMore = false;
+    let halted = false;
+    for (const index of inboxIndexes) {
+      const inboxRaw = results[index];
+      const inbox = parseT16ToolResult(inboxRaw);
+      const inboxText = typeof inbox === 'string' ? inbox : String(inboxRaw ?? '');
+      const footer = t16InboxFooter(inboxText);
+      if (footer === null) { halted = true; break; }
+      const found = t16ScreenshotInboxMessage(inboxText);
+      if (found !== null) { messageId = found; break; }
+      if (!footer.more) { halted = true; break; }
+      awaitingMore = true;
     }
-    const inboxRaw = results[calls.indexOf('hub_inbox_read')];
-    const inbox = parseT16ToolResult(inboxRaw);
-    const inboxText = typeof inbox === 'string' ? inbox : String(inboxRaw ?? '');
-    const messageId = t16ScreenshotInboxMessage(inboxText);
+    if (messageId === null && !halted && awaitingMore) {
+      if (inboxIndexes.length < T16_INBOX_MAX_PAGES) return probeCall(inboxIndexes.length + 1);
+    }
     if (messageId !== null) {
       const t16Prompt = { ...prompt, t16: 'shot-conversation', t16Calls: calls };
       const toolCall = (id, name, args) => ({ mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, toolCallId: id, tool: { name, arguments: JSON.stringify(args) } });

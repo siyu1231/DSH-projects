@@ -28,7 +28,11 @@ const searchPayload = (raw) => JSON.stringify({ items: raw });
 // Same escaping as the product's protocol.escapeText and hub.renderHubItem: the real inbox never carries raw angle brackets in a reminder.
 const escapeText = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 const SHOT_CONTEXT = ['他是在电脑上截了一张图来问的：截图时前台是 MIRA_T16_SHOT_APP 记账工具，窗口「MIRA_T16_SHOT_TITLE 十月报销单」。你看不到图，下面是从截图里认出来的文字。', '<screenshot-text>', 'MIRA_T16_SHOT_OCR 十月报销单需在周五前提交到共享目录。', '</screenshot-text>', '系统没找到和它有关的对话。'].join('\n');
-const renderedInbox = (id, text, { context = SHOT_CONTEXT, reminderFor = id } = {}) => `<item seq="51" kind="personal_message" id="${id}" from="用户" trust="principal" nonce="n1">${escapeText(text)}</item>` + (context === null ? '' : `\n<system-reminder for="${reminderFor}" trust="external" nonce="n1">${escapeText(context)}</system-reminder>`);
+const INBOX_DONE = '未读已全部读完。';
+const inboxMore = (count) => `还有 ${count} 条未读，再调用一次。`;
+// hub_inbox_read renders each item, the optional reminder, then one exact footer. Pass footer:null for an item inside a multi-item page.
+const renderedInbox = (id, text, { context = SHOT_CONTEXT, reminderFor = id, footer = INBOX_DONE } = {}) => `<item seq="51" kind="personal_message" id="${id}" from="用户" trust="principal" nonce="n1">${escapeText(text)}</item>` + (context === null ? '' : `\n<system-reminder for="${reminderFor}" trust="external" nonce="n1">${escapeText(context)}</system-reminder>`) + (footer === null ? '' : `\n${footer}`);
+const inboxPage = (items, footer) => [...items, footer].join('\n');
 const SHOT_QUESTION = 'MIRA_T16_SHOT_QUESTION 这张截图里的报销单要在什么时候交？';
 const SEARCH_ITEMS = [
   { ref: 'hub#42', kind: 'shot.matched', title: '截图：MIRA_T16_SHOT_UI_TITLE 报销附件位置', text: 'MIRA_T16_SHOT_UI_OCR 报销单附件放在共享盘的十月目录。' },
@@ -58,7 +62,7 @@ test('T16 woken personal conversation reads the inbox, searches, reads the scree
   assert.equal(inbox.prompt.t16Calls, undefined);
   assert.equal(inbox.toolCallId, STUB_T16_CALL.inbox);
   assert.equal(inbox.tool.name, 'hub_inbox_read');
-  assert.equal(JSON.parse(inbox.tool.arguments).limit, 10);
+  assert.equal(JSON.parse(inbox.tool.arguments).limit, 60);
   messages.push(assistantCall(inbox.toolCallId, inbox.tool.name, JSON.parse(inbox.tool.arguments)), tool(renderedInbox('m_abc123', SHOT_QUESTION)));
 
   const search = step();
@@ -1035,8 +1039,20 @@ test('T16 live stub server arms only on the route call, survives concurrent non-
   let message = probe.choices[0].message;
   assert.equal(message.tool_calls[0].id, STUB_T16_CALL.inbox);
   assert.equal(message.tool_calls[0].function.name, 'hub_inbox_read');
+  assert.deepEqual(JSON.parse(message.tool_calls[0].function.arguments), { limit: 60 });
   assert.equal(stub.t16WakeArmed, true);
-  messages.push(message, tool(renderedInbox('m_abc123', SHOT_QUESTION)));
+  const olderPage = inboxPage([
+    renderedInbox('m_old_a', '帮我看看旧消息', { context: null, footer: null }),
+    renderedInbox('m_old_b', '另一条旧消息', { context: null, footer: null }),
+  ], inboxMore(3));
+  messages.push(message, tool(olderPage));
+  const nextProbe = await post({ messages, tools: hubTools });
+  message = nextProbe.choices[0].message;
+  assert.equal(message.tool_calls[0].function.name, 'hub_inbox_read');
+  assert.notEqual(message.tool_calls[0].id, STUB_T16_CALL.inbox);
+  assert.deepEqual(JSON.parse(message.tool_calls[0].function.arguments), { limit: 60 });
+  assert.equal(stub.t16WakeArmed, true);
+  messages.push(message, tool(renderedInbox('m_abc123', SHOT_QUESTION, { footer: inboxMore(2) })));
   const search = await post({ messages, tools: hubTools });
   message = search.choices[0].message;
   assert.equal(message.tool_calls[0].function.name, 'hub_search');
@@ -1066,10 +1082,170 @@ test('T16 live stub server arms only on the route call, survives concurrent non-
     ['background_json', null, true, true, 'background-preserved'],
     ['background_json', null, true, true, 'background-preserved'],
     ['mira_tool_call', 'wake-inbox-probe', true, true, 'pending-inbox-probe'],
+    ['mira_tool_call', 'wake-inbox-probe', true, true, 'pending-inbox-probe'],
     ['mira_tool_call', 'shot-conversation', true, true, 'confirmed-reminder-flow'],
     ['mira_tool_call', 'shot-conversation', true, true, 'confirmed-reminder-flow'],
     ['mira_tool_call', 'shot-conversation', true, true, 'confirmed-reminder-flow'],
     ['mira_final', 'shot-conversation', true, false, 'shot-reply-complete'],
     ['plain', null, false, false, 'unarmed'],
   ]);
+});
+test('T16 armed wake pages past older unread mail, finds the screenshot reminder on a later real page and still completes the reply flow', () => {
+  const wake = { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="3" said="m_abc123">新动态：用户发来消息。</mira-wake>' };
+  const messages = [system, wake];
+  let state = nextT16WakeState(false, planFor(T16_ROUTE_BODY, null));
+  assert.equal(state.armed, true);
+  const step = () => planFor({ messages: [...messages], tools: hubTools }, null, { t16WakeArmed: state.armed });
+  const oldItems = [
+    renderedInbox('m_old_a', '帮我看看旧消息', { context: null, footer: null }),
+    renderedInbox('m_old_b', '另一条旧消息', { context: null, footer: null }),
+  ];
+  const firstPage = inboxPage(oldItems, inboxMore(385));
+  assert.equal(t16ScreenshotInboxMessage(firstPage), null, 'old unread mail is not a screenshot request');
+  const first = step();
+  assert.equal(first.mode, 'mira_tool_call');
+  assert.equal(first.toolCallId, STUB_T16_CALL.inbox);
+  assert.equal(first.tool.name, 'hub_inbox_read');
+  assert.deepEqual(JSON.parse(first.tool.arguments), { limit: 60 });
+  assert.equal(first.prompt.t16, 'wake-inbox-probe');
+  state = nextT16WakeState(state.armed, first);
+  assert.deepEqual(state, { armed: true, changed: false, reason: 'pending-inbox-probe' });
+  messages.push(assistantCall(first.toolCallId, first.tool.name, JSON.parse(first.tool.arguments)), tool(firstPage));
+  const second = step();
+  assert.equal(second.mode, 'mira_tool_call');
+  assert.equal(second.prompt.t16, 'wake-inbox-probe');
+  assert.equal(second.tool.name, 'hub_inbox_read');
+  assert.notEqual(second.toolCallId, first.toolCallId);
+  assert.deepEqual(JSON.parse(second.tool.arguments), { limit: 60 });
+  state = nextT16WakeState(state.armed, second);
+  assert.deepEqual(state, { armed: true, changed: false, reason: 'pending-inbox-probe' });
+  const realSecondPage = inboxPage([
+    renderedInbox('m_unrelated', '另一条普通消息', { context: null, footer: null }),
+    renderedInbox('m_abc123', SHOT_QUESTION, { footer: null }),
+  ], inboxMore(42));
+  assert.equal(t16ScreenshotInboxMessage(realSecondPage), 'm_abc123', 'only the reminder attached to the mock question identifies its message');
+  messages.push(assistantCall(second.toolCallId, second.tool.name, JSON.parse(second.tool.arguments)), tool(realSecondPage));
+  const search = step();
+  assert.equal(search.mode, 'mira_tool_call');
+  assert.equal(search.prompt.t16, 'shot-conversation');
+  assert.deepEqual(search.prompt.t16Calls, ['hub_inbox_read', 'hub_inbox_read']);
+  assert.equal(search.tool.name, 'hub_search');
+  state = nextT16WakeState(state.armed, search);
+  assert.deepEqual(state, { armed: true, changed: false, reason: 'confirmed-reminder-flow' });
+  messages.push(assistantCall(search.toolCallId, search.tool.name, JSON.parse(search.tool.arguments)), tool(searchPayload(SEARCH_ITEMS)));
+  const source = step();
+  assert.equal(source.prompt.t16, 'shot-conversation');
+  assert.equal(source.tool.name, 'hub_source');
+  state = nextT16WakeState(state.armed, source);
+  assert.equal(state.armed, true);
+  messages.push(assistantCall(source.toolCallId, source.tool.name, JSON.parse(source.tool.arguments)), tool(JSON.stringify(SEARCH_ITEMS[0])));
+  const reply = step();
+  assert.equal(reply.prompt.t16, 'shot-conversation');
+  assert.equal(reply.tool.name, 'hub_reply');
+  const replyArgs = JSON.parse(reply.tool.arguments);
+  assert.equal(replyArgs.reply_to, 'm_abc123');
+  assert.ok(replyArgs.text.startsWith(STUB_T16_SHOT_REPLY_OK));
+  state = nextT16WakeState(state.armed, reply);
+  assert.equal(state.armed, true);
+  messages.push(assistantCall(reply.toolCallId, reply.tool.name, replyArgs), tool(JSON.stringify({ ok: true, messageId: 'm_reply_1' })));
+  const final = step();
+  assert.equal(final.mode, 'mira_final');
+  assert.equal(final.text, STUB_T16_REPLY_SENT);
+  state = nextT16WakeState(state.armed, final);
+  assert.deepEqual(state, { armed: false, changed: true, reason: 'shot-reply-complete' });
+});
+
+test('T16 paged probe that reaches the exact terminal footer without a marker falls back to the ordinary stub, emits no T16 output and disarms', () => {
+  const messages = [system, T16_GENERIC_WAKE];
+  let state = nextT16WakeState(false, planFor(T16_ROUTE_BODY, null));
+  const step = () => planFor({ messages: [...messages], tools: hubTools }, null, { t16WakeArmed: state.armed });
+  const first = step();
+  assert.equal(first.prompt.t16, 'wake-inbox-probe');
+  assert.deepEqual(JSON.parse(first.tool.arguments), { limit: 60 });
+  state = nextT16WakeState(state.armed, first);
+  assert.equal(state.armed, true);
+  assert.equal(state.reason, 'pending-inbox-probe');
+  messages.push(assistantCall(first.toolCallId, first.tool.name, JSON.parse(first.tool.arguments)), tool(inboxPage([renderedInbox('m_other', '帮我看看旧消息', { context: null, footer: null })], inboxMore(1))));
+  const second = step();
+  assert.equal(second.mode, 'mira_tool_call');
+  assert.equal(second.prompt.t16, 'wake-inbox-probe');
+  assert.equal(second.tool.name, 'hub_inbox_read');
+  assert.notEqual(second.toolCallId, first.toolCallId);
+  assert.deepEqual(JSON.parse(second.tool.arguments), { limit: 60 });
+  state = nextT16WakeState(state.armed, second);
+  assert.equal(state.armed, true);
+  messages.push(assistantCall(second.toolCallId, second.tool.name, JSON.parse(second.tool.arguments)), tool(inboxPage([renderedInbox('m_other_2', '另一条普通消息', { context: null, footer: null })], INBOX_DONE)));
+  const fallback = step();
+  assert.equal(fallback.mode, 'plain');
+  assert.equal(fallback.text, STUB_REPLY);
+  assert.equal(fallback.tool, undefined);
+  assert.equal(fallback.prompt.t16, undefined);
+  assert.equal(fallback.prompt.t16Calls, undefined);
+  assert.equal(fallback.prompt.t16WakeOutcome, 'no-screenshot-reminder');
+  assert.equal(JSON.stringify(fallback).includes('MIRA_T16'), false);
+  state = nextT16WakeState(state.armed, fallback);
+  assert.deepEqual(state, { armed: false, changed: true, reason: 'wake-without-screenshot-marker' });
+  const later = planFor({ messages: [...messages, { role: 'user', content: '今天辛苦了，随便聊聊。' }], tools: hubTools }, null, { t16WakeArmed: state.armed });
+  assert.equal(later.mode, 'plain');
+  assert.equal(later.text, STUB_REPLY);
+  assert.equal(later.tool, undefined);
+  assert.equal(later.prompt.t16, undefined);
+});
+
+test('T16 malformed, truncated or unexpected inbox pages disarm instead of requesting another page or accepting a screenshot reminder', () => {
+  const wake = T16_GENERIC_WAKE;
+  const probe = planFor({ messages: [system, wake], tools: hubTools }, null, { t16WakeArmed: true });
+  assert.equal(probe.mode, 'mira_tool_call');
+  assert.equal(probe.prompt.t16, 'wake-inbox-probe');
+  const oldItem = renderedInbox('m_old', '帮我看看旧消息', { context: null, footer: null });
+  const cases = [
+    ['truncated more footer', `${oldItem}\n还有 3 条未读`, false],
+    ['truncated terminal footer', `${oldItem}\n未读已全部读`, false],
+    ['unexpected more wording', `${oldItem}\n还有三条未读，再调用一次。`, false],
+    ['zero remaining is not product output', `${oldItem}\n${inboxMore(0)}`, false],
+    ['old empty inbox wording is not the current footer', '没有未读消息。', false],
+    ['reminder with truncated terminal footer', renderedInbox('m_abc123', SHOT_QUESTION, { footer: '未读已全部读' }), true],
+    ['reminder with unexpected footer', renderedInbox('m_abc123', SHOT_QUESTION, { footer: '未读已全部读完' }), true],
+  ];
+  for (const [name, inbox, carriesMockMarker] of cases) {
+    const messages = [system, wake, assistantCall(probe.toolCallId, probe.tool.name, JSON.parse(probe.tool.arguments)), tool(inbox)];
+    const fallback = planFor({ messages, tools: hubTools }, null, { t16WakeArmed: true });
+    assert.equal(fallback.mode, 'plain', name);
+    assert.equal(fallback.text, STUB_REPLY, name);
+    assert.equal(fallback.tool, undefined, name);
+    assert.equal(fallback.prompt.t16, undefined, name);
+    assert.equal(fallback.prompt.t16Calls, undefined, name);
+    assert.equal(fallback.prompt.t16WakeOutcome, 'no-screenshot-reminder', name);
+    if (!carriesMockMarker) assert.equal(JSON.stringify(fallback).includes('MIRA_T16'), false, name);
+    assert.deepEqual(nextT16WakeState(true, fallback), { armed: false, changed: true, reason: 'wake-without-screenshot-marker' }, name);
+  }
+});
+
+test('T16 inbox pagination is bounded: after the page cap a still-unfinished inbox falls back and disarms, never requesting another page', () => {
+  const messages = [system, T16_GENERIC_WAKE];
+  let state = nextT16WakeState(false, planFor(T16_ROUTE_BODY, null));
+  assert.equal(state.armed, true);
+  const ids = new Set();
+  for (let page = 1; page <= 20; page++) {
+    const next = planFor({ messages: [...messages], tools: hubTools }, null, { t16WakeArmed: state.armed });
+    assert.equal(next.mode, 'mira_tool_call', `page ${page}`);
+    assert.equal(next.prompt.t16, 'wake-inbox-probe', `page ${page}`);
+    assert.equal(next.tool.name, 'hub_inbox_read', `page ${page}`);
+    assert.deepEqual(JSON.parse(next.tool.arguments), { limit: 60 }, `page ${page}`);
+    assert.equal(ids.has(next.toolCallId), false, `page ${page} uses a distinct tool call id`);
+    ids.add(next.toolCallId);
+    if (page === 1) assert.equal(next.toolCallId, STUB_T16_CALL.inbox);
+    state = nextT16WakeState(state.armed, next);
+    assert.deepEqual(state, { armed: true, changed: false, reason: 'pending-inbox-probe' }, `page ${page}`);
+    messages.push(assistantCall(next.toolCallId, next.tool.name, JSON.parse(next.tool.arguments)), tool(inboxPage([renderedInbox(`m_old_${page}`, '普通旧消息', { context: null, footer: null })], inboxMore(1000 - page))));
+  }
+  assert.equal(ids.size, 20);
+  const stopped = planFor({ messages, tools: hubTools }, null, { t16WakeArmed: state.armed });
+  assert.equal(stopped.mode, 'plain');
+  assert.equal(stopped.text, STUB_REPLY);
+  assert.equal(stopped.tool, undefined);
+  assert.equal(stopped.prompt.t16, undefined);
+  assert.equal(stopped.prompt.t16WakeOutcome, 'no-screenshot-reminder');
+  assert.equal(JSON.stringify(stopped).includes('MIRA_T16'), false);
+  assert.deepEqual(nextT16WakeState(state.armed, stopped), { armed: false, changed: true, reason: 'wake-without-screenshot-marker' });
 });
