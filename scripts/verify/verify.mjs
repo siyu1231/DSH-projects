@@ -522,6 +522,7 @@ async function main() {
       const blocks = [
         ['default model uses stub provider', /- id: agent-default-model\n(?:.*\n){0,8}?\s+provider: mira-stub\n\s+model: mira-stub-model\n/],
         ['stub provider configured', /- id: llm-pi-ai\n(?:.*\n){0,16}?\s+mira-stub:\n\s+displayName: MIRA Local Deterministic Stub\n\s+apiKeyEnv: MIRA_STUB_API_KEY\n\s+api: openai-completions\n\s+baseURL: http:\/\/127\.0\.0\.1:4010\/v1\n\s+models:\n\s+- id: mira-stub-model\n/],
+        ['stub model accepts text and image input', /mira-stub:\n(?:.*\n){0,16}?\s+- id: mira-stub-model\n\s+name: MIRA Stub Model\n\s+input:\n\s+- text\n\s+- image\n/],
         ['telemetry disabled', /- id: session-telemetry-otel\n(?:.*\n){0,8}?\s+mode: DISABLED\n/],
       ];
       const checks = {};
@@ -532,7 +533,7 @@ async function main() {
       }
       if (problems.length > 0) throw new LaneError('config-dump', `composed config dump is missing: ${problems.join(', ')} (see evidence/dsh-config-dump.txt)`);
       record.evidence.configDump = { file: 'evidence/dsh-config-dump.txt', patchedBy: 'config/verify.patch.yml', checks };
-      log('composed config dump confirmed: agent-default-model -> mira-stub/mira-stub-model, llm-pi-ai stub provider, telemetry DISABLED');
+      log('composed config dump confirmed: agent-default-model -> mira-stub/mira-stub-model, llm-pi-ai stub provider (text+image input), telemetry DISABLED');
     });
 
     await step('model-stub-probe', async () => {
