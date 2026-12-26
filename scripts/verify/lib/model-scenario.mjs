@@ -544,6 +544,8 @@ export async function runModelSelection(page, options) {
     await ev.shot(page, '04-task-actual-think-high');
 
     // ---------- 5. settings view: avatar + model tag agree with the actual run ----------
+    // The native task conversation has only its task-detail dock tab. Project settings live in the project conversation, so re-enter it through the real project list before opening settings.
+    await enterProjectTasks(page, actions, MOD.projectName);
     await clickTab(page, '项目设置', actions);
     await waitPane(page, 'form.mp-project-settings', 20000, '项目设置 form for consistency check');
     await expandWorkersFold(page, modelAria);
@@ -616,6 +618,8 @@ export async function runModelSelection(page, options) {
     ev.check('reload.taskViewRestoresThinkMedium', runnerReloaded.model.value === thinkValue && runnerReloaded.model.label.includes(MOD.thinkName) && runnerReloaded.effort && runnerReloaded.effort.value === 'medium', { model: runnerReloaded.model, effort: runnerReloaded.effort }, { modelValue: thinkValue, modelText: MOD.thinkName, effortValue: 'medium' });
     await ev.shot(page, '07-task-after-reload-think-medium');
 
+    // Reloading restored the native task conversation; return to the project conversation again before reading its settings.
+    await enterProjectTasks(page, actions, MOD.projectName);
     await clickTab(page, '项目设置', actions);
     await waitPane(page, 'form.mp-project-settings', 20000, '项目设置 form after browser refresh');
     await expandWorkersFold(page, modelAria);
