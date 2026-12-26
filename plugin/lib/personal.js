@@ -6,7 +6,7 @@ import { HUB_ID } from './hub.js'
 import { MIRA, STARTER_MEMBERS } from './store.js'
 import { STATE_LABEL } from './protocol.js'
 import { PersonalSearchIndex, searchText } from './personal-search-index.js'
-import { findAssistant, modelLabel, pickModel } from './members.js'
+import { findAssistant, modelLabel, pickModel, sameSelection } from './members.js'
 import { landingNote } from './worktrees.js'
 import { feishuConversations, own as ownWords, speakerOf } from './followups.js'
 
@@ -447,7 +447,7 @@ export class PersonalMira {
     const selection = pickModel(catalog, { provider, model, reasoningEffort })
     const label = modelLabel(catalog, selection) + (selection?.reasoningEffort ? `（推理强度 ${selection.reasoningEffort}）` : ''), who = projectId ? `「${project.name}」的${member.name}` : '个人助理（你自己）'
     const current = member.modelSelection ?? null
-    if (current?.provider === selection?.provider && current?.model === selection?.model && (current?.reasoningEffort ?? null) === (selection?.reasoningEffort ?? null)) return { ok: true, unchanged: true, text: `${who}已经配置为 ${label}` }
+    if (sameSelection(current, selection)) return { ok: true, unchanged: true, text: `${who}已经配置为 ${label}` }
     ;(projectId ? this.projects : this.hubStore).append(project.id, { type: 'member.model', memberId: member.id, modelSelection: selection,
       by: messageId !== undefined ? { kind: 'assistant', id: MIRA } : { kind: 'human', id: 'owner' }, ...(messageId !== undefined ? { sourceMessageId: messageId } : {}) })
     ;(projectId ? this.projectActions.driver : this.driver).syncModel?.(project.id, member.id)

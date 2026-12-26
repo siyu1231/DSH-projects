@@ -21,6 +21,17 @@ const waitFor = async (predicate, ms = 4000) => {
   assert.fail('condition not reached in ' + ms + ' ms')
 }
 
+function manualTimers() {
+  const pending = []
+  let id = 0
+  return {
+    pending,
+    setTimeout(fn, ms) { const timer = { id: ++id, fn, ms }; pending.push(timer); return timer },
+    clearTimeout(timer) { const index = pending.indexOf(timer); if (index >= 0) pending.splice(index, 1) },
+    run() { assert.equal(pending.length, 1, 'exactly one poll is scheduled'); pending.shift().fn() },
+  }
+}
+
 async function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'mira-gitlab-sync-')); t.after(() => rmSync(dir, { recursive: true, force: true }))
   const repo = join(dir, 'repo'), remote = join(dir, 'remote.git'); mkdirSync(repo); mkdirSync(remote)
@@ -43,7 +54,7 @@ async function setup(t) {
     const path = decodeURIComponent(url.pathname)
     requests.push({ method: req.method, path, url: req.url, body })
     if (model.offline) { req.socket.destroy(); return }
-    const send = (data, code = 200) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(data)) }
+    const send = (data, code = 200, headers = {}) => { res.writeHead(code, { 'content-type': 'application/json', ...headers }); res.end(JSON.stringify(data)) }
     if (req.headers['private-token'] !== 'unit-test-token') return send({ message: 'unauthorized' }, 401)
     if (model.fail) return send({ message: 'temporarily unavailable' }, 503)
     if (req.method === 'GET' && path.endsWith('/projects/group/repo')) return send({ http_url_to_repo: remote })
@@ -51,7 +62,12 @@ async function setup(t) {
     if (match) {
       const key = (match[1] === 'issues' ? 'issue:' : 'merge_request:') + match[2]
       const list = model.notes.get(key) ?? []; model.notes.set(key, list)
-      if (req.method === 'GET') return send(list)
+      if (req.method === 'GET') {
+        const perPage = Number(url.searchParams.get('per_page')) || 100
+        const page = Math.max(1, Number(url.searchParams.get('page')) || 1)
+        const next = page * perPage < list.length ? String(page + 1) : ''
+        return send(list.slice((page - 1) * perPage, page * perPage), 200, { 'x-next-page': next })
+      }
       if (req.method === 'POST') {
         const note = { id: model.nextNote++, body: body.body, system: false, author: { name: 'Mock Reviewer', username: 'reviewer' }, created_at: '2026-12-26T00:10:00Z' }
         list.push(note); return send(note, 201)
@@ -235,4 +251,126 @@ test('owner HTTP actions support linking, commenting and retrying sync', async t
   env.model.fail = false
   result = await post({ op: 'syncGitlab', projectId: env.project.id, threadId: env.thread.id })
   assert.equal(result.status, 200); assert.equal(env.thread.gitlab.sync, null)
+})
+
+test('linking an Issue reads every notes page as baseline and sync picks up new notes on later pages once', async t => {
+  const env = await setup(t)
+  const seeded = Array.from({ length: 230 }, (_, i) => ({
+    id: i + 1, body: i + 1 === 150 ? '' : `OLD_NOTE_${i + 1}`, system: i + 1 === 50,
+    author: { name: 'Old Reviewer', username: 'old' }, created_at: '2026-12-26T00:00:00Z',
+  }))
+  env.model.notes.set('issue:5', seeded)
+  const linked = await env.workflow.linkIssue(env.project.id, env.thread.id, '#5')
+  assert.equal(linked.ok, true)
+  assert.equal(env.thread.gitlab.notes['issue:5'], 230, 'baseline cursor is the last id across all pages')
+  assert.equal(env.project.events.filter(e => e.type === 'gitlab.note.received').length, 0, 'old notes on later pages are not delivered')
+  const pages = () => env.requests.filter(r => r.method === 'GET' && r.path.endsWith('/issues/5/notes'))
+    .map(r => new URL(r.url, 'http://localhost').searchParams.get('page'))
+  assert.deepEqual(pages(), ['1', '2', '3'])
+  env.model.nextNote = 231
+  const before = env.project.events.length
+  assert.equal(env.addNote('issue:5', { body: 'LATE_REAL_231' }).id, 231)
+  assert.equal(env.addNote('issue:5', { body: 'LATE_SYSTEM_232', system: true }).id, 232)
+  assert.equal(env.addNote('issue:5', { body: '   ' }).id, 233)
+  assert.equal(env.addNote('issue:5', { body: 'LATE_REAL_234' }).id, 234)
+  assert.equal(env.addNote('issue:5', { body: 'LATE_SYSTEM_235', system: true }).id, 235)
+  await env.workflow.syncNow(env.project.id, env.thread.id)
+  const received = env.project.events.slice(before).filter(e => e.type === 'gitlab.note.received')
+  assert.deepEqual(received.map(e => [e.note.id, e.note.body]), [[231, 'LATE_REAL_231'], [234, 'LATE_REAL_234']])
+  assert.equal(env.thread.gitlab.notes['issue:5'], 234)
+  assert.deepEqual(pages().slice(3), ['1', '2', '3'], 'sync re-reads the notes from the first page')
+  const settled = env.project.events.length
+  await env.workflow.syncNow(env.project.id, env.thread.id)
+  assert.equal(env.project.events.length, settled, 'a second sync neither replays nor re-logs notes')
+  env.addNote('issue:5', { body: 'LATE_REAL_236' })
+  await env.workflow.syncNow(env.project.id, env.thread.id)
+  assert.deepEqual(env.project.events.slice(settled).filter(e => e.type === 'gitlab.note.received').map(e => e.note.body), ['LATE_REAL_236'])
+})
+
+test('MR sync reads every notes page, skips system and empty notes, and advances the cursor past all pages', async t => {
+  const env = await setup(t)
+  await env.workflow.publish(env.project.id, env.thread.id)
+  await env.workflow.syncNow(env.project.id, env.thread.id)
+  env.model.notes.set('merge_request:1', Array.from({ length: 150 }, (_, i) => ({
+    id: i + 1, body: i + 1 === 121 ? '' : `MR_NOTE_${i + 1}`, system: i + 1 === 120,
+    author: { name: 'MR Reviewer', username: 'mr' }, created_at: '2026-12-26T00:30:00Z',
+  })))
+  env.model.nextNote = 151
+  const before = env.project.events.length
+  await env.workflow.syncNow(env.project.id, env.thread.id)
+  const received = env.project.events.slice(before).filter(e => e.type === 'gitlab.note.received')
+  assert.equal(received.length, 148)
+  assert.equal(received[0].note.body, 'MR_NOTE_1'); assert.equal(received.at(-1).note.body, 'MR_NOTE_150')
+  assert.deepEqual(received.map(e => e.note.id), [...Array.from({ length: 119 }, (_, i) => i + 1), ...Array.from({ length: 29 }, (_, i) => i + 122)])
+  assert.equal(env.thread.gitlab.notes['merge_request:1'], 150)
+  const pages = env.requests.filter(r => r.method === 'GET' && r.path.endsWith('/merge_requests/1/notes'))
+    .map(r => new URL(r.url, 'http://localhost').searchParams.get('page'))
+  assert.ok(pages.includes('1') && pages.includes('2'), 'both notes pages were requested')
+  env.addNote('merge_request:1', { body: 'MR_LATE_151' })
+  const settled = env.project.events.length
+  await env.workflow.syncNow(env.project.id, env.thread.id)
+  assert.deepEqual(env.project.events.slice(settled).filter(e => e.type === 'gitlab.note.received').map(e => e.note.body), ['MR_LATE_151'])
+  const count = env.project.events.length
+  await env.workflow.syncNow(env.project.id, env.thread.id)
+  assert.equal(env.project.events.length, count, 'unchanged MR notes produce no duplicate updates')
+})
+
+test('repeated sync failures keep one failure event per outage and update the visible error', async t => {
+  const env = await setup(t); await env.workflow.linkIssue(env.project.id, env.thread.id, '5')
+  env.model.fail = true
+  for (let i = 0; i < 5; i++) await assert.rejects(env.workflow.syncNow(env.project.id, env.thread.id), /GitLab HTTP 503/)
+  assert.equal(env.project.events.filter(e => e.type === 'gitlab.sync.failed').length, 1, 'identical failures are coalesced')
+  assert.match(env.thread.gitlab.sync.error, /503/)
+  assert.match(renderCard(env.project, env.thread), /<sync_error>.*503.*<\/sync_error>/, 'the failure stays visible')
+  env.model.fail = false; env.model.offline = true
+  await assert.rejects(env.workflow.syncNow(env.project.id, env.thread.id), /GitLab 不可达/)
+  assert.match(env.thread.gitlab.sync.error, /GitLab 不可达/, 'a different error replaces the visible message')
+  assert.equal(env.project.events.filter(e => e.type === 'gitlab.sync.failed').length, 2)
+  for (let i = 0; i < 3; i++) await assert.rejects(env.workflow.syncNow(env.project.id, env.thread.id), /GitLab 不可达/)
+  assert.equal(env.project.events.filter(e => e.type === 'gitlab.sync.failed').length, 2)
+  env.model.offline = false
+  await env.workflow.syncNow(env.project.id, env.thread.id)
+  assert.equal(env.thread.gitlab.sync, null)
+  assert.equal(env.project.events.filter(e => e.type === 'gitlab.synced').length, 1)
+  await env.workflow.syncNow(env.project.id, env.thread.id)
+  assert.equal(env.project.events.filter(e => e.type === 'gitlab.synced').length, 1, 'staying healthy logs no extra recovery')
+  env.model.fail = true
+  await assert.rejects(env.workflow.syncNow(env.project.id, env.thread.id), /GitLab HTTP 503/)
+  assert.equal(env.project.events.filter(e => e.type === 'gitlab.sync.failed').length, 3, 'a fresh outage after recovery is logged')
+  assert.equal(env.project.events.at(-1).type, 'gitlab.sync.failed')
+})
+
+test('background polling backs off on failures, bounds requests, and recovers automatically', async t => {
+  const env = await setup(t); await env.workflow.linkIssue(env.project.id, env.thread.id, '5')
+  const timers = manualTimers()
+  env.workflow.timers = timers
+  env.workflow.pollIntervalMs = 50
+  env.model.fail = true
+  const stop = env.workflow.start(); t.after(stop)
+  const polls = async () => { timers.run(); await waitFor(() => !env.workflow.polling && timers.pending.length === 1) }
+  assert.equal(timers.pending.length, 1); assert.equal(timers.pending[0].ms, 50)
+  const delays = []
+  const requestsBefore = env.requests.length
+  for (let i = 0; i < 5; i++) { await polls(); delays.push(timers.pending[0].ms) }
+  assert.deepEqual(delays, [100, 200, 400, 800, 800], 'retry delay doubles after each failed round and caps')
+  assert.equal(env.requests.length - requestsBefore, 5, 'one request round per scheduled attempt while offline')
+  assert.equal(env.project.events.filter(e => e.type === 'gitlab.sync.failed').length, 1, 'five failed polls log one failure')
+  const beforeManual = env.requests.length
+  await assert.rejects(env.workflow.syncNow(env.project.id, env.thread.id), /GitLab HTTP 503/)
+  assert.equal(env.requests.length, beforeManual + 1, 'manual retry still reaches GitLab immediately inside a backoff window')
+  env.model.fail = false; env.model.issues.get(5).state = 'closed'
+  const manual = await env.workflow.syncNow(env.project.id, env.thread.id)
+  assert.equal(manual.ok, true); assert.equal(env.thread.gitlab.sync, null); assert.equal(env.thread.gitlab.issue.state, 'closed')
+  await polls()
+  assert.equal(timers.pending[0].ms, 50, 'a successful round restores the base interval')
+  assert.equal(env.thread.gitlab.sync, null); assert.equal(env.thread.gitlab.issue.state, 'closed')
+  env.model.fail = true; env.model.issues.get(5).state = 'opened'
+  await polls(); await polls()
+  assert.equal(timers.pending[0].ms, 200)
+  env.model.fail = false; env.model.issues.get(5).state = 'closed'
+  const recovered = env.project.events.filter(e => e.type === 'gitlab.synced').length
+  await polls()
+  assert.equal(env.thread.gitlab.sync, null); assert.equal(env.thread.gitlab.issue.state, 'closed')
+  assert.equal(env.project.events.filter(e => e.type === 'gitlab.synced').length, recovered + 1)
+  assert.equal(timers.pending[0].ms, 50)
 })

@@ -22,6 +22,7 @@ import { ThreadWorkspaces } from './worktrees.js'
 import { RETURN_NOTICE } from './external-runtime.js'
 import { defaultFolder, folderName } from './folders.js'
 import { cutNotice, placeOf } from './computers.js'
+import { sameSelection, selectionOf } from './members.js'
 
 const DEBOUNCE_MS = 250
 /** A change of executor goes out after a moment, so the model or computer picked right after it counts from the first round. */
@@ -270,18 +271,17 @@ export class Driver {
     const binding = this.store.bySession(sessionId)
     const project = binding === undefined ? undefined : this.store.get(binding.projectId)
     if (project === undefined) return false
-    const selection = { provider: pick.provider, model: pick.model, ...(typeof pick.reasoningEffort === 'string' && pick.reasoningEffort ? { reasoningEffort: pick.reasoningEffort } : {}) }
-    const same = current => current?.provider === selection.provider && current?.model === selection.model && (current?.reasoningEffort ?? null) === (selection.reasoningEffort ?? null)
+    const selection = selectionOf(pick)
     const by = { kind: 'human', id: 'owner' }
     if (binding.key.startsWith('w:')) {
       const thread = project.threads.get(binding.key.slice(2))
-      if (thread === undefined || same(thread.modelSelection)) return false
+      if (thread === undefined || sameSelection(thread.modelSelection, selection)) return false
       this.store.append(project.id, { type: 'thread.model', threadId: thread.id, modelSelection: selection, by, via: 'model-menu' })
       return true
     }
     const memberId = this.assigneeOf(project, binding.key)
     const member = project.members.find(m => m.id === memberId)
-    if (member === undefined || same(member.modelSelection)) return false
+    if (member === undefined || sameSelection(member.modelSelection, selection)) return false
     this.store.append(project.id, { type: 'member.model', memberId, modelSelection: selection, by, via: 'model-menu' })
     return true
   }
@@ -297,9 +297,9 @@ export class Driver {
     this.watched.add(agent)
     const note = (route) => {
       if (route && typeof route.model === 'string' && route.model !== '') {
-        const next = { provider: typeof route.provider === 'string' ? route.provider : null, model: route.model, ...(typeof route.reasoningEffort === 'string' && route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}) }
+        const next = selectionOf(route)
         const prev = this.models.get(agent.id)
-        if (prev?.model === next.model && prev?.provider === next.provider && (prev?.reasoningEffort ?? null) === (next.reasoningEffort ?? null)) return
+        if (sameSelection(prev, next)) return
         this.models.set(agent.id, next)
         this.store.touch()
       }
@@ -332,7 +332,7 @@ export class Driver {
     try {
       const current = sessionId ? this.ctx.agents?.get?.(sessionId)?.model?.current?.() : undefined
       if (current && typeof current.model === 'string' && current.model !== '') {
-        return { provider: typeof current.provider === 'string' ? current.provider : null, model: current.model, ...(typeof current.reasoningEffort === 'string' && current.reasoningEffort ? { reasoningEffort: current.reasoningEffort } : {}), source: 'session' }
+        return { ...selectionOf(current), source: 'session' }
       }
     } catch { /* not available on this profile */ }
     return this.defaultModel()
@@ -342,7 +342,7 @@ export class Driver {
     try {
       const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
       if (selection && typeof selection.model === 'string' && selection.model !== '') {
-        return { provider: selection.provider ?? null, model: selection.model, ...(typeof selection.reasoningEffort === 'string' && selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}), source: 'default' }
+        return { ...selectionOf(selection), source: 'default' }
       }
     } catch { /* not available on this profile */ }
     return null
@@ -359,7 +359,7 @@ export class Driver {
     const now = this.store.projects.get(projectId)
     const own = key.startsWith('w:') ? now?.threads.get(key.slice(2))?.modelSelection : undefined
     const configured = own ?? now?.members.find(m => m.id === this.assigneeOf(now, key))?.modelSelection
-    return configured ? { provider: configured.provider, model: configured.model, ...(typeof configured.reasoningEffort === 'string' && configured.reasoningEffort ? { reasoningEffort: configured.reasoningEffort } : {}) } : undefined
+    return configured ? selectionOf(configured) : undefined
   }
 
   /**
@@ -375,7 +375,7 @@ export class Driver {
       const agent = this.ctx.agents?.get?.(binding.sessionId)
       const fallback = this.defaultModel()
       const desired = this.configuredSelection(projectId, bindingKey)
-        ?? (fallback ? { provider: fallback.provider, model: fallback.model, ...(fallback.reasoningEffort ? { reasoningEffort: fallback.reasoningEffort } : {}) } : undefined)
+        ?? (fallback ? selectionOf(fallback) : undefined)
       if (agent !== undefined && desired) {
         try { agent.model?.select?.(desired) } catch (error) { this.ctx.logger.warn(`mira-projects: could not switch the model of ${agent.id}`, error) }
       }
@@ -668,6 +668,11 @@ export class Driver {
     slot.running = true
     if (slot.reason !== 'retry') slot.failures = 0
     let before
+    const retryWake = (reason, restore = true) => {
+      if (restore) slot.wokenThrough = before
+      slot.again = true
+      slot.reason = reason
+    }
     this.store.touch()
     try {
       for (let round = 0; round < MAX_ROUNDS && !this.stopped; round++) {
@@ -774,9 +779,7 @@ export class Driver {
             // again a bounded number of times; after that it stays unread for the next schedule.
             slot.failures = (slot.failures ?? 0) + 1
             if (slot.failures <= MAX_WAKE_RETRIES) {
-              slot.wokenThrough = before
-              slot.again = true
-              slot.reason = 'retry'
+              retryWake('retry')
               continue
             }
             break
@@ -785,7 +788,7 @@ export class Driver {
           // Its computer went away in the middle: what it was asked stays unread and is taken up again when that one is back.
           if (turn.away && (slot.lost = (slot.lost ?? 0) + 1) <= 5) {
             this.store.append(projectId, { type: 'turn.cut', key, error: turn.away })
-            slot.wokenThrough = before;slot.again = true;slot.reason = 'computer'
+            retryWake('computer')
             break
           }
           slot.lost = 0
@@ -814,9 +817,9 @@ export class Driver {
       try {
         this.store.append(projectId, { type: cut ? 'turn.cut' : 'turn.failed', key, error: String(error?.message ?? error) })
       } catch { /* the project may be gone */ }
-      if (cut) { slot.undo?.(); slot.again = true; slot.reason = 'computer' }
+      if (cut) { slot.undo?.(); retryWake('computer', false) }
       // Ticket #8: any other delivery failure is retried with the same batch, bounded like a failed turn.
-      else if (before !== undefined && (slot.failures = (slot.failures ?? 0) + 1) <= MAX_WAKE_RETRIES) { slot.wokenThrough = before; slot.again = true; slot.reason = 'retry' }
+      else if (before !== undefined && (slot.failures = (slot.failures ?? 0) + 1) <= MAX_WAKE_RETRIES) retryWake('retry')
     } finally {
       slot.running = false
       this.store.touch()

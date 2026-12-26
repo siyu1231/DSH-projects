@@ -5,6 +5,7 @@
  */
 
 import { COORDINATOR, MIRA, PERSONAL_NAME, STARTER_MEMBERS, workerKey } from './store.js'
+import { selectionOf } from './members.js'
 import { STATE_LABEL } from './protocol.js'
 import { homedir } from 'node:os'
 import { dockHtml } from './dock.js'
@@ -99,7 +100,7 @@ function taskModel(driver, project, thread) {
   const session = project.sessions.get(workerKey(thread.id))
   if (session === undefined || (session.runtime ?? 'dsh') !== 'dsh') return null
   const seen = driver.modelOf?.(session.sessionId)
-  return seen?.source === 'session' ? { provider: seen.provider, model: seen.model, ...(seen.reasoningEffort ? { reasoningEffort: seen.reasoningEffort } : {}) } : null
+  return seen?.source === 'session' ? selectionOf(seen) : null
 }
 
 function card(project, thread, driver, deviceExecutions) {
