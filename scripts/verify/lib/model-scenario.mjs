@@ -110,15 +110,52 @@ async function readSettingsUi(page) {
       label: el.selectedIndex >= 0 && el.options[el.selectedIndex] ? norm(el.options[el.selectedIndex].textContent) : '',
       options: Array.from(el.options).map((o) => ({ value: o.value, label: norm(o.textContent), disabled: Boolean(o.disabled) })),
     }));
-    const avatars = Array.from(form.querySelectorAll('.mp-av')).filter(vis).map((el) => ({ title: el.getAttribute('title') || '', label: el.getAttribute('aria-label') || '', text: norm(el.innerText) }));
-    const tags = Array.from(form.querySelectorAll('.mp-model')).filter(vis).map((el) => ({ title: el.getAttribute('title') || '', text: norm(el.innerText), cls: String(el.className || '') }));
     const members = Array.from(form.querySelectorAll('fieldset.mp-member-settings')).map((fs) => ({ id: fs.getAttribute('data-member-id'), name: norm((fs.querySelector('input[aria-label]') || fs.querySelector('input') || {}).value || '') }));
     const errors = Array.from(pane.querySelectorAll('.mp-error')).map((e) => norm(e.innerText)).filter(Boolean);
-    return { missing: false, selects, avatars, tags, members, errors, text: norm(pane.innerText).slice(0, 1500) };
+    return { missing: false, selects, members, errors, text: norm(pane.innerText).slice(0, 1500) };
   });
 }
 
 const selectByAria = (settings, aria) => (settings.selects || []).find((s) => s.aria === aria) || null;
+
+// DSH 0.3's native task conversation renders the plugin's SessionProject header slot. The
+// worker avatar/model tag components belong to the legacy project page and are not mounted
+// here, so read the identity the user actually sees in this native header.
+async function readTaskExecutor(page) {
+  return callPage(page, () => {
+    const norm = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+    return Array.from(document.querySelectorAll('.mp4-crumb-who')).map((el) => {
+      const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+      const rendered = r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && (typeof el.checkVisibility !== 'function' || el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true }));
+      const onScreen = rendered && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+      return { text: norm(el.innerText), title: el.getAttribute('title') || '', rendered, onScreen };
+    });
+  });
+}
+
+// The native task header's real member avatar gets its title from Avatar(member.model): the
+// last measured model and effort, not the task's next-run override shown by .mp4-crumb-who.
+async function readTaskHeaderAvatars(page) {
+  return callPage(page, () => {
+    const norm = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+    return Array.from(document.querySelectorAll('.mp4-crumb .mp-av')).map((el) => {
+      const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+      const rendered = r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && (typeof el.checkVisibility !== 'function' || el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true }));
+      const onScreen = rendered && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+      return { title: el.getAttribute('title') || '', text: norm(el.innerText), size: el.getAttribute('data-size') || '', rendered, onScreen };
+    });
+  });
+}
+
+async function awaitTaskHeaderAvatar(page, expectedTitle, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const avatars = await readTaskHeaderAvatars(page);
+    const avatar = avatars.find((a) => a.rendered && a.onScreen && a.title.startsWith(MOD.workerName + '，')) || avatars.find((a) => a.rendered && a.onScreen) || avatars[0] || null;
+    if ((avatar && avatar.rendered && avatar.onScreen && avatar.title === expectedTitle) || Date.now() >= deadline) return { avatar, avatars };
+    await sleep(150);
+  }
+}
 
 // Reopened project settings mount with the worker fields collapsed. Open the fold with a real
 // mouse click before reading/touching member controls, then require the control to be rendered.
@@ -538,12 +575,21 @@ export async function runModelSelection(page, options) {
     ev.check('taskView.modelTextShowsThink', actualRunner.model && actualRunner.model.label.includes(MOD.thinkName), actualRunner.model && actualRunner.model.label, MOD.thinkName);
     ev.check('taskView.effortValueIsHigh', actualRunner.effort && actualRunner.effort.value === 'high', actualRunner.effort && actualRunner.effort.value, 'high');
     ev.check('taskView.noPaneErrorsAfterRun', actualRunner.errors.length === 0, actualRunner.errors, []);
+    const executorIdle = (await readTaskExecutor(page)).find((e) => e.title === '执行这个任务的模型') || null;
+    ev.data.ui.taskExecutorAtIdle = executorIdle;
+    ev.check('native.taskExecutorLabelShowsRunningModelAndEffort', Boolean(executorIdle) && executorIdle.rendered && executorIdle.onScreen && executorIdle.text === 'Mira Stub Think · high', executorIdle, 'Mira Stub Think · high');
+    // The actual assignee Avatar is rendered by the native task header. Its tooltip is the
+    // measured member.model route (the same provider/model/high observed in the stub requests).
+    const expectedActualAvatarTitle = `${MOD.workerName}，${MOD.thinkModel} · 推理强度 high`;
+    const avatarAtIdle = await awaitTaskHeaderAvatar(page, expectedActualAvatarTitle);
+    ev.data.ui.taskHeaderAvatarsAtIdle = avatarAtIdle.avatars;
+    ev.check('native.taskHeaderAvatarShowsRunningModelAndEffort', Boolean(avatarAtIdle.avatar) && avatarAtIdle.avatar.rendered && avatarAtIdle.avatar.onScreen && avatarAtIdle.avatar.title === expectedActualAvatarTitle, avatarAtIdle.avatar, expectedActualAvatarTitle);
     const triggerIdle = await readTrigger(page);
     ev.data.native.triggerIdle = triggerIdle;
     ev.check('native.triggerStableAtThinkHigh', triggerIdle.found && /high/i.test(triggerIdle.aria + ' ' + triggerIdle.text), triggerIdle, 'Think + High');
     await ev.shot(page, '04-task-actual-think-high');
 
-    // ---------- 5. settings view: avatar + model tag agree with the actual run ----------
+    // ---------- 5. project settings selectors agree with the actual run ----------
     // The native task conversation has only its task-detail dock tab. Project settings live in the project conversation, so re-enter it through the real project list before opening settings.
     await enterProjectTasks(page, actions, MOD.projectName);
     await clickTab(page, '项目设置', actions);
@@ -553,11 +599,6 @@ export async function runModelSelection(page, options) {
     await sleep(400);
     settings = await readSettingsUi(page);
     ev.data.ui.settingsAfterRun = settings;
-    const workerAvatar = (settings.avatars || []).find((a) => String(a.title || '').includes(MOD.workerName + '，') || String(a.label || '').includes(MOD.workerName + '，')) || (settings.avatars || []).find((a) => String(a.title || '').includes(MOD.workerName)) || null;
-    ev.check('settings.avatarShowsActualModelAndEffort', Boolean(workerAvatar) && /mira-stub-think/i.test(workerAvatar.title) && /推理强度\s*high/i.test(workerAvatar.title), workerAvatar, { titleIncludes: [MOD.thinkModel, '推理强度 high'] });
-    const workerTag = (settings.tags || []).find((t) => /mira-stub-think/i.test(t.text + ' ' + t.title)) || null;
-    ev.check('settings.modelTagShowsActualModelAndEffort', Boolean(workerTag) && /high/i.test(workerTag.text + ' ' + workerTag.title), workerTag, { textIncludes: [MOD.thinkModel, 'high'] });
-    ev.check('settings.modelTagIsMeasuredNotPending', Boolean(workerTag) && workerTag.title.includes('（最近请求实测）') && !workerTag.title.includes('下一次唤醒配置'), workerTag && workerTag.title, '最近请求实测, no 下一次唤醒配置');
     memberModelSel = selectByAria(settings, modelAria);
     effortSel = selectByAria(settings, effortAria);
     ev.check('settings.modelSelectReflectsThink', memberModelSel && memberModelSel.value === thinkValue, memberModelSel && memberModelSel.value, thinkValue);
@@ -616,6 +657,14 @@ export async function runModelSelection(page, options) {
     const runnerReloaded = await readTaskRunner(page);
     ev.data.ui.taskAfterReload = runnerReloaded;
     ev.check('reload.taskViewRestoresThinkMedium', runnerReloaded.model.value === thinkValue && runnerReloaded.model.label.includes(MOD.thinkName) && runnerReloaded.effort && runnerReloaded.effort.value === 'medium', { model: runnerReloaded.model, effort: runnerReloaded.effort }, { modelValue: thinkValue, modelText: MOD.thinkName, effortValue: 'medium' });
+    const expectedActualAvatarAfterReload = `${MOD.workerName}，${MOD.thinkModel} · 推理强度 high`;
+    const avatarReloaded = await awaitTaskHeaderAvatar(page, expectedActualAvatarAfterReload);
+    ev.data.ui.taskHeaderAvatarsAfterReload = avatarReloaded.avatars;
+    // The task now asks for Think/medium next, but the member avatar still reports what last ran: Think/high.
+    ev.check('reload.taskHeaderAvatarKeepsMeasuredMemberRouteNotTaskOverride', Boolean(avatarReloaded.avatar) && avatarReloaded.avatar.rendered && avatarReloaded.avatar.onScreen && avatarReloaded.avatar.title === expectedActualAvatarAfterReload, avatarReloaded.avatar, expectedActualAvatarAfterReload);
+    const executorReloaded = (await readTaskExecutor(page)).find((e) => e.title === '执行这个任务的模型') || null;
+    ev.data.ui.taskExecutorAfterReload = executorReloaded;
+    ev.check('reload.taskExecutorLabelShowsSavedModelAndEffort', Boolean(executorReloaded) && executorReloaded.rendered && executorReloaded.onScreen && executorReloaded.text === 'Mira Stub Think · medium', executorReloaded, 'Mira Stub Think · medium');
     await ev.shot(page, '07-task-after-reload-think-medium');
 
     // Reloading restored the native task conversation; return to the project conversation again before reading its settings.
@@ -631,10 +680,6 @@ export async function runModelSelection(page, options) {
     effortSel = selectByAria(settingsReloaded, effortAria);
     ev.check('reload.settingsModelIsThink', memberModelSel && memberModelSel.value === thinkValue, memberModelSel && memberModelSel.value, thinkValue);
     ev.check('reload.settingsEffortIsHigh', effortSel && effortSel.value === 'high', effortSel && effortSel.value, 'high');
-    const avatarReloaded = (settingsReloaded.avatars || []).find((a) => String(a.title || '').includes(MOD.workerName)) || null;
-    const tagReloaded = (settingsReloaded.tags || []).find((t) => /mira-stub-think/i.test(t.text + ' ' + t.title)) || null;
-    ev.check('reload.avatarStillShowsRunningRoute', Boolean(avatarReloaded) && /mira-stub-think/i.test(avatarReloaded.title) && /high/i.test(avatarReloaded.title), avatarReloaded, { titleIncludes: [MOD.thinkModel, 'high'] });
-    ev.check('reload.modelTagStillShowsRunningRoute', Boolean(tagReloaded) && /high/i.test(tagReloaded.text + ' ' + tagReloaded.title), tagReloaded, { textIncludes: [MOD.thinkModel, 'high'] });
     ev.check('reload.settingsNoPaneErrors', settingsReloaded.errors.length === 0, settingsReloaded.errors, []);
     await ev.shot(page, '08-settings-after-reload');
 

@@ -4540,9 +4540,12 @@ window.__ModuleLoader__.load({
 			const sub = Boolean(owner) && root !== sessionId;
 			useEffect(() => { if (sub && onScreen === sessionId) keepTaskPanel(sessionId); }, [sub, onScreen, sessionId]);
 			if (!owner) return null;
+			const assignee = project && project.members && thread ? project.members.find(m => m.id === thread.assignee) || null : null;
 			return h("span", { className: "mp4-crumb" },
 				h("button", { type: "button", className: "mp4-crumb-up", title: sub ? `回到项目「${owner.p.name}」` : `回到项目「${owner.p.name}」（${UP_KEYS}）`, "aria-keyshortcuts": sub ? undefined : (UP_KEYS === "⌘↑" ? "Meta+ArrowUp" : "Control+ArrowUp"), onClick: () => openProject(owner.p.id) },
 					h(UpIcon), h("span", { className: "mp4-crumb-name" }, owner.p.name)),
+				// The avatar speaks for the assignee's measured member.model, not the task's next-run override below.
+				!sub && thread && assignee ? h(Avatar, { author: assignee, project, size: "xs" }) : null,
 				!sub && thread && executorOf(project, thread).name ? h("span", { className: "mp4-crumb-who", title: "执行这个任务的模型" }, executorOf(project, thread).name) : null);
 		}
 
