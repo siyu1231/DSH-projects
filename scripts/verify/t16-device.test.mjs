@@ -17,6 +17,7 @@ import {
   t16ObservationEvents, observationSummaryContract, acceptedOwnerPost, mockGatewayResult, mockCommandResult, startedMockComputer,
   operationComputer, projectTaskCard, projectTaskReplies, personalHistoryReply,
   waitForMockComputerOnline, readProjectEvents, projectStateId, taskAssistantReplies,
+  persistedRawObservationsView,
 } from './lib/device-contracts.mjs';
 import { devicePolicyView, settingsRowView, markSettingsRow, openRow } from './lib/device-scenario.mjs';
 import { navigateShotHash } from './lib/device-scenario.mjs';
@@ -1290,4 +1291,70 @@ test('T16 screenshot hash navigation surfaces a real evaluate failure once witho
   };
   await assert.rejects(() => navigateShotHash(page, 's_0123456789ab'), /CDP evaluate failed/);
   assert.deepEqual(calls, { evaluate: 1, goto: 0, reload: 0 });
+});
+
+const T16_RAW_UI_TEXT1 = '2026/12/26 18:19:00，T16-MOCK 同步设备，屏幕关键帧 ' + OBS_TITLE1 + ' ' + OBS_TEXT1;
+const T16_RAW_UI_TEXT2 = '2026/12/26 18:19:01，T16-MOCK 同步设备，屏幕关键帧 ' + OBS_TITLE2 + ' ' + OBS_TEXT2;
+const t16RawLoadedImage = () => ({ src: '/api/mira-projects/observation/image?ref=hub%2393', w: 160, h: 90, complete: true });
+const t16Raw1Item = (img = t16RawLoadedImage()) => ({ label: OBS_TEXT1, text: T16_RAW_UI_TEXT1, img, visible: true });
+const t16Raw2Item = (img = null) => ({ label: OBS_TEXT2, text: T16_RAW_UI_TEXT2, img, visible: true });
+const t16EarlierDeviceItem = { label: '旧设备观察', text: '2026/12/26 17:37:23，验收设备，飞书资料 验收会话 张三：明天的部署你几点方便？', img: null, visible: true };
+
+test('T16 after-restart raw observation view accepts the real UI order: raw2 without an image first and raw1 with its loaded key image second', () => {
+  const raw1 = t16Raw1Item();
+  const raw2 = t16Raw2Item();
+  for (const items of [[raw2, raw1, t16EarlierDeviceItem], [raw1, raw2], [t16EarlierDeviceItem, raw1, raw2]]) {
+    const view = persistedRawObservationsView(items);
+    assert.equal(view.raw1, raw1);
+    assert.equal(view.raw2, raw2);
+    assert.notEqual(view.raw1, view.raw2);
+    assert.ok(view.raw1.text.includes(OBS_TITLE1) && view.raw1.text.includes(OBS_TEXT1));
+    assert.equal(view.raw1.img.complete, true);
+    assert.ok(view.raw1.img.w > 0 && view.raw1.img.h > 0 && view.raw1.img.src.includes('observation/image?ref='));
+    assert.ok(view.raw2.text.includes(OBS_TITLE2) && view.raw2.text.includes(OBS_TEXT2));
+  }
+  assert.equal(persistedRawObservationsView([t16Raw2Item(t16RawLoadedImage()), raw1]).raw2.img.complete, true);
+});
+
+test('T16 after-restart raw observation view rejects missing, duplicate or substring-confused records', () => {
+  const raw1 = t16Raw1Item();
+  const raw2 = t16Raw2Item();
+  const combined = { text: T16_RAW_UI_TEXT1 + ' ' + T16_RAW_UI_TEXT2, img: t16RawLoadedImage() };
+  const cases = [
+    ['empty list', []],
+    ['only raw2 even if it has a loaded image', [t16Raw2Item(t16RawLoadedImage()), t16EarlierDeviceItem]],
+    ['only raw1 with no raw2', [raw1, t16EarlierDeviceItem]],
+    ['raw1 title without its text', [{ text: '2026/12/26 18:19:00，T16-MOCK 同步设备，屏幕关键帧 ' + OBS_TITLE1, img: t16RawLoadedImage() }, raw2]],
+    ['raw1 text without its title', [{ text: OBS_TEXT1, img: t16RawLoadedImage() }, raw2]],
+    ['one combined entry for both records', [combined, t16EarlierDeviceItem]],
+    ['combined entry plus a real raw2', [combined, raw2]],
+    ['two raw1 candidates', [raw1, t16Raw1Item(), raw2]],
+    ['two raw2 candidates', [raw1, raw2, t16Raw2Item()]],
+    ['non-object records', [null, undefined, 7, 'raw', raw2]],
+  ];
+  for (const [name, items] of cases) assert.equal(persistedRawObservationsView(items), null, name);
+  for (const bad of [undefined, null, {}, 'items', 7]) assert.throws(() => persistedRawObservationsView(bad), /observation list must be an array/, String(bad));
+});
+
+test('T16 after-restart raw observation view requires raw1 only to have a loaded observation image with finite positive dimensions', () => {
+  const raw2 = t16Raw2Item();
+  const imageCases = [
+    ['missing img', undefined], ['null img', null], ['non-object img', 'loaded'], ['empty img', {}],
+    ['not complete', { ...t16RawLoadedImage(), complete: false }],
+    ['truthy string instead of complete', { ...t16RawLoadedImage(), complete: 'true' }],
+    ['missing complete', { src: t16RawLoadedImage().src, w: 160, h: 90 }],
+    ['zero width', { ...t16RawLoadedImage(), w: 0 }], ['negative width', { ...t16RawLoadedImage(), w: -1 }], ['missing width', { ...t16RawLoadedImage(), w: undefined }], ['NaN width', { ...t16RawLoadedImage(), w: Number.NaN }], ['infinite width', { ...t16RawLoadedImage(), w: Infinity }], ['string width', { ...t16RawLoadedImage(), w: '160' }],
+    ['zero height', { ...t16RawLoadedImage(), h: 0 }], ['negative height', { ...t16RawLoadedImage(), h: -1 }], ['missing height', { ...t16RawLoadedImage(), h: undefined }], ['NaN height', { ...t16RawLoadedImage(), h: Number.NaN }], ['infinite height', { ...t16RawLoadedImage(), h: Infinity }], ['string height', { ...t16RawLoadedImage(), h: '90' }],
+    ['empty src', { ...t16RawLoadedImage(), src: '' }], ['null src', { ...t16RawLoadedImage(), src: null }], ['non-string src', { ...t16RawLoadedImage(), src: 7 }],
+    ['screenshot image endpoint', { ...t16RawLoadedImage(), src: '/api/mira-projects/shot/image?id=s_0123456789ab' }],
+    ['observation endpoint without ref', { ...t16RawLoadedImage(), src: '/api/mira-projects/observation/image' }],
+    ['observation endpoint wrong ref type', { ...t16RawLoadedImage(), src: '/api/mira-projects/observation/image?ref=..%2Fsecret' }],
+    ['observation endpoint case mismatch', { ...t16RawLoadedImage(), src: '/api/mira-projects/observation/image?ref=HUB%2393' }],
+    ['absolute foreign origin', { ...t16RawLoadedImage(), src: 'https://example.invalid/api/mira-projects/observation/image?ref=hub%2393' }],
+    ['lookalike prefix', { ...t16RawLoadedImage(), src: '/not-api/api/mira-projects/observation/image?ref=hub%2393' }],
+    ['extra trailing parameter', { ...t16RawLoadedImage(), src: '/api/mira-projects/observation/image?ref=hub%2393&x=1' }],
+  ];
+  for (const [name, img] of imageCases) assert.equal(persistedRawObservationsView([raw2, { ...t16Raw1Item(), img }]), null, name);
+  assert.ok(persistedRawObservationsView([t16Raw1Item({ ...t16RawLoadedImage(), src: '/api/mira-projects/observation/image?ref=hub%2394' }), raw2]));
+  assert.ok(persistedRawObservationsView([raw2, t16Raw1Item({ ...t16RawLoadedImage(), src: '/api/mira-projects/observation/image?ref=hub%2393', w: 1, h: 1 })]));
 });

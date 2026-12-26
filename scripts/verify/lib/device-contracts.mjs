@@ -191,6 +191,28 @@ export function pausedObservationReceipt(result, eventId) {
   return receipt
 }
 
+
+// After Web restart, the activity list renders newest first: raw2 is a text-only observation (no key image),
+// while raw1 is the earlier entry that owns the uploaded PNG. Match the two records independently and require
+// raw1's thumbnail to be completely loaded from the real observation image endpoint. Unrelated or ambiguous
+// entries never satisfy the wait; the caller can keep polling until both exact records are ready.
+const OBSERVATION_THUMBNAIL_SRC = /^\/api\/mira-projects\/observation\/image\?ref=hub%23[1-9]\d*$/
+export function persistedRawObservationsView(items) {
+  if (!Array.isArray(items)) throw new Error('observation list must be an array')
+  const raw1Entries = items.filter((item) => isObject(item) && typeof item.text === 'string' && item.text.includes(OBS_TITLE1) && item.text.includes(OBS_TEXT1))
+  const raw2Entries = items.filter((item) => isObject(item) && typeof item.text === 'string' && item.text.includes(OBS_TITLE2) && item.text.includes(OBS_TEXT2))
+  if (raw1Entries.length !== 1 || raw2Entries.length !== 1) return null
+  const raw1 = raw1Entries[0]
+  const raw2 = raw2Entries[0]
+  if (raw1 === raw2) return null
+  const img = raw1.img
+  if (!isObject(img)) return null
+  if (typeof img.src !== 'string' || !OBSERVATION_THUMBNAIL_SRC.test(img.src)) return null
+  if (img.complete !== true) return null
+  if (!Number.isFinite(img.w) || img.w <= 0 || !Number.isFinite(img.h) || img.h <= 0) return null
+  return { raw1, raw2 }
+}
+
 // Ticket #16 mock observation input. Both records are in the same past ten-minute window and source, matching
 // observations.js fold's `${deviceId}|${source}|${minutes}|${start}` key, so the real scheduler must emit ONE summary.
 export const OBS_APP = 'MIRA_T16_APP 记账工具'

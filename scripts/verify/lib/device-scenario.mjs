@@ -13,6 +13,7 @@ import {
   PAUSED_OBSERVATION_CODE, PAUSED_OBSERVATION_MESSAGE, pausedObservationReceipt,
   OBS_APP, OBS_TITLE1, OBS_TEXT1, OBS_TITLE2, OBS_TEXT2, t16ObservationEvents, acceptedOwnerPost,
   observationSummaryContract, readProjectEvents, projectStateId, taskAssistantReplies,
+  persistedRawObservationsView,
   mockGatewayResult, startedMockComputer, operationComputer, projectTaskCard, projectTaskReplies, personalHistoryReply,
   waitForMockComputerOnline,
 } from './device-contracts.mjs'
@@ -297,7 +298,7 @@ async function waitObservationItems(page, predicate, description, timeoutMs = 30
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     last = (await readObservationList(page)).items.filter((i) => i.visible)
-    if (last.some(predicate)) return last
+    if (last.some((item) => predicate(item, last))) return last
     await sleep(250)
   }
   throw new Error('timed out waiting for observation list to ' + description + '; last=' + JSON.stringify(last.map((i) => ({ text: i.text.slice(0, 120), img: i.img }))))
@@ -778,8 +779,11 @@ export async function runDeviceAfterRestart(page, options) {
     await openAssistantSettings(page, ev)
     await openRow(page, ev, '活动与设备')
     await waitDialogOpen(page, OBS_DIALOG, 15000, '活动与设备 dialog after restart')
-    const afterItems = await waitObservationItems(page, (i) => i.text.includes('MIRA_T16_OBS_TITLE 十月报销单') && i.img && i.img.w > 0 && i.text.includes('MIRA_T16_OBS_TITLE2'), 'show persisted raw observations with loaded thumbnail after restart', 30000)
-    ev.check('refreshed activity UI shows both stored observations and the key image', afterItems.some((i) => i.text.includes(OBS_TEXT1) && i.img && i.img.w > 0 && i.img.src.includes('observation/image?ref=')) && afterItems.some((i) => i.text.includes(OBS_TEXT2)), afterItems.map((i) => ({ text: i.text.slice(0, 120), img: i.img })), { bothTexts: true, thumbnailLoaded: true })
+    // raw2 is text-only and newest; raw1 owns the thumbnail. Wait until both exact records are present and raw1's image has loaded.
+    const afterItems = await waitObservationItems(page, (i, list) => Boolean(persistedRawObservationsView(list)), 'show persisted raw1 with loaded key-image thumbnail and raw2 text after restart', 30000)
+    const persistedAfter = persistedRawObservationsView(afterItems)
+    const raw1ThumbSrc = '/api/mira-projects/observation/image?ref=' + encodeURIComponent(shared.rawRef1)
+    ev.check('refreshed activity UI shows both stored observations and the key image', Boolean(persistedAfter) && persistedAfter.raw1.text.includes(OBS_TEXT1) && persistedAfter.raw1.img.src === raw1ThumbSrc && persistedAfter.raw1.img.complete === true && persistedAfter.raw1.img.w > 0 && persistedAfter.raw1.img.h > 0 && persistedAfter.raw2.text.includes(OBS_TEXT2), persistedAfter ? { raw1: { text: persistedAfter.raw1.text.slice(0, 220), img: persistedAfter.raw1.img }, raw2: { text: persistedAfter.raw2.text.slice(0, 220), img: persistedAfter.raw2.img }, bothTexts: true, thumbnailLoaded: true } : afterItems.map((i) => ({ text: i.text.slice(0, 120), img: i.img })), { bothTexts: true, raw1ThumbnailLoadedFrom: raw1ThumbSrc, raw2Image: 'not required' })
     await ev.shot(page, 'observations-after-restart')
     await markClick(page, 't16-open-raw1-after', byVisibleText('.mp-observation-item', 'MIRA_T16_OBS_TITLE 十月报销单'))
     ev.noteInteract('ui:open:observation-after-restart:' + shared.rawRef1)
