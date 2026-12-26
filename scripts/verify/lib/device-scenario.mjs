@@ -47,7 +47,7 @@ class Evidence {
     this.fileName = phase === 'before' ? this.prefix + '.json' : this.prefix + '-after-restart.json'
     this.data = {
       schema: 'mira.verify.device/v1', phase, startedAt: new Date().toISOString(), finishedAt: null, status: 'running',
-      interactions: [], checks: [], screenshots: {}, turns: [], phases: [], failure: null,
+      interactions: [], rowClicks: [], checks: [], screenshots: {}, turns: [], phases: [], failure: null,
       projectId: null, taskId: null, sessionId: null, deviceId: DEVICE_ID, deviceName: DEVICE_NAME,
     }
   }
@@ -184,6 +184,55 @@ export function devicePolicyView(document, name) {
   return { form: form, selector: selector, syncLabel: syncLabel, imageLabel: imageLabel, checkboxes: checkboxes, save: submits[0] }
 }
 
+// Self-contained so T16 opens exactly the intended settings row. In the real assistant settings the first row
+// (活动与设备) has a description containing 电脑, rows named 电脑文件/电脑名 also contain it as a substring, and
+// one isolated profile may hold rows from more than one pane. Never resolve a row by its whole innerText.
+export function settingsRowView(document, label) {
+  if (typeof label !== 'string' || !label.trim() || label.trim() !== label) throw new Error('settings row label must be a non-empty trimmed string')
+  if (/[\\"\u0000-\u001f\u007f]/.test(label)) throw new Error('settings row label contains unsafe selector characters')
+  const textOf = function (el) { return String(el.innerText !== undefined ? el.innerText : el.textContent || '').replace(/\s+/g, ' ').trim() }
+  const visible = function (el) { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 }
+  const rows = Array.from(document.querySelectorAll('.mp4-setrow'))
+  const seen = []
+  const matches = []
+  rows.forEach(function (row) {
+    if (!visible(row)) return
+    const titles = Array.from(row.querySelectorAll('.mp4-setrow-title'))
+    const texts = titles.map(textOf)
+    seen.push(texts.length === 1 ? texts[0] : texts)
+    if (titles.length !== 1 || texts[0] !== label) return
+    if (row.tagName !== 'BUTTON' || !row.classList.contains('mp4-setrow') || row.getAttribute('type') !== 'button') throw new Error('settings row "' + label + '" has unexpected row identity')
+    if (titles[0].tagName !== 'SPAN' || !titles[0].classList.contains('mp4-setrow-title')) throw new Error('settings row "' + label + '" has unexpected title identity')
+    matches.push({ row: row, titleEl: titles[0], titleText: texts[0] })
+  })
+  if (matches.length !== 1) throw new Error('settings row "' + label + '": expected exactly one visible .mp4-setrow with exactly one .mp4-setrow-title whose text equals "' + label + '", found ' + matches.length + ' (visible titles: ' + JSON.stringify(seen) + ')')
+  const match = matches[0]
+  const descriptions = Array.from(match.row.querySelectorAll('.mp4-setrow-desc'))
+  if (descriptions.length > 1) throw new Error('settings row "' + label + '" has unexpected multiple descriptions')
+  return {
+    row: match.row, titleEl: match.titleEl, titleText: match.titleText,
+    description: descriptions.length === 1 ? textOf(descriptions[0]) : '', rowText: textOf(match.row),
+  }
+}
+
+// Resolve the unique row by exact title first, then clear any marker left by an earlier T16 click and mark only
+// this row's title. page.click uses this scoped selector and therefore cannot land on a stale or sibling row.
+export function markSettingsRow(document, label, key) {
+  if (typeof key !== 'string' || !/^[a-z0-9-]+$/.test(key)) throw new Error('settings row marker key must be a non-empty lowercase identifier')
+  const view = settingsRowView(document, label)
+  const stale = Array.from(document.querySelectorAll('[data-t16-click]'))
+  stale.forEach(function (el) { el.removeAttribute('data-t16-click') })
+  if (document.querySelectorAll('[data-t16-click]').length !== 0) throw new Error('settings row marker cleanup failed')
+  view.titleEl.setAttribute('data-t16-click', key)
+  const marked = Array.from(document.querySelectorAll('[data-t16-click]'))
+  if (marked.length !== 1 || marked[0] !== view.titleEl) throw new Error('settings row marker is not scoped to the unique target title')
+  return {
+    label: label, marker: key, title: view.titleText, description: view.description, clearedMarkers: stale.length, markerCount: 1,
+    row: { tag: view.row.tagName, className: String(view.row.getAttribute('class') || ''), text: view.rowText },
+    target: { tag: view.titleEl.tagName, className: String(view.titleEl.getAttribute('class') || ''), text: view.titleText },
+  }
+}
+
 async function openAssistantSettings(page, ev) {
   const deadline = Date.now() + 40000
   let lastError = null
@@ -198,8 +247,16 @@ async function openAssistantSettings(page, ev) {
   throw new Error('timed out opening assistant settings' + (lastError ? ': ' + lastError : ''))
 }
 
-async function openRow(page, ev, label) {
-  await page.clickNamed(label, { selector: '.mp4-setrow', contains: true, timeoutMs: 8000 })
+export async function openRow(page, ev, label) {
+  const key = 't16-current-row-title'
+  const markExpr = '(function(){var settingsRowView=' + settingsRowView.toString() + ';return (' + markSettingsRow.toString() + ')(document,' + JSON.stringify(label) + ',' + JSON.stringify(key) + ')})()'
+  // Real CDP mouse on the unique row-title center; verify the hit target before pressing so an overlay or a
+  // substring row can never be mistaken for a successful click.
+  const prepared = await page.evaluate('(function(){try{var marker=' + markExpr + ';var t=document.querySelector(' + JSON.stringify('[data-t16-click="' + key + '"]') + ');if(!t)throw new Error("marked row title missing");t.scrollIntoView({block:"center",inline:"center"});var r=t.getBoundingClientRect();if(!(r.width>0&&r.height>0))throw new Error("marked row title is not visible");var x=r.left+r.width/2,y=r.top+r.height/2;var hit=document.elementFromPoint(x,y);var row=t.closest?t.closest(".mp4-setrow"):null;var info=function(n){return n?{tag:n.tagName,className:String(n.getAttribute("class")||""),text:String(n.innerText!==undefined?n.innerText:n.textContent||"").slice(0,300)}:null};var marked=Array.from(document.querySelectorAll("[data-t16-click]"));return {ok:true,label:marker.label,marker:marker.marker,title:marker.title,description:marker.description,row:marker.row,target:info(hit),point:{x:x,y:y,width:r.width,height:r.height},hitIsRowTitle:Boolean(hit&&(hit===t||t.contains(hit))),hitInsideRow:Boolean(row&&hit&&(hit===row||row.contains(hit))),markerCount:marked.length,markerIsRowTitle:marked.length===1&&marked[0]===t,clearedMarkers:marker.clearedMarkers}}catch(e){return {ok:false,error:String(e&&e.message||e)}}})()')
+  if (!prepared || prepared.ok !== true) throw new Error('settings row "' + label + '" unavailable: ' + (prepared ? prepared.error : 'no result'))
+  ev.data.rowClicks.push(prepared)
+  if (prepared.hitIsRowTitle !== true || prepared.hitInsideRow !== true || prepared.markerCount !== 1 || prepared.markerIsRowTitle !== true) throw new Error('settings row "' + label + '" click target is not the unique row title: ' + JSON.stringify(prepared))
+  await page.click('[data-t16-click="' + key + '"]')
   ev.noteInteract('ui:click:' + label)
   await sleep(400)
 }

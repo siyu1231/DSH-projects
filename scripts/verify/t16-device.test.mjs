@@ -14,7 +14,7 @@ import {
   operationComputer, projectTaskCard, projectTaskReplies, personalHistoryReply,
   waitForMockComputerOnline,
 } from './lib/device-contracts.mjs';
-import { devicePolicyView } from './lib/device-scenario.mjs';
+import { devicePolicyView, settingsRowView, markSettingsRow, openRow } from './lib/device-scenario.mjs';
 
 const hubTools = ['hub_inbox_read', 'hub_search', 'hub_source', 'hub_reply', 'hub_about_remember'].map((name) => ({ type: 'function', function: { name } }));
 const system = { role: 'system', content: '# 个人助理\n你是用户的个人助理。' };
@@ -526,13 +526,22 @@ class FakeElement {
   remove() { this.parent.children = this.parent.children.filter((child) => child !== this); this.parent = null; }
   getAttribute(name) { return Object.hasOwn(this.attrs, name) ? String(this.attrs[name]) : null; }
   setAttribute(name, value) { this.attrs[name] = String(value); }
+  removeAttribute(name) { delete this.attrs[name]; }
   get innerText() { return [this.ownText, ...this.children.map((child) => child.innerText)].filter(Boolean).join(' '); }
-  getBoundingClientRect() { return this.visible ? { width: 100, height: 20 } : { width: 0, height: 0 }; }
+  getBoundingClientRect() { return this.visible ? { width: 100, height: 20, left: 10, top: 30 } : { width: 0, height: 0, left: 0, top: 0 }; }
+  scrollIntoView() {}
+  closest(selector) { for (let cur = this; cur; cur = cur.parent) if (cur.matches(selector)) return cur; return null; }
   contains(node) { for (let cur = node; cur; cur = cur.parent) if (cur === this) return true; return false; }
   matches(selector) {
     if (selector === 'label') return this.tagName === 'LABEL';
     if (selector === 'input[type=checkbox]') return this.tagName === 'INPUT' && this.getAttribute('type') === 'checkbox';
     if (selector === 'button[type=submit]') return this.tagName === 'BUTTON' && this.getAttribute('type') === 'submit';
+    if (selector === '.mp4-setrow') return this.classList.contains('mp4-setrow');
+    if (selector === '.mp4-setrow-title') return this.classList.contains('mp4-setrow-title');
+    if (selector === '.mp4-setrow-desc') return this.classList.contains('mp4-setrow-desc');
+    if (selector === '[data-t16-click]') return Object.hasOwn(this.attrs, 'data-t16-click');
+    const marked = /^\[data-t16-click="(.*)"\]$/.exec(selector);
+    if (marked) return this.getAttribute('data-t16-click') === marked[1];
     const form = /^form\.mp-observation-policy\[aria-label="(.*)"\]$/.exec(selector);
     if (form) return this.tagName === 'FORM' && this.classList.contains('mp-observation-policy') && this.getAttribute('aria-label') === form[1];
     if (selector === '.mp-observation-policy label') return this.tagName === 'LABEL' && this.ancestors().some((node) => node.classList.contains('mp-observation-policy'));
@@ -541,6 +550,7 @@ class FakeElement {
   ancestors() { const out = []; for (let cur = this.parent; cur; cur = cur.parent) out.push(cur); return out; }
   descendants() { return this.children.flatMap((child) => [child, ...child.descendants()]); }
   querySelectorAll(selector) { return this.descendants().filter((node) => node.matches(selector)); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
 }
 
 function devicePolicyDom({ earlier = true, mock = true, mockLabel = '同步此设备的观察资料', duplicateMockForm = false } = {}) {
@@ -607,4 +617,148 @@ test('T16 policy view rejects missing, ambiguous, wrong-device, malformed and un
   const hiddenLabel = devicePolicyDom();
   hiddenLabel.target.syncLabel.visible = false;
   assert.throws(() => devicePolicyView(hiddenLabel.document, 'T16-MOCK 同步设备'), /sync label.*found 0/);
+});
+
+// Same order as assistant settings in the real client: 活动与设备 first (its description contains 电脑), then
+// 资料保留, the real computer row, 电脑文件 and 电脑名. Every whole-row substring lookup for 电脑 picks row one.
+const SETTINGS_ROWS = [
+  { title: '活动与设备', desc: '电脑端采集的活动和设备' },
+  { title: '资料保留', desc: '原文和活动摘要保留多久' },
+  { title: '电脑', desc: 'T16-MOCK 验收电脑 在线' },
+  { title: '电脑文件', desc: '暂停、指定文件夹或全部文件，只读' },
+  { title: '电脑名', desc: '给这台电脑起个名字' },
+];
+
+function settingsRowsDom(specs = SETTINGS_ROWS) {
+  const document = new FakeElement('document');
+  const rows = specs.map((spec) => {
+    const row = document.append(new FakeElement('button', { attrs: { class: 'mp4-setrow', type: Object.hasOwn(spec, 'type') ? spec.type : 'button' }, visible: spec.visible ?? true }));
+    const titles = spec.titles ?? (spec.title === null ? [] : [spec.title]);
+    const titleEls = titles.map((title) => row.append(new FakeElement(spec.titleTag ?? 'span', { attrs: { class: 'mp4-setrow-title' }, text: title, visible: spec.titleVisible ?? true })));
+    if (spec.desc !== undefined) row.append(new FakeElement('span', { attrs: { class: 'mp4-setrow-desc' }, text: spec.desc }));
+    return { row, titleEl: titleEls[0] ?? null, titleEls, desc: spec.desc ?? '' };
+  });
+  return { document, rows };
+}
+
+test('T16 settings row lookup uses the exact visible title while the legacy whole-row contains picks 活动与设备 for 电脑', () => {
+  const { document, rows } = settingsRowsDom();
+  const legacyFind = (label) => Array.from(document.querySelectorAll('.mp4-setrow')).find((row) => String(row.innerText || '').replace(/\s+/g, ' ').trim().includes(label));
+  assert.equal(legacyFind('电脑'), rows[0].row, 'the old contains lookup is red: it picks the 活动与设备 row whose description starts with 电脑端');
+  assert.ok(rows[0].row.innerText.includes('电脑端采集的活动和设备'));
+  assert.equal(legacyFind('电脑').querySelectorAll('.mp4-setrow-title')[0].innerText, '活动与设备');
+  for (const [label, index] of [['活动与设备', 0], ['资料保留', 1], ['电脑', 2], ['电脑文件', 3], ['电脑名', 4]]) {
+    const view = settingsRowView(document, label);
+    assert.equal(view.row, rows[index].row, label);
+    assert.equal(view.titleEl, rows[index].titleEl, label);
+    assert.equal(view.titleText, label, label);
+    assert.equal(view.description, rows[index].desc, label);
+  }
+  assert.notEqual(settingsRowView(document, '电脑').row, rows[0].row);
+  assert.notEqual(settingsRowView(document, '电脑').row, rows[3].row);
+  assert.notEqual(settingsRowView(document, '电脑').row, rows[4].row);
+});
+
+test('T16 settings row view is self-contained for serialized browser evaluation and ignores hidden duplicate titles', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { document, rows } = settingsRowsDom([...SETTINGS_ROWS, { title: '电脑', desc: '别的面板隐藏的同名行', visible: false }]);
+  const view = runInNewContext('(' + settingsRowView.toString() + ')', { document })(document, '电脑');
+  assert.equal(view.row, rows[2].row);
+  assert.equal(view.titleEl, rows[2].titleEl);
+  assert.equal(view.description, 'T16-MOCK 验收电脑 在线');
+});
+
+test('T16 row marker clears stale markers and is scoped only to the exact target row title', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { document, rows } = settingsRowsDom();
+  const stale = document.append(new FakeElement('div', { attrs: { 'data-t16-click': 'stale-sibling' }, text: '旧标记' }));
+  rows[0].titleEl.setAttribute('data-t16-click', 'stale-row-title');
+  assert.equal(document.querySelectorAll('[data-t16-click]').length, 2);
+  const marked = runInNewContext('(function(){var settingsRowView=' + settingsRowView.toString() + ';return (' + markSettingsRow.toString() + ')(document,"电脑","t16-current-row-title")})()', { document });
+  assert.equal(marked.label, '电脑');
+  assert.equal(marked.marker, 't16-current-row-title');
+  assert.equal(marked.title, '电脑');
+  assert.equal(marked.description, 'T16-MOCK 验收电脑 在线');
+  assert.deepEqual({ ...marked.target }, { tag: 'SPAN', className: 'mp4-setrow-title', text: '电脑' });
+  assert.deepEqual({ ...marked.row }, { tag: 'BUTTON', className: 'mp4-setrow', text: '电脑 T16-MOCK 验收电脑 在线' });
+  assert.equal(marked.clearedMarkers, 2);
+  assert.equal(marked.markerCount, 1);
+  assert.equal(stale.getAttribute('data-t16-click'), null);
+  assert.equal(rows[0].titleEl.getAttribute('data-t16-click'), null);
+  assert.deepEqual(document.querySelectorAll('[data-t16-click]'), [rows[2].titleEl]);
+  for (const index of [0, 1, 3, 4]) assert.equal(rows[index].titleEl.getAttribute('data-t16-click'), null);
+  assert.equal(rows[2].titleEl.getAttribute('data-t16-click'), 't16-current-row-title');
+  const again = markSettingsRow(document, '资料保留', 't16-current-row-title');
+  assert.equal(again.clearedMarkers, 1);
+  assert.deepEqual(document.querySelectorAll('[data-t16-click]'), [rows[1].titleEl]);
+});
+
+test('T16 openRow marks only the exact row title, clicks its real selector, records target identity and refuses a wrong hit', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { document, rows } = settingsRowsDom();
+  document.elementFromPoint = () => rows[2].titleEl;
+  const clicked = [];
+  const page = {
+    evaluate: async (expression) => runInNewContext(expression, { document }),
+    click: async (selector) => { clicked.push({ selector, target: document.querySelector(selector) }); },
+  };
+  const ev = { data: { rowClicks: [] }, noteInteract(value) { this.interactions = [...(this.interactions || []), value]; } };
+  await openRow(page, ev, '电脑');
+  assert.equal(clicked.length, 1);
+  assert.equal(clicked[0].selector, '[data-t16-click="t16-current-row-title"]');
+  assert.equal(clicked[0].target, rows[2].titleEl, 'the scoped selector resolves the unique computer row title, never a row description or sibling');
+  assert.deepEqual(document.querySelectorAll('[data-t16-click]'), [rows[2].titleEl]);
+  assert.deepEqual(ev.interactions, ['ui:click:电脑']);
+  assert.equal(ev.data.rowClicks.length, 1);
+  const recorded = ev.data.rowClicks[0];
+  assert.equal(recorded.ok, true);
+  assert.equal(recorded.label, '电脑');
+  assert.equal(recorded.title, '电脑');
+  assert.equal(recorded.description, 'T16-MOCK 验收电脑 在线');
+  assert.deepEqual({ ...recorded.target }, { tag: 'SPAN', className: 'mp4-setrow-title', text: '电脑' });
+  assert.equal(recorded.hitIsRowTitle, true);
+  assert.equal(recorded.hitInsideRow, true);
+  assert.equal(recorded.markerCount, 1);
+  assert.equal(recorded.markerIsRowTitle, true);
+  assert.deepEqual({ ...recorded.point }, { x: 60, y: 40, width: 100, height: 20 });
+
+  document.elementFromPoint = () => rows[1].titleEl;
+  await assert.rejects(() => openRow(page, ev, '活动与设备'), /click target is not the unique row title/);
+  assert.equal(clicked.length, 1, 'a hit on a different row must not dispatch the click');
+  assert.deepEqual(document.querySelectorAll('[data-t16-click]'), [rows[0].titleEl]);
+  assert.equal(ev.data.rowClicks.length, 2);
+  assert.equal(ev.data.rowClicks[1].ok, true);
+  assert.equal(ev.data.rowClicks[1].hitIsRowTitle, false);
+  assert.equal(ev.data.rowClicks[1].hitInsideRow, false);
+});
+
+test('T16 settings row view strictly rejects missing, substring-only, duplicated, hidden, malformed and misidentified rows', () => {
+  const { document, rows } = settingsRowsDom();
+  const noExact = settingsRowsDom([SETTINGS_ROWS[0], SETTINGS_ROWS[3], SETTINGS_ROWS[4]]);
+  assert.throws(() => settingsRowView(noExact.document, '电脑'), /expected exactly one visible \.mp4-setrow.*found 0.*活动与设备.*电脑文件.*电脑名/);
+  assert.throws(() => settingsRowView(document, '电脑端'), /found 0/);
+  assert.throws(() => settingsRowView(settingsRowsDom([{ title: '电脑', visible: false }]).document, '电脑'), /found 0/);
+  assert.throws(() => settingsRowView(settingsRowsDom([...SETTINGS_ROWS, SETTINGS_ROWS[2]]).document, '电脑'), /found 2/);
+  assert.throws(() => settingsRowView(settingsRowsDom([{ title: null, desc: '电脑' }]).document, '电脑'), /found 0/);
+  const missing = settingsRowsDom([{ title: null, desc: '电脑端采集' }]);
+  assert.throws(() => settingsRowView(missing.document, '电脑'), /found 0.*\[\]/);
+  const multipleTitles = settingsRowsDom([{ titles: ['电脑', '电脑'], desc: '两个标题' }]);
+  assert.throws(() => settingsRowView(multipleTitles.document, '电脑'), /found 0.*\[\["电脑","电脑"\]\]/);
+  assert.throws(() => settingsRowView(settingsRowsDom([{ title: '电脑', type: undefined }]).document, '电脑'), /unexpected row identity/);
+  const wrongType = settingsRowsDom([{ title: '电脑' }]); wrongType.rows[0].row.setAttribute('type', 'submit');
+  assert.throws(() => settingsRowView(wrongType.document, '电脑'), /unexpected row identity/);
+  assert.throws(() => settingsRowView(settingsRowsDom([{ title: '电脑', titleTag: 'i' }]).document, '电脑'), /unexpected title identity/);
+  const badRowTag = settingsRowsDom([{ title: '电脑' }]); badRowTag.rows[0].row.tagName = 'DIV';
+  assert.throws(() => settingsRowView(badRowTag.document, '电脑'), /unexpected row identity/);
+  const twoDesc = settingsRowsDom([{ title: '电脑', desc: 'first' }]); twoDesc.rows[0].row.append(new FakeElement('span', { attrs: { class: 'mp4-setrow-desc' }, text: 'second' }));
+  assert.throws(() => settingsRowView(twoDesc.document, '电脑'), /multiple descriptions/);
+  assert.equal(rows.length, 5);
+  for (const label of ['', ' 电脑', '电脑 ', '电脑"', '电脑\\', '电脑\n', null, undefined, 7]) {
+    assert.throws(() => settingsRowView(document, label), /settings row label/, String(label));
+  }
+  for (const key of ['', 'Bad Key', 'bad_key', null, undefined]) assert.throws(() => markSettingsRow(document, '电脑', key), /marker key/, String(key));
+  const untouched = settingsRowsDom();
+  untouched.rows[0].titleEl.setAttribute('data-t16-click', 'stale');
+  assert.throws(() => markSettingsRow(untouched.document, '不存在的行', 't16-current-row-title'), /found 0/);
+  assert.deepEqual(untouched.document.querySelectorAll('[data-t16-click]'), [untouched.rows[0].titleEl]);
 });
