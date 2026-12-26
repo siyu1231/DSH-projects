@@ -14,6 +14,7 @@ import {
   RUN_ID_PATTERN,
   expectedContainerName,
   expectedImageTag,
+  hostRunDirectories,
   inContainerProblems,
   inspectIsolation,
   isInsidePath,
@@ -266,6 +267,23 @@ test('isInsidePath rejects the root itself, parents and prefix siblings', () => 
   assert.equal(isInsidePath(path.dirname(base), base), false);
   assert.equal(isInsidePath(base + '-sibling', base), false);
   assert.equal(isInsidePath(path.join(base, '..', 'elsewhere'), base), false);
+});
+
+test('host pre-created run dirs exclude dsh-home so the container uid can own and privatize it', (t) => {
+  const root = makeTempRoot(t);
+  const runDirs = {
+    config: path.join(root, 'config'), logs: path.join(root, 'logs'), home: path.join(root, 'home'),
+    tmp: path.join(root, 'tmp'), npmCache: path.join(root, 'npm-cache'), install: path.join(root, 'install'),
+    plugin: path.join(root, 'plugin'), dshHome: path.join(root, 'dsh-home'),
+  };
+  const created = hostRunDirectories(runDirs);
+  assert.equal(created.includes(runDirs.dshHome), false);
+  for (const dir of created) fs.mkdirSync(dir, { recursive: true });
+  assert.equal(fs.existsSync(runDirs.dshHome), false, 'DSH_HOME must not exist before the in-container uid-1000 DSH command creates it');
+  for (const key of ['config', 'logs', 'home', 'tmp', 'npmCache', 'install', 'plugin']) {
+    assert.equal(created.includes(runDirs[key]), true, key + ' stays host-created');
+    assert.equal(fs.statSync(runDirs[key]).isDirectory(), true);
+  }
 });
 
 test('removeRunDir deletes only the named run directory and keeps sibling data', (t) => {

@@ -25,6 +25,7 @@ import {
   WEB_CONTAINER_PORT,
   expectedContainerName,
   expectedImageTag,
+  hostRunDirectories,
   inContainerProblems,
   inspectIsolation,
   looksLikeDockerUnavailable,
@@ -153,7 +154,7 @@ async function main() {
     install: path.join(runDir, 'install'),
     plugin: path.join(runDir, 'plugin'),
   };
-  for (const dir of Object.values(runDirs)) fs.mkdirSync(dir, { recursive: true });
+  for (const dir of hostRunDirectories(runDirs)) fs.mkdirSync(dir, { recursive: true });
   fs.cpSync(path.join(SCRIPT_DIR, 'container'), path.join(runDirs.harness, 'container'), { recursive: true });
   fs.cpSync(path.join(SCRIPT_DIR, 'lib'), path.join(runDirs.harness, 'lib'), { recursive: true });
   fs.copyFileSync(path.join(SCRIPT_DIR, 'container', 'verify.patch.yml'), path.join(runDirs.config, 'verify.patch.yml'));
@@ -481,8 +482,18 @@ async function main() {
       const installed = readJsonFile(installedManifest);
       if (installed.name !== PLUGIN_NAME) throw new LaneError('plugin-install-failed', `installed manifest names ${installed.name}, expected ${PLUGIN_NAME}`);
       if (!bundles.includes(PLUGIN_NAME)) throw new LaneError('plugin-not-activated', `dsh plugin add did not list ${PLUGIN_NAME} as an active bundle: ${JSON.stringify(bundles)}`);
+      // DSH_HOME is created by this uid-1000 command (never pre-created by the host).
+      // DSH attachment storage later chmods it 0700; verify that exact ownership now.
+      const homeCheck = runDocker(['exec', '--user', '1000:1000', containerName, 'node', '-e',
+        "const fs=require('node:fs');const p=process.env.DSH_HOME;const before=fs.statSync(p);fs.chmodSync(p,0o700);const after=fs.statSync(p);console.log(JSON.stringify({path:'dsh-home',uid:before.uid,gid:before.gid,modeAfter:(after.mode&0o777).toString(8)}));"], { timeoutMs: 30000 });
+      let homePrivacy = null;
+      try { homePrivacy = JSON.parse((homeCheck.stdout || '').trim()); } catch {}
+      if (homeCheck.error || homeCheck.status !== 0 || !homePrivacy || homePrivacy.uid !== 1000 || homePrivacy.gid !== 1000 || homePrivacy.modeAfter !== '700') {
+        throw new LaneError('dsh-home-permissions', `DSH_HOME must be created and chmod-able by container uid 1000: ${truncate((homeCheck.stderr || '') + (homeCheck.stdout || '') || homeCheck.error?.message)}`);
+      }
+      writeEvidence('dsh-home-privacy.json', JSON.stringify(homePrivacy, null, 2) + '\n');
       record.versions.plugin = { name: PLUGIN_NAME, version: installed.version, requested: dependency, bundleActivated: true, bundles, profileManifest: 'dsh-home/profiles/web/package.json' };
-      log(`local plugin installed and activated in the fresh profile: ${PLUGIN_NAME}@${installed.version} (${dependency})`);
+      log(`local plugin installed and activated in the fresh profile: ${PLUGIN_NAME}@${installed.version} (${dependency}); dsh-home owned by uid=${homePrivacy.uid} mode=${homePrivacy.modeAfter}`);
     });
 
     await step('version-check', async () => {
