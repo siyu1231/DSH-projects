@@ -2,7 +2,7 @@
 // Pure planFor checks (no browser, Docker or real profile).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -16,7 +16,7 @@ import {
   OBS_TITLE1, OBS_TEXT1, OBS_TITLE2, OBS_TEXT2,
   t16ObservationEvents, observationSummaryContract, acceptedOwnerPost, mockGatewayResult, mockCommandResult, startedMockComputer,
   operationComputer, projectTaskCard, projectTaskReplies, personalHistoryReply,
-  waitForMockComputerOnline,
+  waitForMockComputerOnline, readProjectEvents, projectStateId, taskAssistantReplies,
 } from './lib/device-contracts.mjs';
 import { devicePolicyView, settingsRowView, markSettingsRow, openRow } from './lib/device-scenario.mjs';
 
@@ -344,6 +344,98 @@ test('T16 owner task post must return its message id and the matching persisted 
     ['persisted with changed text', { messageId: 'm_task_1' }, [{ ...event, text: event.text + '!' }]],
   ];
   for (const [name, receipt, events] of bad) assert.throws(() => acceptedOwnerPost(receipt, events, expected), /owner task post contract mismatch/, name);
+});
+
+const TASK_OWNER_EVENT = { type: 'message.posted', messageId: 'm_task_owner', threadId: 't_task_1', author: { kind: 'human', id: 'owner' }, trust: 'principal', text: 'MIRA_T16_TASK_ASK 请在验收电脑上整理报销单并回报。' };
+const TASK_REPLY_EVENT = { type: 'message.posted', messageId: 'm_task_reply', threadId: 't_task_1', author: { kind: 'assistant', id: 'executor' }, trust: 'principal', text: 'MIRA_T16_COMPUTER_REPLY 已在 T16-MOCK 电脑上完成任务。' };
+const taskJournalLines = (events) => events.map((event) => JSON.stringify(event)).join('\n') + '\n';
+
+test('T16 project task messages come only from that project journal, never from a global hub decoy or another project', () => {
+  const root = path.join(mkdtempSync(path.join(os.tmpdir(), 't16-project-journal-')), 'mira-projects');
+  const projectId = 'p_t16abc123', wrongProject = 'p_t16wrong999', threadId = TASK_OWNER_EVENT.threadId;
+  const globalDir = path.join(root, '_hub', 'hub');
+  mkdirSync(globalDir, { recursive: true });
+  const decoyOwner = { ...TASK_OWNER_EVENT, messageId: 'm_global_only' };
+  const decoyReply = { ...TASK_REPLY_EVENT, messageId: 'm_global_reply', text: 'MIRA_T16_COMPUTER_REPLY global hub decoy' };
+  const globalFile = path.join(globalDir, 'events.jsonl');
+  writeFileSync(globalFile, taskJournalLines([decoyOwner, decoyReply]));
+  const expected = { threadId, text: TASK_OWNER_EVENT.text };
+  assert.equal(acceptedOwnerPost({ messageId: decoyOwner.messageId }, [decoyOwner], expected), decoyOwner);
+
+  const projectDir = path.join(root, projectId);
+  mkdirSync(projectDir, { recursive: true });
+  const projectFile = path.join(projectDir, 'events.jsonl');
+  const created = { seq: 1, type: 'project.created', projectId };
+  writeFileSync(projectFile, taskJournalLines([created]));
+  assert.deepEqual(readProjectEvents(root, projectId, 'message.posted'), []);
+  assert.throws(() => acceptedOwnerPost({ messageId: decoyOwner.messageId }, readProjectEvents(root, projectId, 'message.posted'), expected), /no persisted message\.posted/);
+  assert.deepEqual(taskAssistantReplies(readProjectEvents(root, projectId, 'message.posted'), { threadId, marker: 'MIRA_T16_COMPUTER_REPLY' }), []);
+
+  mkdirSync(path.join(root, wrongProject), { recursive: true });
+  writeFileSync(path.join(root, wrongProject, 'events.jsonl'), taskJournalLines([TASK_OWNER_EVENT, TASK_REPLY_EVENT]));
+  assert.deepEqual(readProjectEvents(root, projectId, 'message.posted'), []);
+  assert.throws(() => acceptedOwnerPost({ messageId: TASK_OWNER_EVENT.messageId }, readProjectEvents(root, projectId, 'message.posted'), expected), /no persisted message\.posted/);
+
+  writeFileSync(projectFile, taskJournalLines([created, TASK_OWNER_EVENT, TASK_REPLY_EVENT]));
+  const events = readProjectEvents(root, projectId, 'message.posted');
+  assert.deepEqual(acceptedOwnerPost({ messageId: TASK_OWNER_EVENT.messageId }, events, expected), TASK_OWNER_EVENT);
+  assert.deepEqual(taskAssistantReplies(events, { threadId, marker: 'MIRA_T16_COMPUTER_REPLY' }), [TASK_REPLY_EVENT]);
+  assert.deepEqual(readProjectEvents(root, projectId), [created, TASK_OWNER_EVENT, TASK_REPLY_EVENT]);
+  assert.equal(readFileSync(globalFile, 'utf8').includes('m_global_only'), true);
+});
+
+test('T16 project journal fails closed on bad ids, missing or unreadable files, and malformed lines', () => {
+  const root = path.join(mkdtempSync(path.join(os.tmpdir(), 't16-project-journal-strict-')), 'mira-projects');
+  const projectId = 'p_t16strict01';
+  mkdirSync(path.join(root, projectId), { recursive: true });
+  const file = path.join(root, projectId, 'events.jsonl');
+  for (const bad of [undefined, null, '', '   ', '../p_t16', 'p_t16/..', 'p_t16\\x', 't_task', 'p_bad-id', 17]) {
+    assert.throws(() => readProjectEvents(root, bad), /project id/, String(bad));
+  }
+  for (const badRoot of [undefined, null, '', '   ', 17]) assert.throws(() => readProjectEvents(badRoot, projectId), /projects root/, String(badRoot));
+  for (const badType of ['', ' ', 17, null]) assert.throws(() => readProjectEvents(root, projectId, badType), /event type/, String(badType));
+  assert.throws(() => readProjectEvents(root, projectId), /project journal.*unreadable/);
+  assert.throws(() => readProjectEvents(root, 'p_t16missing'), /project journal.*unreadable/);
+
+  writeFileSync(file, '');
+  assert.throws(() => readProjectEvents(root, projectId), /project journal.*(empty|malformed)/);
+  for (const text of [
+    'not json\n',
+    '{"type":"project.created"}\n{bad json}\n',
+    'null\n',
+    '[]\n',
+    '"message.posted"\n',
+    '{"type":"project.created"}\n\n{"type":"thread.opened"}\n',
+  ]) {
+    writeFileSync(file, text);
+    assert.throws(() => readProjectEvents(root, projectId), /project journal.*malformed/, JSON.stringify(text));
+  }
+  writeFileSync(file, taskJournalLines([{ type: 'message.posted', messageId: 'm_one' }]));
+  assert.deepEqual(readProjectEvents(root, projectId, 'message.posted'), [{ type: 'message.posted', messageId: 'm_one' }]);
+
+  const directoryJournal = path.join(root, 'p_t16dir0000', 'events.jsonl');
+  mkdirSync(directoryJournal, { recursive: true });
+  assert.throws(() => readProjectEvents(root, 'p_t16dir0000'), /project journal.*unreadable/);
+
+  assert.equal(projectStateId({ project: { id: 'p_t16state01', threads: [] } }), 'p_t16state01');
+  for (const bad of [undefined, {}, { project: {} }, { project: { id: '' } }, { project: { id: '../p_t16' } }, { result: { project: { id: 'p_t16state01' } } }]) {
+    assert.throws(() => projectStateId(bad), /project (state|id)/, JSON.stringify(bad));
+  }
+});
+
+test('T16 task assistant replies match only the exact thread, assistant author and mock marker', () => {
+  const all = [
+    TASK_REPLY_EVENT,
+    { ...TASK_REPLY_EVENT, messageId: 'm_human', author: { kind: 'human', id: 'owner' } },
+    { ...TASK_REPLY_EVENT, messageId: 'm_other_thread', threadId: 't_other' },
+    { ...TASK_REPLY_EVENT, messageId: 'm_system', author: { kind: 'system', id: 'executor' } },
+    { ...TASK_REPLY_EVENT, messageId: 'm_other_text', text: 'other assistant message' },
+    { type: 'inbox.acked', messageId: 'm_event', threadId: 't_task_1', author: { kind: 'assistant', id: 'executor' }, text: 'MIRA_T16_COMPUTER_REPLY' },
+  ];
+  assert.deepEqual(taskAssistantReplies(all, { threadId: 't_task_1', marker: 'MIRA_T16_COMPUTER_REPLY' }), [TASK_REPLY_EVENT]);
+  assert.throws(() => taskAssistantReplies(null, { threadId: 't_task_1', marker: 'MIRA_T16_COMPUTER_REPLY' }), /project journal events/);
+  assert.throws(() => taskAssistantReplies(all, { threadId: '', marker: 'MIRA_T16_COMPUTER_REPLY' }), /task assistant replies/);
+  assert.throws(() => taskAssistantReplies(all, { threadId: 't_task_1', marker: '' }), /task assistant replies/);
 });
 
 const pausedReceipt = { eventId: 't16-disabled-001', status: 'error', code: 'OBSERVATION_PAUSED', error: '设备同步已暂停，待发资料保留在设备' };

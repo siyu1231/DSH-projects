@@ -1,5 +1,8 @@
 // Exact partial-ACK contract for an observation item received while the owner has observation sync paused.
 // A paused device keeps its queue: the HTTP batch is accepted, but the single item receipt is an error and nothing is stored.
+import fs from 'node:fs'
+import path from 'node:path'
+
 export const PAUSED_OBSERVATION_CODE = 'OBSERVATION_PAUSED'
 export const PAUSED_OBSERVATION_MESSAGE = '设备同步已暂停，待发资料保留在设备'
 
@@ -73,6 +76,54 @@ export function projectTaskReplies(card, marker) {
   requireObject(card, 'project task card')
   if (!Array.isArray(card.timeline)) throw new Error('project task card must carry timeline: [] directly')
   return card.timeline.filter((row) => row && row.kind === 'message' && row.author && row.author.kind === 'assistant' && String(row.text || '').includes(marker))
+}
+
+const PROJECT_ID = /^p_[a-z0-9]+$/
+
+// Project messages live in <dshHome>/mira-projects/<projectId>/events.jsonl, separate from the global
+// _hub/hub/events.jsonl. Take the project id from the raw project snapshot and require that same id here.
+export function projectStateId(snapshot) {
+  const state = requireObject(snapshot, 'project state response')
+  const project = requireObject(state.project, 'project state response: project')
+  if (typeof project.id !== 'string' || !PROJECT_ID.test(project.id)) throw new Error('project state response: project.id must be a project id, got ' + String(project.id))
+  return project.id
+}
+
+// Strict journal reader: a missing/unreadable file or any malformed line fails loudly. An empty event list is
+// never inferred from absence; callers can only inspect the chosen project's real, complete journal.
+export function readProjectEvents(projectsRoot, projectId, type) {
+  if (typeof projectsRoot !== 'string' || projectsRoot.trim() === '') throw new Error('project journal projects root must be a non-empty string')
+  if (typeof projectId !== 'string' || !PROJECT_ID.test(projectId)) throw new Error('project journal project id must be a safe p_ id, got ' + String(projectId))
+  if (type !== undefined && (typeof type !== 'string' || type.trim() === '')) throw new Error('project journal event type must be a non-empty string when provided')
+  const file = path.join(projectsRoot, projectId, 'events.jsonl')
+  let text
+  try {
+    const info = fs.lstatSync(file)
+    if (!info.isFile()) throw new Error('not a regular file')
+    text = fs.readFileSync(file, 'utf8')
+  } catch (error) {
+    throw new Error('project journal unreadable: ' + file + ': ' + String(error && error.message ? error.message : error))
+  }
+  const lines = text.split(/\r?\n/)
+  if (lines.length && lines[lines.length - 1] === '') lines.pop()
+  if (lines.length === 0) throw new Error('project journal malformed: empty journal ' + file)
+  const events = lines.map((line, index) => {
+    if (line.trim() === '') throw new Error('project journal malformed: blank line ' + (index + 1) + ' in ' + file)
+    let event
+    try { event = JSON.parse(line) } catch { throw new Error('project journal malformed: invalid JSON on line ' + (index + 1) + ' in ' + file) }
+    if (!isObject(event)) throw new Error('project journal malformed: line ' + (index + 1) + ' is not a JSON object in ' + file)
+    return event
+  })
+  return type === undefined ? events : events.filter((event) => event.type === type)
+}
+
+// The mock computer reply is a project-thread assistant message in that same project journal.
+export function taskAssistantReplies(events, options) {
+  if (!Array.isArray(events)) throw new Error('project journal events must be an array')
+  const threadId = isObject(options) ? options.threadId : undefined
+  const marker = isObject(options) ? options.marker : undefined
+  if (typeof threadId !== 'string' || threadId.trim() === '' || typeof marker !== 'string' || marker.trim() === '') throw new Error('task assistant replies require a non-empty threadId and marker')
+  return events.filter((event) => isObject(event) && event.type === 'message.posted' && event.threadId === threadId && isObject(event.author) && event.author.kind === 'assistant' && String(event.text || '').includes(marker))
 }
 
 // GET /personal projects stored messages with `id` (not `messageId`), `replyTo`, `refs` and `author`.

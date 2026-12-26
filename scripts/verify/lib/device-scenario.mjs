@@ -12,7 +12,7 @@ import { cleanPng } from './files-scenario.mjs'
 import {
   PAUSED_OBSERVATION_CODE, PAUSED_OBSERVATION_MESSAGE, pausedObservationReceipt,
   OBS_APP, OBS_TITLE1, OBS_TEXT1, OBS_TITLE2, OBS_TEXT2, t16ObservationEvents, acceptedOwnerPost,
-  observationSummaryContract,
+  observationSummaryContract, readProjectEvents, projectStateId, taskAssistantReplies,
   mockGatewayResult, startedMockComputer, operationComputer, projectTaskCard, projectTaskReplies, personalHistoryReply,
   waitForMockComputerOnline,
 } from './device-contracts.mjs'
@@ -571,11 +571,14 @@ export async function runDeviceBeforeRestart(page, options) {
     const runner = await act(options, { op: 'setTaskRunner', projectId, threadId, provider: 'codex' })
     ev.check('task runner is set to the executor the mock computer advertises', runner.ok === true && runner.runner === 'codex', runner, { runner: 'codex' })
     const beforePost = await apiGet(options, '/api/mira-projects/state?project=' + encodeURIComponent(projectId))
+    const stateProjectId = projectStateId(beforePost)
+    ev.check('project state identifies the acceptance project whose journal records its task messages', stateProjectId === projectId, { createdProjectId: projectId, stateProjectId }, { stateProjectId: projectId })
+    const projectEvents = (type) => readProjectEvents(path.join(options.dshHome, 'mira-projects'), stateProjectId, type)
     const thread0 = projectTaskCard(beforePost, threadId)
     ev.check('project state records the chosen computer and runner on the task', Boolean(thread0) && thread0.computer === computerId && thread0.runner === 'codex', thread0 ? { computer: thread0.computer, runner: thread0.runner, state: thread0.state } : null, { computer: computerId, runner: 'codex' })
     const posted = await act(options, { op: 'post', projectId, threadId, text: TASK_ASK, typed: TASK_ASK })
     let postedEvent = null, postMismatch = null
-    try { postedEvent = acceptedOwnerPost(posted, hubEvents(options, 'message.posted'), { threadId, text: TASK_ASK }) } catch (error) { postMismatch = error.message }
+    try { postedEvent = acceptedOwnerPost(posted, projectEvents('message.posted'), { threadId, text: TASK_ASK }) } catch (error) { postMismatch = error.message }
     ev.check('owner message is accepted for the placed task: response messageId resolves to the persisted human message on that thread with the exact task text', postedEvent !== null, { response: posted, mismatch: postMismatch, event: postedEvent ? { messageId: postedEvent.messageId, threadId: postedEvent.threadId, author: postedEvent.author, trust: postedEvent.trust, text: postedEvent.text } : null }, { messageId: 'non-empty string', threadId, author: { kind: 'human' }, text: TASK_ASK })
     ev.noteInteract('action:post:t16-task:' + threadId)
     let threadDone = null
@@ -589,12 +592,12 @@ export async function runDeviceBeforeRestart(page, options) {
     }
     ev.check('task routed to the mock computer returns its reply in the task timeline', Boolean(threadDone), threadDone ? { state: threadDone.card.state, reply: String(threadDone.msgs[0].text).slice(0, 200) } : null, { replyIncludes: 'MIRA_T16_COMPUTER_REPLY' })
     const taskReply = threadDone.msgs.map((m) => ({ seq: m.seq, author: m.author, text: String(m.text || '').slice(0, 300) }))
-    const hubTask = hubEvents(options, 'message.posted').filter((e) => e.threadId === threadId && e.author && e.author.kind === 'assistant' && String(e.text || '').includes('MIRA_T16_COMPUTER_REPLY'))
-    ev.check('remote reply is persisted once as a task assistant message', hubTask.length === 1 && threadDone.msgs.length === 1, { hub: hubTask.map((e) => ({ seq: e.seq, text: String(e.text).slice(0, 120) })), timeline: taskReply.length }, { count: 1 })
+    const projectTaskAssistant = taskAssistantReplies(projectEvents('message.posted'), { threadId, marker: 'MIRA_T16_COMPUTER_REPLY' })
+    ev.check('remote reply is persisted once as a task assistant message in that project journal', projectTaskAssistant.length === 1 && threadDone.msgs.length === 1, { project: projectTaskAssistant.map((e) => ({ seq: e.seq, messageId: e.messageId, threadId: e.threadId, author: e.author, text: String(e.text).slice(0, 120) })), timeline: taskReply.length }, { count: 1, journal: 'project ' + stateProjectId })
     const mockLog = mock.logText()
     ev.check('mock computer log proves the agent turn ran inside the container with real tools', mockLog.includes('computer run started') && mockLog.includes('computer tool inbox_read') && mockLog.includes('computer tool post_message'), mockLog.split('\n').filter((l) => l.includes('computer ')).slice(-8).map((l) => l.slice(0, 220)), ['computer run started', 'inbox_read', 'post_message'])
     ev.check('the remote run was started with the codex runtime on the T16 mock computer', mockLog.includes('computer run started') && /computer run started[^\n]*codex/.test(mockLog), mockLog.split('\n').filter((l) => l.includes('computer run started')).slice(-2), { runtime: 'codex' })
-    ev.data.computerRun = { computerId, projectId, taskId: threadId, taskReply, hubTaskSeqs: hubTask.map((e) => e.seq) }
+    ev.data.computerRun = { computerId, projectId, taskId: threadId, taskReply, projectTaskMessageSeqs: projectTaskAssistant.map((e) => e.seq) }
     await ev.shot(page, 'task-routed')
     ev.phase('task-routed', { projectId, threadId, computerId })
 
