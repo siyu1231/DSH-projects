@@ -24,6 +24,41 @@ export function findBrowserExecutable(env = process.env) {
   return candidates.find((candidate) => fs.existsSync(candidate)) ?? null;
 }
 
+/** The DevToolsActivePort file can appear before the browser's WebSocket endpoint accepts connections. Retry only that initial handshake in a bounded window; once open, protocol errors belong to the caller. */
+export async function connectCdpSocket(url, {
+  createSocket = (target) => new WebSocket(target),
+  timeoutMs = 30000,
+  retryDelayMs = 100,
+  now = Date.now,
+  sleep = (delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs)),
+} = {}) {
+  const deadline = now() + timeoutMs;
+  let lastError;
+  for (;;) {
+    const ws = createSocket(url);
+    try {
+      await new Promise((resolve, reject) => {
+        const opened = () => { cleanup(); resolve(); };
+        const failed = () => { cleanup(); reject(lastError = new Error('browser CDP WebSocket did not open')); };
+        const cleanup = () => {
+          ws.removeEventListener('open', opened);
+          ws.removeEventListener('error', failed);
+          ws.removeEventListener('close', failed);
+        };
+        ws.addEventListener('open', opened, { once: true });
+        ws.addEventListener('error', failed, { once: true });
+        ws.addEventListener('close', failed, { once: true });
+      });
+      return ws;
+    } catch (error) {
+      try { ws.close(); } catch {}
+      const remaining = deadline - now();
+      if (remaining <= 0) throw lastError ?? error;
+      await sleep(Math.min(retryDelayMs, remaining));
+    }
+  }
+}
+
 export async function launchBrowser({ executablePath = findBrowserExecutable(), userDataDir, headless = true } = {}) {
   if (!executablePath) throw new Error('no Chromium/Chrome/Edge executable found (set MIRA_VERIFY_BROWSER)');
   fs.mkdirSync(userDataDir, { recursive: true });
@@ -57,10 +92,10 @@ export async function launchBrowser({ executablePath = findBrowserExecutable(), 
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   if (!port || !browserPath) { try { child.kill(); } catch {} throw new Error('browser DevToolsActivePort file was incomplete'); }
-  const ws = new WebSocket(`ws://127.0.0.1:${port}${browserPath}`);
+  let ws;
   try {
-    await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', () => reject(new Error(`browser CDP websocket failed: ${stderr.trim()}`)), { once: true }); });
-  } catch (error) { try { child.kill(); } catch {} throw error; }
+    ws = await connectCdpSocket(`ws://127.0.0.1:${port}${browserPath}`);
+  } catch (_error) { try { child.kill(); } catch {} throw new Error(`browser CDP websocket failed: ${stderr.trim()}`); }
   let nextId = 0;
   const pending = new Map();
   const listeners = new Map();
