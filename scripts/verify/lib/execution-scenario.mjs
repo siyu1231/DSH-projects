@@ -43,7 +43,7 @@ const sha256 = (text) => createHash('sha256').update(Buffer.from(text, 'utf8')).
 // Project events carry epoch-ms `at`; stub-model log entries carry ISO strings.
 const atMs = (v) => typeof v === 'number' ? v : Date.parse(v);
 
-function readStubLog(logPath) {
+export function readStubLog(logPath) {
   if (!logPath || !fs.existsSync(logPath)) return [];
   return fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
 }
@@ -75,17 +75,17 @@ function sessionStoreInfo(dshHome, sessionId) {
   return { dirCount: dirs.length, targetDir: target ? path.basename(target.dir) : null, targetFiles, targetBytes };
 }
 
-function readEvents(dshHome, projectId) {
+export function readEvents(dshHome, projectId) {
   const file = path.join(dshHome, 'mira-projects', projectId, 'events.jsonl');
   if (!fs.existsSync(file)) return [];
   return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
 }
 
-async function callPage(page, fn, ...args) {
+export async function callPage(page, fn, ...args) {
   return page.evaluate('(' + fn.toString() + ')(' + args.map((a) => JSON.stringify(a)).join(',') + ')');
 }
 
-async function waitUntil(check, timeoutMs, description, intervalMs = 150) {
+export async function waitUntil(check, timeoutMs, description, intervalMs = 150) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   while (Date.now() < deadline) {
@@ -95,14 +95,14 @@ async function waitUntil(check, timeoutMs, description, intervalMs = 150) {
   throw new Error('timed out after ' + timeoutMs + ' ms waiting for ' + description + ' (last: ' + JSON.stringify(last) + ')');
 }
 
-async function serverSnapshot(auth, projectId) {
+export async function serverSnapshot(auth, projectId) {
   const url = auth.origin + '/api/mira-projects/state' + (projectId ? '?project=' + encodeURIComponent(projectId) : '');
   const response = await fetch(url, { headers: { accept: 'application/json', cookie: auth.cookie }, signal: AbortSignal.timeout(30000) });
   if (!response.ok) throw new Error('state API ' + url.split('?')[0] + ' returned HTTP ' + response.status);
   return response.json();
 }
 
-async function waitPane(page, selector, timeoutMs, description) {
+export async function waitPane(page, selector, timeoutMs, description) {
   return waitUntil(async () => {
     const ok = await callPage(page, (sel) => {
       const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
@@ -113,7 +113,7 @@ async function waitPane(page, selector, timeoutMs, description) {
   }, timeoutMs, description);
 }
 
-async function paneErrors(page) {
+export async function paneErrors(page) {
   return callPage(page, () => {
     const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
     const pane = Array.from(document.querySelectorAll('.mp4-tabpane')).find(vis);
@@ -179,7 +179,7 @@ async function composerText(page) {
   });
 }
 
-async function sendCoordinatorMessage(page, ev, auth, stubLogPath, text) {
+export async function sendCoordinatorMessage(page, ev, auth, stubLogPath, text) {
   const before = readStubLog(stubLogPath).filter((e) => e.event === 'chat.completions').length;
   await waitUntil(async () => { const t = await composerText(page); return t !== null ? true : null; }, 20000, 'composer present');
   await page.click('[data-composer-input]');
@@ -204,15 +204,16 @@ async function sendCoordinatorMessage(page, ev, auth, stubLogPath, text) {
   ev.check('composer.submitted.' + text, true, true, true);
 }
 
-function prepareRepo(runDir) {
-  const repo = path.join(runDir, 't6-repo');
+export function prepareRepo(runDir, opts = {}) {
+  const dirName = opts.dirName || 't6-repo';
+  const repo = path.join(runDir, dirName);
   fs.mkdirSync(repo, { recursive: true });
-  fs.writeFileSync(path.join(repo, 'README.md'), '# T6 execution repository\n\nIsolated git repository for ticket #6.\n');
+  fs.writeFileSync(path.join(repo, 'README.md'), opts.readme || '# T6 execution repository\n\nIsolated git repository for ticket #6.\n');
   const env = { ...process.env, GIT_AUTHOR_NAME: 'Mira Verify', GIT_AUTHOR_EMAIL: 'mira@local.invalid', GIT_COMMITTER_NAME: 'Mira Verify', GIT_COMMITTER_EMAIL: 'mira@local.invalid' };
   const git = (args) => { const r = spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' }); if (r.status !== 0) throw new Error('git ' + args.join(' ') + ' failed: ' + (r.stderr || r.stdout)); return r.stdout; };
   if (!fs.existsSync(path.join(repo, '.git'))) git(['init', '-q']);
   git(['add', '-A']);
-  git(['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'ticket #6 initial repository']);
+  git(['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', opts.message || 'ticket #6 initial repository']);
   return repo;
 }
 
@@ -320,7 +321,7 @@ async function openProjectByName(page, name) {
   await sleep(700);
 }
 
-async function enterProjectTasks(page, actions, name) {
+export async function enterProjectTasks(page, actions, name) {
   await settleShell(page, actions);
   await gotoProjectsIndex(page, actions);
   await openProjectByName(page, name);
@@ -328,16 +329,16 @@ async function enterProjectTasks(page, actions, name) {
   await waitPane(page, '.mp4-tgroups', 25000, '项目任务 task list');
 }
 
-async function createProjectUi(page, ev, auth, actions) {
+export async function createProjectUi(page, ev, auth, actions, spec = EXEC) {
   await settleShell(page, actions);
   await gotoProjectsIndex(page, actions);
   await sleep(700);
   const hasCreateForm = await callPage(page, () => Boolean(document.querySelector('.mp4-index form.mp-create input[placeholder]')));
   if (!hasCreateForm) await page.click('.mp4-index-head button');
   await page.waitFor("document.querySelector('.mp4-index form.mp-create input[placeholder]') ? true : null", { timeoutMs: 10000, description: 'create project form' });
-  await page.fill('.mp4-index form.mp-create input[placeholder]', EXEC.projectName);
-  await page.fill('.mp4-index form.mp-create textarea', EXEC.instructions);
-  await page.fill('.mp4-index form.mp-create input[placeholder*="~/Projects"]', EXEC.containerRepo);
+  await page.fill('.mp4-index form.mp-create input[placeholder]', spec.projectName);
+  await page.fill('.mp4-index form.mp-create textarea', spec.instructions);
+  await page.fill('.mp4-index form.mp-create input[placeholder*="~/Projects"]', spec.containerRepo);
   const iso = await callPage(page, () => {
     const label = Array.from(document.querySelectorAll('label')).find((l) => String(l.innerText || '').includes('每个任务用自己的工作副本'));
     if (!label) return { found: false };
@@ -348,7 +349,7 @@ async function createProjectUi(page, ev, auth, actions) {
   if (!iso.checked) { await page.clickNamed('每个任务用自己的工作副本', { selector: 'label', contains: true, timeoutMs: 8000 }); await sleep(300); }
   const projectId = await waitUntil(async () => {
     const snap = await serverSnapshot(auth, null);
-    return ((snap.projects || []).find((p) => p.name === EXEC.projectName) || {}).id || null;
+    return ((snap.projects || []).find((p) => p.name === spec.projectName) || {}).id || null;
   }, 5000, 'project row in state API before creation').catch(() => null);
   ev.check('project.didNotExistBeforeCreate', projectId === null, projectId, null);
   await page.clickText('创建项目', { timeoutMs: 8000 });
@@ -364,18 +365,18 @@ async function createProjectUi(page, ev, auth, actions) {
   await sleep(800);
   const id = await waitUntil(async () => {
     const snap = await serverSnapshot(auth, null);
-    const hit = (snap.projects || []).find((p) => p.name === EXEC.projectName);
+    const hit = (snap.projects || []).find((p) => p.name === spec.projectName);
     return hit ? hit.id : null;
   }, 20000, 'created project in state API');
   ev.data.projectId = id;
-  ev.data.interactions.push('ui:create-project:' + EXEC.projectName);
+  ev.data.interactions.push('ui:create-project:' + spec.projectName);
   return id;
 }
 
-async function addWorkerUi(page, actions, name, persona) {
+export async function addWorkerUi(page, actions, name, persona, spec = EXEC) {
   await clickTab(page, '项目设置', actions);
   await waitPane(page, 'form.mp-project-settings', 20000, '项目设置 form');
-  await waitUntil(async () => { const v = await callPage(page, () => { const el = document.querySelector('.mp4-tabpane form.mp-project-settings input[aria-label="项目名"]'); return el ? String(el.value || '') : null; }); return v === EXEC.projectName ? true : null; }, 10000, 'settings form keyed to project');
+  await waitUntil(async () => { const v = await callPage(page, () => { const el = document.querySelector('.mp4-tabpane form.mp-project-settings input[aria-label="项目名"]'); return el ? String(el.value || '') : null; }); return v === spec.projectName ? true : null; }, 10000, 'settings form keyed to project');
   const open = await callPage(page, () => { const d = document.querySelector('.mp4-tabpane form.mp-project-settings details.mp-workers-fold'); return Boolean(d && d.hasAttribute('open')); });
   if (!open) { await page.clickNamed('做事说明', { selector: '.mp4-tabpane form.mp-project-settings details.mp-workers-fold > summary', contains: true, timeoutMs: 8000 }); await sleep(350); }
   await page.clickText('+ 添加做事说明', { timeoutMs: 8000 });
@@ -403,7 +404,7 @@ async function addWorkerUi(page, actions, name, persona) {
   await waitPane(page, '.mp4-tgroups', 25000, '项目任务 list after saving settings');
 }
 
-async function createTaskUi(page, actions, title, brief, workerName) {
+export async function createTaskUi(page, actions, title, brief, workerName) {
   // Opening the task form is local UI state on a freshly shown pane. A real CDP click can land on the
   // button as the dock/pane rerenders, leaving the old button's click unapplied. Retry a fresh visible
   // click only while the button is still there; filling and creating the task remain strictly required.
@@ -451,7 +452,7 @@ async function createTaskUi(page, actions, title, brief, workerName) {
   return attempts;
 }
 
-async function openTaskDetail(page, taskId) {
+export async function openTaskDetail(page, taskId) {
   await page.click('.mp4-trow[data-task-id="' + taskId + '"] button.mp4-row');
   await waitPane(page, '.mp4-task-manage', 20000, '任务详情');
   await sleep(700);

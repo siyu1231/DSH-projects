@@ -424,7 +424,8 @@ export class PersonalMira {
       configured: member.modelSelection ?? null, running: driver.memberModel(project, member.id) })
     return {
       default: catalog.default ?? null,
-      groups: (catalog.groups ?? []).map(g => ({ id: g.id, name: g.name ?? g.id, models: g.models.map(m => ({ id: m.id, name: m.name ?? m.id })) })),
+      groups: (catalog.groups ?? []).map(g => ({ id: g.id, name: g.name ?? g.id, models: g.models.map(m => ({ id: m.id, name: m.name ?? m.id,
+        ...(m.description !== undefined ? { description: m.description } : {}), ...(m.badge !== undefined ? { badge: m.badge } : {}), ...(m.reasoning ? { reasoning: m.reasoning } : {}) })) })),
       agents: [row(this.hub, this.hub.members.find(m => m.id === MIRA), this.driver, null),
         ...[...this.projects.projects.values()].filter(p => !p.hub).flatMap(p => p.members.filter(m => m.kind === 'assistant' && m.active !== false).map(m => row(p, m, this.projectActions.driver, p.id)))],
       // The owner's model strategy in their own words: '' for the personal assistant, then each project by id.
@@ -436,17 +437,17 @@ export class PersonalMira {
    * Point one assistant at a model DSH offers, or back to DSH's default; no project means Mira herself. Running sessions
    * switch on their next step. From Mira's tool it cites the owner's own words and shows as 「已执行」; from the page it is the owner's own act.
    */
-  async setModel({ projectId, member: ref, provider, model }, { messageId } = {}) {
+  async setModel({ projectId, member: ref, provider, model, reasoningEffort }, { messageId } = {}) {
     if (messageId !== undefined) messageId = this.ownerWords(messageId).id
     if (!projectId && ref && String(ref).trim().toLowerCase() !== MIRA) throw new Error('改项目里助理的模型要给 project_id；不给 project_id 只改你自己')
     const project = projectId ? this.projects.projects.get(projectId) : this.hub
     if (!project || (projectId && project.hub)) throw new Error('没有这个项目')
     const member = projectId ? findAssistant(project, ref) : project.members.find(m => m.id === MIRA)
     const catalog = await this.projectActions.driver.modelCatalog()
-    const selection = pickModel(catalog, { provider, model })
-    const label = modelLabel(catalog, selection), who = projectId ? `「${project.name}」的${member.name}` : '个人助理（你自己）'
+    const selection = pickModel(catalog, { provider, model, reasoningEffort })
+    const label = modelLabel(catalog, selection) + (selection?.reasoningEffort ? `（推理强度 ${selection.reasoningEffort}）` : ''), who = projectId ? `「${project.name}」的${member.name}` : '个人助理（你自己）'
     const current = member.modelSelection ?? null
-    if (current?.provider === selection?.provider && current?.model === selection?.model) return { ok: true, unchanged: true, text: `${who}已经配置为 ${label}` }
+    if (current?.provider === selection?.provider && current?.model === selection?.model && (current?.reasoningEffort ?? null) === (selection?.reasoningEffort ?? null)) return { ok: true, unchanged: true, text: `${who}已经配置为 ${label}` }
     ;(projectId ? this.projects : this.hubStore).append(project.id, { type: 'member.model', memberId: member.id, modelSelection: selection,
       by: messageId !== undefined ? { kind: 'assistant', id: MIRA } : { kind: 'human', id: 'owner' }, ...(messageId !== undefined ? { sourceMessageId: messageId } : {}) })
     ;(projectId ? this.projectActions.driver : this.driver).syncModel?.(project.id, member.id)

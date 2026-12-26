@@ -8,6 +8,9 @@ import { planWithScript, requestContext, toolResultsOf } from './stub-script.mjs
 
 export const STUB_PROVIDER_ID = 'mira-stub';
 export const STUB_MODEL_ID = 'mira-stub-model';
+// Ticket #7: two more catalog models — an alternate without reasoning metadata, and a thinker offering low/medium/high effort.
+export const STUB_ALT_MODEL_ID = 'mira-stub-alt';
+export const STUB_THINK_MODEL_ID = 'mira-stub-think';
 export const STUB_REPLY = 'MIRA_STUB_OK';
 // Ticket #5: when the coordinator session offers the plugin tool below, the stub
 // scripts one real tool call and streams its final text back in several chunks.
@@ -111,6 +114,7 @@ const DETERMINISTIC_MODEL = {
   created: CREATED,
   owned_by: 'mira-verify',
 };
+const CATALOG_MODELS = [DETERMINISTIC_MODEL, { ...DETERMINISTIC_MODEL, id: STUB_ALT_MODEL_ID }, { ...DETERMINISTIC_MODEL, id: STUB_THINK_MODEL_ID }];
 
 function sendJson(res, status, body) {
   const text = JSON.stringify(body);
@@ -648,7 +652,7 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
       }
       if (req.method === 'GET' && url.pathname === '/v1/models') {
         log({ event: 'models' });
-        return sendJson(res, 200, { object: 'list', data: [DETERMINISTIC_MODEL] });
+        return sendJson(res, 200, { object: 'list', data: CATALOG_MODELS });
       }
       if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
         const startedAt = Date.now();
@@ -679,7 +683,7 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
         const lastUserMessage = (Array.isArray(body.messages) ? body.messages : []).filter((message) => message?.role === 'user').at(-1);
         const lastUserText = typeof lastUserMessage?.content === 'string' ? lastUserMessage.content : JSON.stringify(lastUserMessage?.content ?? '');
         log({
-          event: 'chat.completions', requestId, startedAt, lastUser: lastUserText.slice(0, 8000), model, stream: body.stream === true, messages: Array.isArray(body.messages) ? body.messages.length : 0,
+          event: 'chat.completions', requestId, startedAt, provider: STUB_PROVIDER_ID, lastUser: lastUserText.slice(0, 8000), model, reasoningEffort: typeof body.reasoning_effort === 'string' && body.reasoning_effort ? body.reasoning_effort : null, stream: body.stream === true, messages: Array.isArray(body.messages) ? body.messages.length : 0,
           roles: (Array.isArray(body.messages) ? body.messages : []).map((message) => message?.role ?? null),
           tools: plan.tools, lastRole: plan.lastRole, decision, ruleId: plan.ruleId ?? null, toolCall: plan.tool ?? null, toolResults: plan.toolResults,
           prompt: plan.prompt,
