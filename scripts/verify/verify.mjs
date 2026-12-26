@@ -11,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { STUB_MODEL_ID, STUB_MEMORY_TOOL_NAME, STUB_PROVIDER_ID, STUB_REPLY, STUB_TOOL_ARGS, STUB_TOOL_NAME, STUB_TOOL_REPLY } from './container/stub-model.mjs';
 import { findBrowserExecutable, launchBrowser } from './lib/browser-driver.mjs';
+import { dismissPreviewNotice } from './lib/preview-notice.mjs';
 import { OWNER, runOwnerBeforeRestart, runOwnerAfterRestart } from './lib/owner-scenario.mjs';
 import { CHAT, runChatAfterRestart, runChatBeforeRestart } from './lib/chat-scenario.mjs';
 import { runExecution } from './lib/execution-scenario.mjs';
@@ -18,6 +19,7 @@ import { runExternalRunners } from './lib/external-scenario.mjs';
 import { runCollab } from './lib/collab-scenario.mjs';
 import { runMiraAfterRestart, runMiraBeforeRestart, runRoleIsolation } from './lib/mira-scenario.mjs';
 import { runBackgroundAfterRestart, runBackgroundBeforeRestart } from './lib/background-scenario.mjs';
+import { runAutomationAfterRestart, runAutomationBeforeRestart } from './lib/automation-scenario.mjs';
 import { runConnectorsAfterRestart, runConnectorsBeforeRestart } from './lib/connector-scenario.mjs';
 import {
   REQUIRED_CONTAINER_ENV,
@@ -57,11 +59,12 @@ const WEB_LOG_PATH = 'logs/dsh-web.log';
 const USAGE = [
   'Usage: node scripts/verify/verify.mjs',
   '',
-  'Runs the ticket #14 isolated Web verification lane in a fresh unprivileged Docker container (includes the ticket #5/#6/#8/#10/#11/#12 regression flows, coordinator project conversation, Mira personal assistant, background jobs, task execution and collaboration checks):',
+  'Runs the ticket #15 isolated Web verification lane in a fresh unprivileged Docker container (includes the tickets #5/#6/#8/#10/#11/#12/#14 regression flows: coordinator project conversation, Mira personal assistant, background jobs, task execution, real-time collaboration, read-only connectors, native automations and external Claude Code/Codex executors):',
   'installs the local plugin into a fresh DSH 0.3 profile, checks startup, renders the real Web UI, round-trips one plugin route, uses real UI input to create/edit a project and its tasks, then chats with the coordinator in the project conversation: the deterministic model stub scripts a real plugin tool call, streaming text and tool cards must render and persist into project messages, survive a page reload, and continue in the same coordinator session after a full DSH Web process restart.',
   'It also opens Mira personal assistant in the native 0.3 hub conversation: streams replies, runs a scripted hub_about_remember tool call with its result, shows the saved memory and a renamed assistant look in personal settings, proves later turns read the memory/look, persists history/memory/settings across reload and full Web restart, and checks role visibility (Mira sees hub tools but not project tools; coordinator/member never see hub tools).',
   'Ticket #14 adds external executors: Claude Code and Codex are picked through the existing 「由谁执行」 member setting with only local CLI stubs on /verify/bin in the container PATH; tasks are handed over with the project instructions, member role, task brief and workspace, the task UI shows the run log/output, sign-in and failed-exit notices are shown and retryable, a message sent while the runner is working is queued and delivered to the resumed session, and replies are written back and survive a full Web restart.',
-  'It also keeps real-time collaboration checks and enables two read-only connectors (Feishu chat and Graph mail) for ticket #12 from the real 邮件与飞书来源 dialog against isolated loopback mocks: first and incremental Feishu poll, mail timeout that leaves Feishu and Mira working, retry after recovery, mail tombstone/dedupe/retention, Mira hub_search over pulled records, a next_step card on the 待你决定 board and today view, an isolated Feishu HTTP 500 with retained records and mail still syncing, UI pause/re-enable, and a full DSH Web process restart that keeps configuration, policies and pulled observations.',
+  'It also creates project automations from the real Web UI/action API on the genuine DSH 0.3 schedule service: real due occurrences wake the project coordinator (inbox read + mirrored reply), pause deletes the native plan and stays silent past its would-be due time, re-enable registers a fresh generation, and a full Web restart reconciles active/completed/paused plans so the pending periodic plan and a re-enabled one-shot still fire.',
+  'For ticket #12 it enables two read-only connectors (Feishu chat and Graph mail) from the real 邮件与飞书来源 dialog against isolated loopback mocks: observes the first and incremental Feishu poll, a mail timeout that leaves Feishu and Mira working, retry after recovery, mail tombstone/dedupe/retention, Mira hub_search over pulled records, a next_step card on the 待你决定 board and today view, an isolated Feishu HTTP 500 with retained records and mail still syncing, UI pause/re-enable, and a full DSH Web process restart that keeps configuration, policies and pulled observations.',
   'Every run creates .verify/runs/<runId>/ (kept by default) and prints PASS/FAIL plus the run record path.',
   'Docker is required; there is no host fallback. Exit codes: 0 pass, 1 run failed, 2 usage/Node version error.',
   '',
@@ -163,7 +166,7 @@ async function main() {
   }
   const containerName = expectedContainerName(runId);
   const imageTag = expectedImageTag(runId);
-  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '14' };
+  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '15' };
   const dockerfile = [
     'FROM ' + NODE_IMAGE_DIGEST_REF,
     'LABEL mira.verify.owned="true"',
@@ -178,8 +181,8 @@ async function main() {
   const startedMs = Date.now();
   const record = {
     schema: 'mira.verify.run/v1',
-    ticket: 14,
-    title: 'ticket #14: Claude Code and Codex as external task executors in the isolated DSH Web (existing 「由谁执行」 member runner setting and /verify/bin local CLI stubs, handoff with instructions/role/task brief/workspace, task UI run log and output, sign-in and failed-exit prompts with retry, queued message delivered to the resumed session after the running turn ends, reply written back and persisted across full Web restarts), keeping the existing coordinator conversation, collaboration, connectors, Mira assistant, background jobs, task execution and restart checks',
+    ticket: 15,
+    title: 'ticket #15: real DSH 0.3 project automations from the Web UI (native schedule service registration, real due delivery waking the coordinator through the project inbox, pause/resume generations, persisted plans reconciled across a full Web restart), plus the ticket #14 external Claude Code and Codex executors and the existing coordinator conversation, Mira assistant, background jobs, task execution, real-time collaboration and read-only connector checks',
     runId,
     status: 'running',
     startedAt: nowIso(),
@@ -250,6 +253,10 @@ async function main() {
       backgroundJobsAfterRestart: 'evidence/background-jobs-after-restart.json',
       backgroundScreenshots: 'evidence/background-*.png',
       backgroundScreenshotsAfterRestart: 'evidence/background-restart-*.png',
+      automations: 'evidence/automation.json',
+      automationAfterRestart: 'evidence/automation-after-restart.json',
+      automationScreenshots: 'evidence/automation-*.png',
+      automationScreenshotsAfterRestart: 'evidence/automation-restart-*.png',
       roleIsolation: 'evidence/role-isolation.json',
       miraScreenshots: 'evidence/mira-*.png',
       miraScreenshotsAfterRestart: 'evidence/mira-restart-*.png',
@@ -757,6 +764,7 @@ async function main() {
       let failure = null;
       let render = null;
       let clickProbe = null;
+      let noticeAck = null;
       let clicked = null;
       let browserVersion = null;
       const actions = [];
@@ -768,12 +776,12 @@ async function main() {
         try {
           // Wait for the real app to mount the plugin's sidebar entry and workspace navigation.
           await page.waitFor("(() => { const root = document.getElementById('root'); if (!root || root.children.length === 0) return false; const entry = document.querySelector('[data-mira-entry]'); const nav = document.querySelector('.mp-workspaces, .mp-workspace-rail'); const dialog = Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').trim() === '继续'); return Boolean((entry && nav) || dialog); })()", { timeoutMs: 60000, description: 'DSH shell with Mira navigation entry, workspace nav or first-run dialog' });
-          // The preview notice mounts asynchronously after the shell (and can be slow on a cold container);
-          // wait for it or for the plugin's own first-run setup instead of sampling once after a fixed sleep.
-          await page.waitFor("(() => { const visible = (b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; }; const labels = Array.from(document.querySelectorAll('button')).filter(visible).map((b) => String(b.innerText || '').trim()); return labels.includes('继续') || labels.includes('跳过') || Boolean(document.querySelector('.mp4-studio-veil')); })()", { timeoutMs: 30000, description: 'DSH preview notice or first-run assistant setup to appear' });
-          // A fresh profile shows DSH's preview notice; dismiss it with a real click when present.
+          // A fresh profile shows DSH's preview notice asynchronously after mount (and can be slow on a cold
+          // container); wait for real visible controls instead of sampling once. Clicking Continue only starts
+          // an async settings write, so wait for the notice itself to disappear before expecting setup to open.
+          await page.waitFor("(() => { const visible = (b) => b && b.getBoundingClientRect().width > 0 && b.getBoundingClientRect().height > 0; const buttons = Array.from(document.querySelectorAll('button')); return Boolean(buttons.some((b) => visible(b) && String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '继续') || buttons.some((b) => visible(b) && String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '跳过') || document.querySelector('.mp4-studio-veil')); })()", { timeoutMs: 30000, description: 'visible first-run preview/assistant notice to appear' });
           const dialogPresent = await page.evaluate("Array.from(document.querySelectorAll('button')).some((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && String(b.innerText || '').trim() === '继续'; })");
-          if (dialogPresent) { await page.clickText('继续'); actions.push('dismiss-preview-notice'); await sleep(800); }
+          if (dialogPresent) { noticeAck = await dismissPreviewNotice(page, { actions }); }
           await page.waitFor("Boolean(document.querySelector('[data-mira-entry]') && document.querySelector('.mp-workspaces, .mp-workspace-rail'))", { timeoutMs: 30000, description: 'Mira sidebar entry and workspace navigation' });
           // The plugin's own first-run assistant setup is a real modal over the shell that opens asynchronously
           // after the first visit. Under a cold preview it can arrive late, so poll long enough for it to
@@ -831,6 +839,7 @@ async function main() {
         browser: { executable: record.browser.executable, version: browserVersion ? { product: browserVersion.product, revision: browserVersion.revision, protocol: browserVersion.protocolVersion } : null, privateProfile: 'browser/', headless: true },
         render,
         clickProbe: { clicked, probe: clickProbe },
+        previewNoticeAck: noticeAck,
         network: page ? page.network.slice(-20).map((entry) => ({ ...entry, postData: redactSecrets(String(entry.postData ?? '')).slice(0, 200) })) : [],
         interactions: actions,
         errors: { runtime: runtimeErrors, console: consoleErrors },
@@ -957,6 +966,28 @@ async function main() {
       }
     });
 
+    await step('automations', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('automations', 'Web origin, launch URL or session cookie is missing before automation flow');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-automation'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runAutomationBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'automation', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), scriptPath: path.join(runDirs.config, 'stub-script.json'), dshHome: runDirs.dshHome, launchUrl });
+        record.evidence.automations = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('automations: real UI created an every-minute project automation on the native DSH 0.3 schedule service; real due deliveries woke the coordinator through the project inbox and mirrored replies; pause was a native deletion with a silent would-be due window; UI re-enable registered generation 2 (' + result.checksPassed + '/' + result.checksTotal + ' checks); evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'automation.json')); } catch {}
+        record.evidence.automations = { status: 'failed', evidence: 'evidence/automation.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((c) => !c.ok)?.map((c) => ({ name: c.name, actual: truncate(JSON.stringify(c.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('automations', 'project automations verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/automation.json, evidence/automation-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
+
     async function restartWeb(generation, evidenceName = 'web-restart.json', envOverrides = null) {
       if (!launchUrl || !launchOrigin) throw new LaneError('web-restart', 'Web origin or launch URL is missing before restart');
       const webLogPath = path.join(runDir, WEB_LOG_PATH);
@@ -985,7 +1016,8 @@ async function main() {
       }
       log(`web-restart: requested supervisor generation ${generation} (stop only DSH Web pid ${oldPid}; container, model stub and /verify data stay)`);
       let status = null;
-      const deadline = Date.now() + 120000;
+      // ponytail: generous fixed ceiling for cold starts under parallel E2E load; event-driven start status would replace it if starts ever report progress.
+      const deadline = Date.now() + 300000;
       while (Date.now() < deadline) {
         try { status = readJsonFile(statusPath); } catch { status = null; }
         if (status && status.generation === generation && (status.state === 'started' || status.state === 'failed')) break;
@@ -1107,6 +1139,29 @@ async function main() {
     await step('web-restart', async () => {
       const evidence = await restartWeb(2, 'web-restart.json');
       record.evidence.restart = { ...evidence, evidence: 'evidence/web-restart.json' };
+    });
+
+    await step('automation-after-restart', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('automation-after-restart', 'restarted Web launch URL, origin or session cookie is missing');
+      if (!ownerShared.automation?.a?.id) throw new LaneError('automation-after-restart', 'automation flow did not record its persisted plans');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-automation-restart'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runAutomationAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'automation-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), scriptPath: path.join(runDirs.config, 'stub-script.json'), dshHome: runDirs.dshHome, launchUrl });
+        record.evidence.automationAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('automation-after-restart: fresh browser on restarted DSH Web showed active A, completed B and paused C reconciled; A fired its persisted generation-2 due and woke the coordinator; UI re-enable of paused C registered a fresh after plan that delivered and completed; final pause stopped A for remaining checks (' + result.checksPassed + '/' + result.checksTotal + ' checks); evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'automation-after-restart.json')); } catch {}
+        record.evidence.automationAfterRestart = { status: 'failed', evidence: 'evidence/automation-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((c) => !c.ok)?.map((c) => ({ name: c.name, actual: truncate(JSON.stringify(c.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('automation-after-restart', 'project automations verification after full DSH Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/automation-after-restart.json, evidence/automation-restart-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
     });
 
     await step('owner-flow-after-restart', async () => {
