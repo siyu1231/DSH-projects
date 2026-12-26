@@ -155,6 +155,34 @@ export function t16ObservationEvents(now, sha256, size) {
   return { occurredAt, events: [event1, event2] }
 }
 
+// observations.js summarize() emits observation.summary with source=window.source (the raw window's source, here
+// screen). view() exposes that source, source:event.source, plus sourceRefs/refs, summaryVersion/version and trust.
+// `?source=summary` is only the snapshot query filter that selects summary records, never the returned source.
+// The raw snapshot API view omits kind; the personal projection adds kind='observation.summary', so a present kind
+// must be that value and absence is valid only because this same validator also requires all real view fields.
+export function observationSummaryContract(summary, { source = 'screen', count = 2, refs = [], lines = [] } = {}) {
+  const item = requireObject(summary, 'observation summary')
+  const bad = []
+  if (item.kind !== undefined && item.kind !== 'observation.summary') bad.push('kind must be observation.summary when present')
+  if (item.title !== '活动窗口摘要') bad.push('title must be 活动窗口摘要')
+  if (item.source !== source) bad.push('source must be the summarized window source ' + JSON.stringify(source) + ' (not the snapshot summary filter)')
+  if (item.summaryVersion !== 1) bad.push('summaryVersion must be 1 for the first window summary')
+  if (item.trust !== 'observation') bad.push('trust must be observation for screen observations')
+  if (!Array.isArray(item.sourceRefs)) bad.push('sourceRefs must be an array')
+  else if (item.sourceRefs.length !== refs.length || refs.some((ref) => !item.sourceRefs.includes(ref))) bad.push('sourceRefs must be exactly ' + JSON.stringify(refs))
+  if (typeof item.text !== 'string') bad.push('text must be a string')
+  else {
+    const heading = `本窗口共${count}条观察。`
+    if (!item.text.startsWith(heading)) bad.push('text must start with ' + JSON.stringify(heading))
+    else if (lines.length) {
+      const expected = [heading, ...lines].join('\n')
+      if (item.text !== expected) bad.push('text must be exactly ' + JSON.stringify(expected))
+    }
+  }
+  if (bad.length) throw new Error('observation summary contract mismatch: ' + bad.join('; '))
+  return item
+}
+
 // POST /action op=post returns only { messageId }. The owner's words and execution place live on the persisted
 // message.posted event (threadId) and the task already read from project state (computer/runner).
 export function acceptedOwnerPost(receipt, events, { threadId, text }) {

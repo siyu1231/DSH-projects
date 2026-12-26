@@ -12,6 +12,7 @@ import { cleanPng } from './files-scenario.mjs'
 import {
   PAUSED_OBSERVATION_CODE, PAUSED_OBSERVATION_MESSAGE, pausedObservationReceipt,
   OBS_APP, OBS_TITLE1, OBS_TEXT1, OBS_TITLE2, OBS_TEXT2, t16ObservationEvents, acceptedOwnerPost,
+  observationSummaryContract,
   mockGatewayResult, startedMockComputer, operationComputer, projectTaskCard, projectTaskReplies, personalHistoryReply,
   waitForMockComputerOnline,
 } from './device-contracts.mjs'
@@ -429,7 +430,8 @@ export async function runDeviceBeforeRestart(page, options) {
       if (!summary) await sleep(2000)
     }
     ev.check('scheduler summarizes the past observation window', Boolean(summary), summary ? { ref: summary.ref, title: summary.title, text: summary.text } : null, { includesBothRawRefs: true })
-    ev.check('summary follows the existing window-summary rules and content', summary.title === '活动窗口摘要' && summary.source === 'summary' && summary.text.includes('本窗口共2条观察') && summary.text.includes('MIRA_T16_OBS_TEXT') && summary.text.includes('MIRA_T16_OBS_TEXT2'), { title: summary.title, source: summary.source, text: summary.text, sourceRefs: summary.sourceRefs }, { title: '活动窗口摘要', count: 2 })
+    observationSummaryContract(summary, { source: 'screen', count: 2, refs: [rawRef1, rawRef2], lines: [`${OBS_TITLE1}：${OBS_TEXT1}`, `${OBS_TITLE2}：${OBS_TEXT2}`] })
+    ev.check('summary follows the existing window-summary rules and content', true, { title: summary.title, source: summary.source, summaryVersion: summary.summaryVersion, trust: summary.trust, text: summary.text, sourceRefs: summary.sourceRefs }, { title: '活动窗口摘要', source: 'screen', count: 2, summaryVersion: 1, trust: 'observation', rawRefs: [rawRef1, rawRef2], mockContent: [OBS_TEXT1, OBS_TEXT2] })
     shared.summaryRef = summary.ref
     await openRow(page, ev, '活动与设备')
     await waitDialogOpen(page, OBS_DIALOG, 15000, '活动与设备 dialog for summary')

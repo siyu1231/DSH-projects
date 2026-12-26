@@ -9,7 +9,8 @@ import {
 } from './container/stub-model.mjs';
 import {
   PAUSED_OBSERVATION_CODE, PAUSED_OBSERVATION_MESSAGE, pausedObservationReceipt,
-  t16ObservationEvents, acceptedOwnerPost, mockGatewayResult, mockCommandResult, startedMockComputer,
+  OBS_TITLE1, OBS_TEXT1, OBS_TITLE2, OBS_TEXT2,
+  t16ObservationEvents, observationSummaryContract, acceptedOwnerPost, mockGatewayResult, mockCommandResult, startedMockComputer,
   operationComputer, projectTaskCard, projectTaskReplies, personalHistoryReply,
   waitForMockComputerOnline,
 } from './lib/device-contracts.mjs';
@@ -280,6 +281,45 @@ test('T16 mock observations share one past window and source so the real summari
   assert.equal(events[1].title, 'MIRA_T16_OBS_TITLE2 整理报销附件');
   assert.deepEqual(events[0].media, { sha256: OBS_SHA, size: 1234, mime: 'image/png', width: 160, height: 90, chunks: [OBS_SHA] });
   assert.equal(events[1].media, undefined);
+});
+
+const SUMMARY_LINES = [`${OBS_TITLE1}：${OBS_TEXT1}`, `${OBS_TITLE2}：${OBS_TEXT2}`];
+const SUMMARY_TEXT = ['本窗口共2条观察。', ...SUMMARY_LINES].join('\n');
+const SUMMARY_SHAPE = { source: 'screen', count: 2, refs: ['hub#96', 'hub#97'], lines: SUMMARY_LINES };
+const summaryRecord = (patch = {}) => ({
+  ref: 'hub#99', title: '活动窗口摘要', source: 'screen', summaryVersion: 1, trust: 'observation',
+  text: SUMMARY_TEXT, sourceRefs: ['hub#96', 'hub#97'], ...patch,
+});
+
+test('T16 observation summary contract accepts the real API view and the personal projection kind', () => {
+  // observations.js view() is the raw snapshot API projection and omits `kind`; personal.js adds it.
+  const api = summaryRecord();
+  assert.equal(observationSummaryContract(api, SUMMARY_SHAPE), api);
+  const personal = summaryRecord({ kind: 'observation.summary' });
+  assert.equal(observationSummaryContract(personal, SUMMARY_SHAPE), personal);
+});
+
+test('T16 observation summary contract rejects the snapshot filter value and any changed summary rule or content', () => {
+  const bad = [
+    ['snapshot filter value used as source', { source: 'summary' }],
+    ['missing source', { source: undefined }],
+    ['wrong projected kind', { kind: 'observation.accepted' }],
+    ['wrong title', { title: '窗口摘要' }],
+    ['wrong count', { text: SUMMARY_TEXT.replace('本窗口共2条观察', '本窗口共3条观察') }],
+    ['missing count line', { text: SUMMARY_LINES.join('\n') }],
+    ['missing second mock observation', { text: ['本窗口共2条观察。', SUMMARY_LINES[0]].join('\n') }],
+    ['changed mock text', { text: SUMMARY_TEXT.replace(OBS_TEXT1, 'MIRA_T16_OBS_TEXT changed') }],
+    ['extra trailing content', { text: SUMMARY_TEXT + '\nextra' }],
+    ['wrong summary version', { summaryVersion: 2 }],
+    ['missing summary version', { summaryVersion: null }],
+    ['wrong trust', { trust: 'external' }],
+    ['missing sourceRefs', { sourceRefs: undefined }],
+    ['missing first raw ref', { sourceRefs: ['hub#97'] }],
+    ['extra raw ref', { sourceRefs: ['hub#96', 'hub#97', 'hub#98'] }],
+  ];
+  for (const [name, patch] of bad) {
+    assert.throws(() => observationSummaryContract(summaryRecord(patch), SUMMARY_SHAPE), /observation summary contract mismatch/, name);
+  }
 });
 
 test('T16 owner task post must return its message id and the matching persisted human message on that task thread', () => {
