@@ -29,6 +29,7 @@ import {
   WEB_CONTAINER_PORT,
   expectedContainerName,
   expectedImageTag,
+  hostRunDirectories,
   inContainerProblems,
   inspectIsolation,
   looksLikeDockerUnavailable,

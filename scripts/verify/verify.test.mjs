@@ -527,3 +527,17 @@ test('a DSH repeat-call guard after the third inbox_read keeps the GitLab MR sum
   assert.match(continued.prompt.toolResultSnippet, /gitlab_mr_change/);
   assert.match(continued.toolResults.at(-1).content, /状态变为 closed/);
 });
+
+
+// Merge 14e6f42 dropped this import while keeping its call in main(); the real lane then
+// crashed with ReferenceError before Docker started. Pin both halves of the contract.
+test('the verify entry imports hostRunDirectories from safety, which exports it', async () => {
+  const source = fs.readFileSync(path.join(SCRIPT_DIR, 'verify.mjs'), 'utf8');
+  const block = source.match(/import\s*\{([^}]*)\}\s*from\s*'\.\/lib\/safety\.mjs'/);
+  assert.ok(block, 'verify.mjs must import ./lib/safety.mjs');
+  const names = block[1].split(',').map((name) => name.trim()).filter(Boolean);
+  assert.ok(names.includes('hostRunDirectories'), 'verify.mjs safety import must include hostRunDirectories');
+  const safety = await import('./lib/safety.mjs');
+  assert.equal(typeof safety.hostRunDirectories, 'function');
+  for (const name of names) assert.ok(name in safety, 'safety.mjs must export imported name ' + name);
+});
