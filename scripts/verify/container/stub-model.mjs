@@ -55,6 +55,19 @@ export const STUB_LOOK_DRAFT = { name: STUB_LOOK_DRAFT_NAME, color: 'teal', shap
 export const STUB_SCENARIO_MODES = ['success', 'invalid-json', 'http-500', 'slow'];
 // How long a 'slow' answer keeps the stream open before finishing, unless the caller cancels first.
 export const STUB_SLOW_MS = 90_000;
+// Ticket #12: scripted personal-assistant turns over synced connector material. The stub
+// calls the real hub_search / hub_card_propose tools; it never invents search results.
+export const STUB_CONNECTOR_TRIGGER = '帮我查一下验收资料，并递一张待办卡。';
+export const STUB_CONNECTOR_ASK_TRIGGER = '现在验收资料里有什么？';
+export const STUB_CONNECTOR_RESTART_TRIGGER = '重启后再查一次验收资料。';
+export const STUB_CONNECTOR_SEARCH_QUERY = '验收';
+export const STUB_CONNECTOR_CARD_TITLE = '周五前交季度预算评审材料';
+export const STUB_CONNECTOR_CARD_BODY = '验收资料提醒：周五前提交季度预算评审材料，预算表在共享目录。';
+export const STUB_CONNECTOR_SEARCH_CALL_ID = 'call_mira_stub_connector_search';
+export const STUB_CONNECTOR_CARD_CALL_ID = 'call_mira_stub_connector_card';
+export const STUB_CONNECTOR_SUMMARY_OK = 'MIRA_CONNECTOR_SUMMARY_OK';
+export const STUB_CONNECTOR_ASK_OK = 'MIRA_CONNECTOR_ASK_OK';
+export const STUB_CONNECTOR_RESTART_OK = 'MIRA_CONNECTOR_RESTART_OK';
 export const BACKGROUND_MARKERS = [
   ['autoMemory', '你在给一位用户的个人助理整理长期记忆'],
   ['autoMemoryTidy', '你在整理一位用户的个人助理的长期记忆'],
@@ -208,11 +221,16 @@ const scenarioMatches = (control, worker) => {
   return worker === control.worker || worker.startsWith(control.worker) ? control.mode : null;
 };
 
-function planFor(body, script) {
+export function planFor(body, script) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const tools = Array.isArray(body.tools) ? body.tools.map((tool) => tool?.function?.name ?? tool?.name).filter((name) => typeof name === 'string') : [];
   const lastRole = messages.length > 0 ? messages[messages.length - 1]?.role ?? null : null;
-  const textOf = (message) => (typeof message?.content === 'string' ? message.content : JSON.stringify(message?.content ?? ''));
+  const textOf = (message) => {
+    const content = message?.content;
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) return content.map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '')).join('\n');
+    return JSON.stringify(content ?? '');
+  };
   const toolResults = toolResultsOf(messages);
   // Evidence for ticket #5: the project role prompt is frozen into the coordinator
   // system context, so it must appear in the request that offers plugin tools.
@@ -230,7 +248,6 @@ function planFor(body, script) {
   const lastUserIndex = messages.findLastIndex((message) => message?.role === 'user');
   const lastUser = lastUserIndex >= 0 ? textOf(messages[lastUserIndex]) : '';
   const toolResultAfterUser = lastUserIndex >= 0 && messages.slice(lastUserIndex + 1).some((message) => message?.role === 'tool');
-  const chatTrigger = STUB_CHAT_TRIGGERS.some((trigger) => lastUser.includes(trigger));
   const context = requestContext(body);
   // Ticket #10: Mira's role prompt and durable memory snapshot are materialized by DSH 0.3 into
   // user-role messages, so look at every message instead of assuming the last user turn is the words.
@@ -245,6 +262,19 @@ function planFor(body, script) {
   // previous final assistant reply. A tool-call continuation has no final reply yet, so its trigger
   // is still found; an older turn's trigger can never turn a plain follow-up into a memory reply.
   const isInjectedUserText = (text) => /^\s*</.test(text) || text.includes('# 个人助理') || text.includes('## 关于用户');
+  // DSH 0.3 can append a user-role time-context reminder after the human words when resuming a persisted Web
+  // conversation. Find the newest real user message instead of assuming the last role=user is what was typed;
+  // stop at a final assistant reply so an older trigger never turns an injected-only or ordinary follow-up into it.
+  let chatTrigger = false;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message?.role === 'assistant' && !(Array.isArray(message.tool_calls) && message.tool_calls.length > 0)) break;
+    if (message?.role !== 'user') continue;
+    const text = textOf(message);
+    if (isInjectedUserText(text)) continue;
+    chatTrigger = STUB_CHAT_TRIGGERS.some((trigger) => text.includes(trigger));
+    break;
+  }
   let trigger = null, triggerIndex = -1;
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
@@ -257,6 +287,18 @@ function planFor(body, script) {
     break;
   }
   const toolResultAfterTrigger = triggerIndex >= 0 && messages.slice(triggerIndex + 1).some((message) => message?.role === 'tool');
+  // Ticket #12: the newest real user message decides whether this is a connector-material turn.
+  let connectorKind = null, connectorTriggerIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message?.role === 'assistant' && !(Array.isArray(message.tool_calls) && message.tool_calls.length > 0)) break;
+    if (message?.role !== 'user') continue;
+    const text = textOf(message);
+    if (isInjectedUserText(text)) continue;
+    const found = [[STUB_CONNECTOR_TRIGGER, 'summary'], [STUB_CONNECTOR_ASK_TRIGGER, 'ask'], [STUB_CONNECTOR_RESTART_TRIGGER, 'restart']].find(([candidate]) => text.includes(candidate));
+    if (found) { connectorKind = found[1]; connectorTriggerIndex = index; }
+    break;
+  }
   const prompt = {
     projectCollab: roleAt >= 0, roleSnippet: roleAt >= 0 ? joined.slice(roleAt, roleAt + 420) : null,
     lastUserSnippet: lastUser.slice(0, 240), chatTrigger,
@@ -279,6 +321,40 @@ function planFor(body, script) {
   if (personalAssistant && tools.includes(STUB_MEMORY_TOOL_NAME) && trigger === STUB_MEMORY_RESTART_TRIGGER && aboutMemorySeen) {
     const tail = lookNameSeen ? `对花生过敏，我是${STUB_LOOK_NAME}。` : '对花生过敏。';
     return miraFinal(`MIRA_MEMORY_RESTART_OK：${tail}`, ['MIRA_MEMORY_', 'RESTART_OK：', tail]);
+  }
+  // Ticket #12: connector material is only known to the assistant through real hub_search results.
+  if (personalAssistant && connectorKind && tools.includes('hub_search')) {
+    const after = messages.slice(connectorTriggerIndex + 1);
+    const connectorCalls = [];
+    for (const message of after) {
+      if (message?.role !== 'assistant' || !Array.isArray(message.tool_calls)) continue;
+      for (const call of message.tool_calls) connectorCalls.push(call?.function?.name ?? call?.name ?? '');
+    }
+    const results = after.filter((message) => message?.role === 'tool').map(textOf);
+    const searchIndex = connectorCalls.indexOf('hub_search');
+    let items = [];
+    if (searchIndex >= 0 && typeof results[searchIndex] === 'string') {
+      const raw = results[searchIndex];
+      const candidates = [raw];
+      const start = raw.indexOf('{'), end = raw.lastIndexOf('}');
+      if (start >= 0 && end > start) candidates.push(raw.slice(start, end + 1));
+      for (const candidate of candidates) {
+        try { const parsed = JSON.parse(candidate); if (parsed && Array.isArray(parsed.items)) { items = parsed.items; break; } } catch {}
+      }
+    }
+    const parts = items.slice(0, 3).map((item) => `${item?.title ?? ''}：${String(item?.text ?? '').slice(0, 18)}`);
+    const connectorPrompt = { ...prompt, connectorKind, connectorCalls, connectorTitles: parts };
+    if (searchIndex < 0) {
+      return { mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: connectorPrompt, toolCallId: STUB_CONNECTOR_SEARCH_CALL_ID, tool: { name: 'hub_search', arguments: JSON.stringify({ query: STUB_CONNECTOR_SEARCH_QUERY, limit: 20 }) } };
+    }
+    if (connectorKind === 'summary' && !connectorCalls.includes('hub_card_propose')) {
+      const refs = [...new Set(items.map((item) => item?.ref).filter((ref) => typeof ref === 'string' && ref.startsWith('hub#')))].slice(0, 4);
+      if (refs.length === 0) return miraFinal(`${STUB_CONNECTOR_SUMMARY_OK}_EMPTY`, [`${STUB_CONNECTOR_SUMMARY_OK}_EMPTY`]);
+      return { mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: connectorPrompt, toolCallId: STUB_CONNECTOR_CARD_CALL_ID, tool: { name: 'hub_card_propose', arguments: JSON.stringify({ kind: 'next_step', title: STUB_CONNECTOR_CARD_TITLE, body: STUB_CONNECTOR_CARD_BODY, refs, level: 'board' }) } };
+    }
+    const marker = connectorKind === 'summary' ? STUB_CONNECTOR_SUMMARY_OK : connectorKind === 'ask' ? STUB_CONNECTOR_ASK_OK : STUB_CONNECTOR_RESTART_OK;
+    const reply = parts.length > 0 ? `${marker}：${parts.join('；')}` : `${marker}_EMPTY`;
+    return { mode: 'mira_final', tools, lastRole, toolResults, prompt, text: reply, chunks: [reply] };
   }
   return { mode: 'plain', text: STUB_REPLY, tools, lastRole, toolResults, prompt };
 }

@@ -644,6 +644,7 @@ export class ExternalRuntime {
       const attempt = (extra, resume) => {
         const prompt = [
           this.driver.text.rolePrompt(project, key),
+          thread?.brief?.trim() ? `当前任务：「${thread.title}」\n任务说明：${thread.brief.trim()}` : '',
           `你这次由 ${RUNTIME_LABELS[binding.runtime]} 执行${place ? `，跑在用户的电脑「${this.computers.get(place)?.name ?? ''}」（${COMPUTER_PLATFORMS[this.computers.get(place)?.platform] ?? ''}）上，当前文件夹就是这个项目在这台电脑上的文件夹` : ''}。平台工具在名为 mira-project 的 MCP 服务里。先 inbox_read 读取收件箱。最终文字不会自动进入项目记录；要对用户说就用 post_message，要更新任务就用 update_card，不需要回复就用 no_reply。你只能操作当前任务。${place ? '只在当前文件夹里改东西。做好的文件要交到项目里用 artifact_publish，source_path 写相对当前文件夹的路径；要用项目的共享文件，用 project_files_fetch 取到当前文件夹。' : ''}`,
           this.computers?.hereText?.('executor'),
           this.driver.text.wakeText(project, key, unread, reason, extra),

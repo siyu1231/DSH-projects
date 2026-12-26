@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startStub, STUB_MODEL_ID } from './stub-model.mjs';
+import { startConnectorMock, ensureConnectorPrivateFiles } from './connector-mock.mjs';
 import { REQUIRED_CONTAINER_ENV, STUB_PORT, VERIFY_DIR, WEB_CONTAINER_PORT, inContainerProblems } from '../lib/safety.mjs';
 
 const logsDir = path.join(VERIFY_DIR, 'logs');
@@ -49,8 +50,37 @@ try {
   // Ticket #11: background scenario control (success / invalid-json / http-500 / slow) lives in the control dir.
   const controlDir = path.join(VERIFY_DIR, 'control');
   fs.mkdirSync(controlDir, { recursive: true });
+  // Ticket #14: local Claude Code / Codex CLI stubs. Only these wrappers are put in front of
+  // the Web process PATH; they exec the deterministic stub inside /verify, never a real CLI.
+  const binDir = path.join(VERIFY_DIR, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  const cliStub = path.join(VERIFY_DIR, 'harness', 'container', 'external-cli-stub.mjs');
+  const wrappers = {};
+  for (const provider of ['claude', 'codex']) {
+    const wrapper = path.join(binDir, provider);
+    fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${cliStub}" ${provider} "$@"\n`);
+    fs.chmodSync(wrapper, 0o755);
+    wrappers[provider] = wrapper;
+  }
+  fs.writeFileSync(path.join(logsDir, 'external-cli-wrappers.json'), JSON.stringify({ node: process.execPath, stub: cliStub, wrappers, pathPrefix: binDir }, null, 2) + '\n');
   const stub = await startStub({ port: STUB_PORT, host: '127.0.0.1', logPath: path.join(logsDir, 'model-stub.log'), controlPath: path.join(controlDir, 'stub-scenario.json'), scriptPath: path.join(VERIFY_DIR, 'config', 'stub-script.json') });
   log(`model stub listening on 127.0.0.1:${stub.port} model=${STUB_MODEL_ID}`);
+  // Ticket #12: connector settings/credentials are private files owned by this container uid (0700/0600).
+  // The Feishu and mail mocks are local loopback services kept alive across DSH Web restarts.
+  let connectorMock = null;
+  try {
+    ensureConnectorPrivateFiles();
+    connectorMock = await startConnectorMock({ controlPath: path.join(controlDir, 'connector-scenario.json'), logPath: path.join(logsDir, 'connector-mock.log') });
+    log(`connector mock listening on 127.0.0.1:${connectorMock.ports.feishu} feishu, 127.0.0.1:${connectorMock.ports.mail} mail`);
+  } catch (error) {
+    try { await connectorMock?.close(); } catch {}
+    await stub.close();
+    process.exit(fail(`connector mock startup failed: ${error.stack ?? error}`));
+  }
+  const closeServices = async () => {
+    try { await connectorMock?.close(); } catch {}
+    try { await stub.close(); } catch {}
+  };
 
   // The host writes runtime.json only after it has inspected the container,
   // finished npm install and dumped the composed config.
@@ -58,7 +88,7 @@ try {
   const waitStarted = Date.now();
   while (!fs.existsSync(runtimePath)) {
     if (Date.now() - waitStarted > 45 * 60 * 1000) {
-      await stub.close();
+      await closeServices();
       process.exit(fail('timed out waiting for runtime.json'));
     }
     await sleep(250);
@@ -66,17 +96,17 @@ try {
   const runtime = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
   const hostPort = String(runtime.hostPort ?? '');
   if (!/^[0-9]+$/.test(hostPort) || Number(hostPort) <= 0) {
-    await stub.close();
+    await closeServices();
     process.exit(fail(`invalid host port in runtime.json: ${JSON.stringify(runtime.hostPort)}`));
   }
   const ip = containerIpv4();
   if (!ip) {
-    await stub.close();
+    await closeServices();
     process.exit(fail('no non-internal IPv4 interface found for the DSH Web listener'));
   }
   const dshEntry = path.join(VERIFY_DIR, 'install', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
   if (!fs.existsSync(dshEntry)) {
-    await stub.close();
+    await closeServices();
     process.exit(fail(`DSH entry not found after install: ${dshEntry}`));
   }
   const origin = `http://127.0.0.1:${hostPort}`;
@@ -106,7 +136,9 @@ try {
   const ENV_ALLOW = { MIRA_DIGEST_QUIET_MS: /^\d+$/, MIRA_DIGEST_MAX_MS: /^\d+$/ };
   const spawnWeb = (gen) => {
     log(`starting DSH Web generation=${gen}: node ${args.join(' ')}`);
-    const child = spawn(process.execPath, args, { cwd: VERIFY_DIR, env: { ...process.env, ...webEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Ticket #14: the Web process (and every generation after a restart) sees /verify/bin first on PATH,
+    // so Runtime.available() and the external runtime find the local CLI stubs.
+    const child = spawn(process.execPath, args, { cwd: VERIFY_DIR, env: { ...process.env, ...webEnv, PATH: `${binDir}${process.env.PATH ? ':' + process.env.PATH : ''}` }, stdio: ['ignore', 'pipe', 'pipe'] });
     current = child;
     log(`DSH Web generation=${gen} spawned pid=${child.pid}`);
     child.stdout.on('data', (chunk) => { webLog.write(chunk); process.stdout.write(chunk); });
@@ -116,7 +148,7 @@ try {
       log(`DSH exited generation=${gen} pid=${child.pid} code=${code} signal=${signal}`);
       // A supervised restart owns this exit; the watcher below starts the next generation.
       if (stopping || restarting) return;
-      try { await stub.close(); } catch {}
+      await closeServices();
       webLog.end(() => process.exit(code ?? 1));
     });
     return child;

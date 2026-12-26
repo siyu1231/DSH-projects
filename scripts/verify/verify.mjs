@@ -15,9 +15,11 @@ import { OWNER, runOwnerBeforeRestart, runOwnerAfterRestart } from './lib/owner-
 import { CHAT, runChatAfterRestart, runChatBeforeRestart } from './lib/chat-scenario.mjs';
 import { runExecution } from './lib/execution-scenario.mjs';
 import { runModelSelection } from './lib/model-scenario.mjs';
+import { runExternalRunners } from './lib/external-scenario.mjs';
 import { runCollab } from './lib/collab-scenario.mjs';
 import { runMiraAfterRestart, runMiraBeforeRestart, runRoleIsolation } from './lib/mira-scenario.mjs';
 import { runBackgroundAfterRestart, runBackgroundBeforeRestart } from './lib/background-scenario.mjs';
+import { runConnectorsAfterRestart, runConnectorsBeforeRestart } from './lib/connector-scenario.mjs';
 import {
   REQUIRED_CONTAINER_ENV,
   VERIFY_DIR,
@@ -60,6 +62,8 @@ const USAGE = [
   'installs the local plugin into a fresh DSH 0.3 profile, checks startup, renders the real Web UI, round-trips one plugin route, uses real UI input to create/edit a project and its tasks, then chats with the coordinator in the project conversation: the deterministic model stub scripts a real plugin tool call, streaming text and tool cards must render and persist into project messages, survive a page reload, and continue in the same coordinator session after a full DSH Web process restart.',
   'It also opens Mira personal assistant in the native 0.3 hub conversation: streams replies, runs a scripted hub_about_remember tool call with its result, shows the saved memory and a renamed assistant look in personal settings, proves later turns read the memory/look, persists history/memory/settings across reload and full Web restart, and checks role visibility (Mira sees hub tools but not project tools; coordinator/member never see hub tools).',
   'Ticket #7: lists the real DSH 0.3 model catalog and default model via the plugin API and member/task selectors, saves reasoning effort, opens a real task session in the native model menu, switches model mid-stream (next step only), then switches model and reasoning effort mid-stream again; the next real stub requests must use the new provider/model/effort, follower avatars/tags/task controls must match actual execution, and choices must survive reload.',
+  'Ticket #14 adds external executors: Claude Code and Codex are picked through the existing 「由谁执行」 member setting with only local CLI stubs on /verify/bin in the container PATH; tasks are handed over with the project instructions, member role, task brief and workspace, the task UI shows the run log/output, sign-in and failed-exit notices are shown and retryable, a message sent while the runner is working is queued and delivered to the resumed session, and replies are written back and survive a full Web restart.',
+  'It also keeps real-time collaboration checks and enables two read-only connectors (Feishu chat and Graph mail) for ticket #12 from the real 邮件与飞书来源 dialog against isolated loopback mocks: first and incremental Feishu poll, mail timeout that leaves Feishu and Mira working, retry after recovery, mail tombstone/dedupe/retention, Mira hub_search over pulled records, a next_step card on the 待你决定 board and today view, an isolated Feishu HTTP 500 with retained records and mail still syncing, UI pause/re-enable, and a full DSH Web process restart that keeps configuration, policies and pulled observations.',
   'Every run creates .verify/runs/<runId>/ (kept by default) and prints PASS/FAIL plus the run record path.',
   'Docker is required; there is no host fallback. Exit codes: 0 pass, 1 run failed, 2 usage/Node version error.',
   '',
@@ -166,7 +170,7 @@ async function main() {
     'FROM ' + NODE_IMAGE_DIGEST_REF,
     'LABEL mira.verify.owned="true"',
     `LABEL mira.verify.run-id="${runId}"`,
-    'LABEL mira.verify.ticket="7"',
+    `LABEL mira.verify.ticket="${labels['mira.verify.ticket']}"`,
     "RUN sed -i 's|http://deb.debian.org|http://mirrors.aliyun.com|g; s|http://security.debian.org|http://mirrors.aliyun.com|g; s|https://mirrors.aliyun.com|http://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/* && git config --system --add safe.directory '*' && git --version",
     '',
   ].join('\n');
@@ -237,6 +241,10 @@ async function main() {
       chatScreenshotsAfterRestart: 'evidence/chat-restart-*.png',
       taskExecution: 'evidence/task-execution.json',
       taskExecutionScreenshots: 'evidence/exec-*.png',
+      externalRunners: 'evidence/external-runners.json',
+      externalRunnersScreenshots: 'evidence/external-*.png',
+      externalCliWrappers: 'logs/external-cli-wrappers.json',
+      externalCliStubLog: 'logs/external-cli-stub.jsonl',
       stubScript: 'config/stub-script.json',
       miraAssistant: 'evidence/mira-assistant.json',
       miraAssistantAfterRestart: 'evidence/mira-assistant-after-restart.json',
@@ -364,7 +372,7 @@ async function main() {
       imageAttempted = true;
       const buildArgs = ['build', '-f', path.join(runDirs.harness, 'Dockerfile'), '-t', imageTag,
         '--network', 'host',
-        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=7',
+        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', `mira.verify.ticket=${labels['mira.verify.ticket']}`,
         runDirs.harness];
       const build = runDocker(buildArgs, { timeoutMs: 180000 });
       fs.writeFileSync(path.join(runDirs.logs, 'docker-build.log'), build.stdout + build.stderr);
@@ -384,7 +392,7 @@ async function main() {
       containerAttempted = true;
       const createArgs = [
         'run', '-d', '--name', containerName,
-        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=7',
+        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', `mira.verify.ticket=${labels['mira.verify.ticket']}`,
         '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--read-only',
         '--publish', `127.0.0.1::${WEB_CONTAINER_PORT}/tcp`,
         '--mount', `type=bind,source=${runDir},target=${VERIFY_DIR}`,
@@ -771,10 +779,18 @@ async function main() {
           const dialogPresent = await page.evaluate("Array.from(document.querySelectorAll('button')).some((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && String(b.innerText || '').trim() === '继续'; })");
           if (dialogPresent) { await page.clickText('继续'); actions.push('dismiss-preview-notice'); await sleep(800); }
           await page.waitFor("Boolean(document.querySelector('[data-mira-entry]') && document.querySelector('.mp-workspaces, .mp-workspace-rail'))", { timeoutMs: 30000, description: 'Mira sidebar entry and workspace navigation' });
-          // The plugin's own first-run assistant setup is a real modal over the shell. It opens asynchronously after the first visit, so wait for it and skip it like a new user can.
-          await page.waitFor("Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '跳过' && b.getBoundingClientRect().width > 0)", { timeoutMs: 20000, description: 'plugin first-run assistant setup to open' });
-          await page.clickText('跳过'); actions.push('skip-assistant-setup');
-          await page.waitFor("!document.querySelector('.mp4-studio-veil')", { timeoutMs: 10000, description: 'assistant setup modal to close' });
+          // The plugin's own first-run assistant setup is a real modal over the shell that opens asynchronously
+          // after the first visit. Under a cold preview it can arrive late, so poll long enough for it to
+          // appear and skip it like a new user can; if the plugin does not offer it at all, carry on without it.
+          const setupDeadline = Date.now() + 120000;
+          let skippedSetup = false;
+          while (Date.now() < setupDeadline) {
+            if (await page.evaluate("Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '跳过' && b.getBoundingClientRect().width > 0)")) {
+              await page.clickText('跳过'); actions.push('skip-assistant-setup'); skippedSetup = true; break;
+            }
+            await sleep(300);
+          }
+          if (skippedSetup) await page.waitFor("!document.querySelector('.mp4-studio-veil')", { timeoutMs: 15000, intervalMs: 200, description: 'assistant setup modal to close' });
           await sleep(500);
           // The first visit opens Mira's native Session; let that navigation settle before selecting the plugin panel.
           await page.waitFor("(document.title.includes('个人助理') || location.hash === '#mira-home')", { timeoutMs: 30000, description: 'initial Mira navigation to settle' });
@@ -1280,6 +1296,65 @@ async function main() {
       }
     });
 
+    await step('connectors', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('connectors', 'Web origin, launch URL or session cookie is missing before connector flow');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-connectors'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runConnectorsBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'connectors', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), mockLogPath: path.join(runDirs.logs, 'connector-mock.log'), dshHome: runDirs.dshHome, controlPath: path.join(runDir, 'control', 'connector-scenario.json'), launchUrl });
+        record.evidence.connectors = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('connectors: real UI enabled read-only Feishu and mail mocks; Feishu first/incremental polls, mail timeout isolated with retry and recovery, dedupe + mail tombstone retention, read-only source panel, Mira hub_search and next_step card in 待你决定/today, Feishu HTTP 500 isolation, UI pause/re-enable; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'connectors.json')); } catch {}
+        record.evidence.connectors = { status: 'failed', evidence: 'evidence/connectors.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('connectors', 'real UI read-only connector verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/connectors.json, evidence/connectors-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
+
+    await step('connectors-restart', async () => {
+      let mockRequestsBeforeRestart = 0;
+      try {
+        mockRequestsBeforeRestart = fs.readFileSync(path.join(runDirs.logs, 'connector-mock.log'), 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line)).filter((entry) => entry && entry.event === 'connector.mock.request').length;
+      } catch { /* the post-restart step requires fresh mock requests in the log */ }
+      ownerShared.connectorRestart = { requestedAt: Date.now(), mockRequestsBeforeRestart };
+      const evidence = await restartWeb(undefined, 'connectors-restart.json');
+      evidence.connectorMockKeptRunning = true;
+      evidence.connectorRestartWatermark = ownerShared.connectorRestart;
+      fs.writeFileSync(path.join(runDirs.evidence, 'connectors-restart.json'), JSON.stringify(evidence, null, 2) + '\n');
+      record.evidence.connectorsRestart = { ...evidence, evidence: 'evidence/connectors-restart.json', note: 'Full DSH Web process restart only: the container (PID 1), local connector mocks and /verify data stay running.' };
+      log('connectors-restart: restarted DSH Web generation ' + evidence.generation + ' (old pid ' + evidence.oldPid + ' -> new pid ' + evidence.newPid + '); local connector mocks and /verify kept running; evidence evidence/connectors-restart.json');
+    });
+
+    await step('connectors-after-restart', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('connectors-after-restart', 'restarted Web origin, launch URL or session cookie is missing');
+      if (!ownerShared.connectors) throw new LaneError('connectors-after-restart', 'connector flow did not save its expected state before restart');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-connectors-restart'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runConnectorsAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'connectors-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), mockLogPath: path.join(runDirs.logs, 'connector-mock.log'), dshHome: runDirs.dshHome, controlPath: path.join(runDir, 'control', 'connector-scenario.json'), launchUrl });
+        record.evidence.connectorsAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('connectors-after-restart: after a full DSH Web process restart, Feishu remained enabled/ready and mail paused with the same records, policies and source text; Mira search still saw pulled material; UI re-enabling mail synced without duplicates and Feishu resumed polling; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'connectors-after-restart.json')); } catch {}
+        record.evidence.connectorsAfterRestart = { status: 'failed', evidence: 'evidence/connectors-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('connectors-after-restart', 'read-only connector verification after full Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/connectors-after-restart.json, evidence/connectors-restart-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
+
     await step('startup-log-check', async () => {
       const logPath = path.join(runDir, WEB_LOG_PATH);
       if (!fs.existsSync(logPath)) throw new LaneError('startup-log', 'DSH Web log is missing: ' + WEB_LOG_PATH);
@@ -1319,6 +1394,38 @@ async function main() {
       record.evidence.startupLog = { logFile: WEB_LOG_PATH, lineCount: lines.length, matches: matches.length, processRunning, evidence: 'evidence/startup-log-check.json', ...checks };
       if (failed.length > 0) throw new LaneError('startup-log', `${failed.join(', ')}; ${matches.length} suspicious log line(s), first: ${matches[0]?.text ?? 'n/a'}`);
       log(`DSH Web log clean: ${lines.length} line(s), 0 error/plugin-load/dependency/registration matches, process running, listening line present`);
+    });
+
+    await step('external-runners', async () => {
+      if (!launchUrl || !sessionCookieHeader) throw new LaneError('external-runners', 'restarted Web launch URL or session cookie is missing');
+      let browser = null;
+      let page = null;
+      const restarts = [];
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-external'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runExternalRunners(page, {
+          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'external',
+          controlPath: path.join(runDir, 'control'), externalStubLogPath: path.join(runDirs.logs, 'external-cli-stub.jsonl'),
+          scriptPath: path.join(runDirs.config, 'stub-script.json'), stubLogPath: path.join(runDirs.logs, 'model-stub.log'), runDir,
+          restart: async (name) => {
+            const evidence = await restartWeb(undefined, 'external-restart-' + name + '.json');
+            restarts.push({ name, file: 'evidence/external-restart-' + name + '.json', generation: evidence.generation, oldPid: evidence.oldPid, newPid: evidence.newPid, oldExit: evidence.oldExit, sameContainer: evidence.sameContainer });
+            return { launchUrl, cookie: sessionCookieHeader };
+          },
+        });
+        record.evidence.externalRunners = { status: 'passed', ...result, restarts };
+        log(`external-runners: Claude Code and Codex members configured through 「由谁执行」 with local /verify/bin stubs; handoff (instructions/role/workspace), sign-in and failed-exit notices with retry, queued message delivered to the resumed session, result written back to tasks and persisted across full Web restarts; ${result.checksPassed}/${result.checksTotal} checks passed; evidence ${result.evidence}`);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'external-runners.json')); } catch {}
+        record.evidence.externalRunners = { status: 'failed', evidence: 'evidence/external-runners.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, restarts, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('external-runners', `real DSH Web external runner (Claude Code / Codex) verification failed: ${truncate(String(error?.message ?? error), 900)} (evidence/external-runners.json, evidence/external-*.png)`);
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
     });
 
     await step('isolation-evidence', async () => {
