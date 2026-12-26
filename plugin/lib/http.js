@@ -252,6 +252,20 @@ function eventLine(project, thread, event) {
       } catch { /* plain tool text */ }
       return { text: `外部执行：${String(label).slice(0, 180)}`, tone: 'neutral' }
     }
+    case 'gitlab.issue.linked':
+      return event.threadId === thread.id ? { text: `关联了 GitLab Issue #${event.issue.iid}「${event.issue.title}」`, tone: 'neutral' } : undefined
+    case 'gitlab.issue.changed':
+      return event.threadId === thread.id ? { text: `GitLab Issue #${event.issue.iid} 状态变为「${({ opened: '打开', closed: '已关闭' })[event.issue.state] ?? event.issue.state}」`, tone: 'neutral' } : undefined
+    case 'gitlab.mr.changed':
+      return event.threadId === thread.id ? { text: `GitLab MR !${event.remote.iid} 状态变为「${({ opened: '打开', closed: '已关闭', merged: '已合并', locked: '已锁定' })[event.remote.state] ?? event.remote.state}」`, tone: 'neutral' } : undefined
+    case 'gitlab.note.received':
+      return event.threadId === thread.id ? { text: `GitLab 评论（${event.note.author?.name ?? 'GitLab 用户'}）：${event.note.body}`, tone: 'neutral' } : undefined
+    case 'gitlab.note.posted':
+      return event.threadId === thread.id ? { text: `你评论了 GitLab ${event.target === 'issue' ? 'Issue' : 'MR'} #${event.iid}：${event.note.body}`, tone: 'neutral' } : undefined
+    case 'gitlab.sync.failed':
+      return event.threadId === thread.id ? { text: `GitLab 同步失败：${event.error}`, tone: 'error' } : undefined
+    case 'gitlab.synced':
+      return event.threadId === thread.id ? { text: 'GitLab 同步已恢复', tone: 'neutral' } : undefined
     case 'wake.scheduled':
       return event.threadId === thread.id ? { text: `定了提醒：${new Date(event.dueAt).toLocaleString('zh-CN', { hour12: false })}，${event.note}`, tone: 'neutral' } : undefined
     case 'wake.fired':
@@ -738,6 +752,18 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'publishThread': {
             if (!gitlab) throw new Error('GitLab 服务尚未就绪')
             return json(await gitlab.publish(body.projectId, body.threadId))
+          }
+          case 'linkIssue': {
+            if (!gitlab) throw new Error('GitLab 服务尚未就绪')
+            return json(await gitlab.linkIssue(body.projectId, body.threadId, body.iid))
+          }
+          case 'commentThread': {
+            if (!gitlab) throw new Error('GitLab 服务尚未就绪')
+            return json(await gitlab.comment(body.projectId, body.threadId, body.text))
+          }
+          case 'syncGitlab': {
+            if (!gitlab) throw new Error('GitLab 服务尚未就绪')
+            return json(await gitlab.syncNow(body.projectId, body.threadId))
           }
           case 'miraRun': return json(actions.miraRun(body))
           case 'cardAction': return json(body.projectId === HUB_ID ? hubOnly().cardAction(body) : actions.cardAction(body))

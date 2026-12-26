@@ -4,6 +4,7 @@ import { promisify } from 'node:util'
 import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { COORDINATOR } from './store.js'
 
 const execute = promisify(execFile)
 const FIELDS = new Set(['url', 'project', 'remote', 'targetBranch', 'tokenEnv'])
@@ -37,6 +38,8 @@ export class GitLabWorkflow {
     this.abort = new AbortController()
     this.stopped = false
     this.publishReadbackDelays = options.publishReadbackDelays ?? [200, 600, 1600, 3000]
+    this.pollIntervalMs = options.pollIntervalMs ?? 15_000
+    this.polling = false
   }
 
   clean(error, config) {
@@ -60,12 +63,21 @@ export class GitLabWorkflow {
   }
 
   context(projectId, threadId) {
+    const target = this.target(projectId, threadId)
+    if (!target.thread.workspace || target.thread.workspace.status !== 'ready') throw new Error('GitLab 交付需要已经就绪的独立 worktree')
+    return target
+  }
+
+  target(projectId, threadId) {
     if (this.stopped) throw new Error('GitLab 服务已停止')
     const project = this.store.get(projectId), thread = project.threads.get(threadId)
     if (!thread) throw new Error('没有这个线程')
     if (!project.gitlab) throw new Error('项目尚未配置 GitLab')
-    if (!thread.workspace || thread.workspace.status !== 'ready') throw new Error('GitLab 交付需要已经就绪的独立 worktree')
     return { project, thread, config: project.gitlab }
+  }
+
+  inbound(project, thread, fields) {
+    return this.actions.commit(project.id, { ...fields, threadId: thread.id, to: [COORDINATOR] }, 'gitlab')
   }
 
   async git(directory, ...args) {
@@ -112,11 +124,17 @@ export class GitLabWorkflow {
   async request(config, endpoint, method = 'GET', body) {
     const token = this.env[config.tokenEnv]
     if (!token) throw new Error(`DSH 环境缺少 ${config.tokenEnv}，未发送 GitLab 请求`)
-    const response = await this.fetch(`${config.url}/api/v4/projects/${encodeURIComponent(config.project)}${endpoint}`, {
-      method, redirect: 'error', signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(30_000)]),
-      headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    })
+    let response
+    try {
+      response = await this.fetch(`${config.url}/api/v4/projects/${encodeURIComponent(config.project)}${endpoint}`, {
+        method, redirect: 'error', signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(30_000)]),
+        headers: { 'PRIVATE-TOKEN': token, 'content-type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      })
+    } catch (error) {
+      const code = error?.cause?.code ?? error?.code ?? error?.name ?? error?.message ?? '网络错误'
+      throw new Error(`GitLab 不可达（${config.url}）：${code}`)
+    }
     const data = await response.json().catch(() => ({}))
     if (!response.ok) throw new Error(`GitLab HTTP ${response.status}：${JSON.stringify(data.message ?? data.error ?? data).slice(0, 300)}`)
     return data
@@ -161,7 +179,7 @@ export class GitLabWorkflow {
         mr = await this.request(config, `/merge_requests/${mr.iid}`)
       }
       if (mr.sha !== sha || mr.source_branch !== thread.workspace.branch || mr.target_branch !== config.targetBranch) throw new Error('GitLab 尚未反映本次交付的提交或分支，请稍后重试发布')
-      this.record(project, thread, 'mr.published', { iid: mr.iid, url: url.href, sha, branch: thread.workspace.branch, targetBranch: config.targetBranch })
+      this.record(project, thread, 'mr.published', { iid: mr.iid, url: url.href, sha, state: mr.state ?? 'opened', branch: thread.workspace.branch, targetBranch: config.targetBranch })
       return thread.gitlab
     } catch (error) {
       const message = this.clean(error, config)
@@ -209,6 +227,150 @@ export class GitLabWorkflow {
       const message = this.clean(error, config)
       this.record(project, thread, 'mr.merge.failed', { error: message })
       throw new Error(message)
+    }
+  }
+
+  remoteUrl(config, raw, label) {
+    let url
+    try { url = new URL(raw) } catch { throw new Error(`GitLab 返回的 ${label} 链接无效`) }
+    if (!['http:', 'https:'].includes(url.protocol) || url.origin !== new URL(config.url).origin) throw new Error(`GitLab 返回的 ${label} 链接与配置的服务地址不符`)
+    return url.href
+  }
+
+  remoteIid(value, label) {
+    const iid = Number(value)
+    if (!Number.isInteger(iid) || iid <= 0) throw new Error(`GitLab 返回的 ${label} 编号无效`)
+    return iid
+  }
+
+  issueFields(config, issue, expectedIid) {
+    if (!issue || typeof issue !== 'object' || Array.isArray(issue)) throw new Error('GitLab 返回的 Issue 数据无效')
+    const iid = this.remoteIid(issue.iid, 'Issue')
+    if (expectedIid !== undefined && iid !== expectedIid) throw new Error('GitLab 返回了其他 Issue，已停止关联')
+    if (!['opened', 'closed'].includes(issue.state)) throw new Error('GitLab 返回了未知的 Issue 状态')
+    return {
+      iid, title: String(issue.title ?? '').slice(0, 500), state: issue.state,
+      labels: Array.isArray(issue.labels) ? issue.labels.map(label => typeof label === 'string' ? label : label?.name).filter(Boolean).map(String) : [],
+      webUrl: this.remoteUrl(config, issue.web_url, 'Issue'), updatedAt: issue.updated_at ?? null,
+    }
+  }
+
+  mrFields(config, mr, expectedIid) {
+    if (!mr || typeof mr !== 'object' || Array.isArray(mr)) throw new Error('GitLab 返回的 MR 数据无效')
+    const iid = this.remoteIid(mr.iid, 'MR')
+    if (expectedIid !== undefined && iid !== expectedIid) throw new Error('GitLab 返回了其他 MR，已停止同步')
+    if (!['opened', 'closed', 'merged', 'locked'].includes(mr.state)) throw new Error('GitLab 返回了未知的 MR 状态')
+    return {
+      iid, title: String(mr.title ?? '').slice(0, 500), state: mr.state,
+      sha: typeof mr.sha === 'string' && mr.sha ? mr.sha : null,
+      webUrl: this.remoteUrl(config, mr.web_url, 'MR'), updatedAt: mr.updated_at ?? null,
+    }
+  }
+
+  async linkIssue(projectId, threadId, rawIid) {
+    const { project, thread, config } = this.target(projectId, threadId)
+    const match = /^#?(\d{1,9})$/.exec(String(rawIid ?? '').trim())
+    const iid = match ? Number(match[1]) : 0
+    if (!Number.isInteger(iid) || iid <= 0) throw new Error('请输入有效的 GitLab Issue 编号，例如 #5')
+    return this.serial(project.id, thread.id, async () => {
+      try {
+        const issue = this.issueFields(config, await this.request(config, `/issues/${iid}`), iid)
+        const notes = await this.request(config, `/issues/${iid}/notes?per_page=100&order_by=created_at&sort=asc`)
+        if (!Array.isArray(notes)) throw new Error('GitLab 返回的评论列表无效')
+        const cursor = notes.reduce((max, note) => Number.isInteger(Number(note?.id)) ? Math.max(max, Number(note.id)) : max, 0)
+        this.record(project, thread, 'gitlab.issue.linked', { issue, cursor })
+        return { ok: true, issue }
+      } catch (error) { throw new Error(this.clean(error, config)) }
+    })
+  }
+
+  async comment(projectId, threadId, rawText) {
+    const { project, thread, config } = this.target(projectId, threadId)
+    const text = String(rawText ?? '').trim()
+    if (!text) throw new Error('评论内容不能为空')
+    if (text.length > 10_000) throw new Error('评论内容不能超过 10000 字')
+    const state = thread.gitlab
+    const target = state?.issue ? 'issue' : state?.iid ? 'merge_request' : null
+    if (!target) throw new Error('任务还没有关联 issue 或 MR，无法发表评论')
+    const iid = target === 'issue' ? state.issue.iid : state.iid
+    return this.serial(project.id, thread.id, async () => {
+      try {
+        const path = target === 'issue' ? 'issues' : 'merge_requests'
+        const posted = await this.request(config, `/${path}/${iid}/notes`, 'POST', { body: text })
+        const id = this.remoteIid(posted?.id, '评论')
+        const note = { id, body: String(posted.body ?? text).slice(0, 10_000), author: { name: '你' }, createdAt: posted.created_at ?? null, own: true }
+        this.record(project, thread, 'gitlab.note.posted', { target, iid, note, by: { kind: 'human', id: 'owner' } })
+        return { ok: true, note }
+      } catch (error) { throw new Error(this.clean(error, config)) }
+    })
+  }
+
+  async syncNow(projectId, threadId) {
+    return this.serial(projectId, threadId, () => this.syncThread(projectId, threadId))
+  }
+
+  async syncAll() {
+    const tasks = []
+    for (const project of this.store.projects.values()) {
+      if (!project.gitlab) continue
+      for (const thread of project.threads.values()) {
+        if (thread.gitlab?.iid || thread.gitlab?.issue) tasks.push(this.syncNow(project.id, thread.id))
+      }
+    }
+    return Promise.allSettled(tasks)
+  }
+
+  async syncThread(projectId, threadId) {
+    const { project, thread, config } = this.target(projectId, threadId)
+    try {
+      const state = thread.gitlab
+      if (!state?.iid && !state?.issue) {
+        if (state?.sync) this.record(project, thread, 'gitlab.synced', {})
+        return { ok: true }
+      }
+      let mr, issue
+      if (state.iid) mr = this.mrFields(config, await this.request(config, `/merge_requests/${state.iid}`), state.iid)
+      if (state.issue) issue = this.issueFields(config, await this.request(config, `/issues/${state.issue.iid}`), state.issue.iid)
+      if (mr) {
+        const previous = state.remote
+        // mr.published records state/sha only; don't report metadata enrichment as an external MR change.
+        const changed = !previous || ['state', 'sha'].some(key => (previous[key] ?? null) !== (mr[key] ?? null))
+          || ['title', 'webUrl', 'updatedAt'].some(key => previous[key] != null && previous[key] !== mr[key])
+        if (changed) this.inbound(project, thread, { type: 'gitlab.mr.changed', iid: state.iid, remote: mr })
+      }
+      if (issue) {
+        const previous = state.issue
+        const changed = ['title', 'state', 'webUrl', 'updatedAt'].some(key => (previous[key] ?? null) !== (issue[key] ?? null))
+          || JSON.stringify(previous.labels ?? []) !== JSON.stringify(issue.labels)
+        if (changed) this.inbound(project, thread, { type: 'gitlab.issue.changed', issue })
+      }
+      if (state.iid) await this.syncNotes(config, project, thread, 'merge_request', state.iid)
+      if (state.issue) await this.syncNotes(config, project, thread, 'issue', state.issue.iid)
+      if (this.store.get(project.id).threads.get(thread.id)?.gitlab?.sync) this.record(project, thread, 'gitlab.synced', {})
+      return { ok: true, ...(mr ? { remote: mr } : {}), ...(issue ? { issue } : {}) }
+    } catch (error) {
+      const message = this.clean(error, config)
+      this.record(project, thread, 'gitlab.sync.failed', { error: message })
+      throw new Error(message)
+    }
+  }
+
+  async syncNotes(config, project, thread, target, iid) {
+    const path = target === 'issue' ? 'issues' : 'merge_requests'
+    const notes = await this.request(config, `/${path}/${iid}/notes?per_page=100&order_by=created_at&sort=asc`)
+    if (!Array.isArray(notes)) throw new Error('GitLab 返回的评论列表无效')
+    const key = `${target}:${iid}`
+    let cursor = Number(this.store.get(project.id).threads.get(thread.id)?.gitlab?.notes?.[key] ?? 0)
+    for (const item of notes) {
+      const id = this.remoteIid(item?.id, '评论')
+      if (id <= cursor || item.system === true) continue
+      cursor = id
+      const body = String(item.body ?? '').trim()
+      if (!body) continue
+      this.inbound(project, thread, {
+        type: 'gitlab.note.received', target, iid,
+        note: { id, body: body.slice(0, 4000), author: { name: String(item.author?.name ?? item.author?.username ?? 'GitLab 用户'), username: String(item.author?.username ?? '') }, createdAt: item.created_at ?? null },
+      })
     }
   }
 
@@ -261,6 +423,12 @@ export class GitLabWorkflow {
       task?.catch(error => this.logger.warn('mira-projects: GitLab workflow', error.message))
     })
     this.recover().catch(error => this.logger.warn('mira-projects: GitLab recovery', error.message))
-    return () => { this.stopped = true; off(); this.abort.abort() }
+    const timer = setInterval(() => {
+      if (this.stopped || this.polling) return
+      this.polling = true
+      this.syncAll().catch(error => this.logger.warn('mira-projects: GitLab sync', error.message)).finally(() => { this.polling = false })
+    }, Math.max(50, this.pollIntervalMs))
+    timer.unref?.()
+    return () => { this.stopped = true; off(); clearInterval(timer); this.abort.abort() }
   }
 }

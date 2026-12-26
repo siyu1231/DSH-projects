@@ -1,66 +1,93 @@
-// Bounded handshake regression for the shared Chrome/CDP harness (Node 24 built-ins only).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { connectCdpSocket } from './lib/browser-driver.mjs';
+import { openDevToolsSocket } from './lib/browser-driver.mjs';
+
+const TRACKED = new Set(['open', 'error', 'close']);
 
 class FakeSocket extends EventTarget {
-  constructor() { super(); this.closeCalls = 0; }
-  close() { this.closeCalls += 1; }
-  emit(type) { this.dispatchEvent(new Event(type)); }
+  static behaviors = [];
+  static created = [];
+
+  constructor(url) {
+    super();
+    this.url = url;
+    this.closed = false;
+    this.listeners = new Map();
+    FakeSocket.created.push(this);
+    const behavior = FakeSocket.behaviors.shift() ?? 'pending';
+    if (behavior === 'open' || behavior === 'error') {
+      queueMicrotask(() => this.dispatchEvent(new Event(behavior)));
+    }
+  }
+
+  addEventListener(type, listener, options) {
+    super.addEventListener(type, listener, options);
+    if (TRACKED.has(type)) this.listeners.set(type, (this.listeners.get(type) ?? 0) + 1);
+  }
+
+  removeEventListener(type, listener, options) {
+    super.removeEventListener(type, listener, options);
+    if (TRACKED.has(type)) this.listeners.set(type, Math.max(0, (this.listeners.get(type) ?? 0) - 1));
+  }
+
+  trackedListeners() {
+    return [...this.listeners.values()].reduce((sum, count) => sum + count, 0);
+  }
+
+  close() {
+    this.closed = true;
+    this.dispatchEvent(new Event('close'));
+  }
 }
 
-const URL = 'ws://127.0.0.1:4045/devtools/browser/test';
-function fakeClock() { let time = 0; return { now: () => time, sleep: async (ms) => { time += ms; }, elapsed: () => time }; }
+function resetFake(...behaviors) {
+  FakeSocket.behaviors = behaviors;
+  FakeSocket.created = [];
+}
 
-test('initial CDP handshake retries the same URL and closes the failed socket', async () => {
-  const clock = fakeClock();
-  const sockets = [];
-  const ws = await connectCdpSocket(URL, {
-    now: clock.now, sleep: clock.sleep,
-    createSocket(url) {
-      assert.equal(url, URL);
-      const socket = new FakeSocket();
-      sockets.push(socket);
-      queueMicrotask(() => socket.emit(sockets.length === 1 ? 'error' : 'open'));
-      return socket;
-    },
-  });
-  assert.equal(sockets.length, 2);
-  assert.equal(ws, sockets[1]);
-  assert.equal(sockets[0].closeCalls, 1);
-  assert.equal(sockets[1].closeCalls, 0);
-  assert.ok(clock.elapsed() <= 30000);
+test('a transient CDP socket error is retried until the same browser accepts', async () => {
+  resetFake('error', 'open');
+  const url = 'ws://127.0.0.1:6669/devtools/browser/transient';
+  const socket = await openDevToolsSocket(url, { timeoutMs: 1000, retryMs: 10, WebSocketImpl: FakeSocket });
+  assert.equal(socket, FakeSocket.created[1]);
+  assert.equal(FakeSocket.created.length, 2);
+  assert.deepEqual(FakeSocket.created.map((entry) => entry.url), [url, url]);
+  assert.equal(FakeSocket.created[0].closed, true);
+  assert.equal(FakeSocket.created[0].trackedListeners(), 0);
+  assert.equal(FakeSocket.created[1].trackedListeners(), 0);
+  FakeSocket.created[0].dispatchEvent(new Event('error'));
 });
 
-test('a handshake that never opens fails in bounded time and does not retry after opening', async () => {
-  const clock = fakeClock();
-  const sockets = [];
-  const timeoutMs = 250;
-  await assert.rejects(connectCdpSocket(URL, {
-    timeoutMs, now: clock.now, sleep: clock.sleep,
-    createSocket() {
-      const socket = new FakeSocket();
-      sockets.push(socket);
-      queueMicrotask(() => socket.emit('error'));
-      return socket;
-    },
-  }), /browser CDP WebSocket did not open/);
-  assert.ok(sockets.length > 1);
-  assert.ok(sockets.length <= Math.ceil(timeoutMs / 100) + 1);
-  assert.ok(clock.elapsed() >= timeoutMs);
-  assert.ok(clock.elapsed() < timeoutMs + 101);
-  assert.ok(sockets.every((socket) => socket.closeCalls === 1));
-
-  const afterOpen = [];
-  const opened = await connectCdpSocket(URL, {
-    createSocket() {
-      const socket = new FakeSocket(); afterOpen.push(socket);
-      queueMicrotask(() => socket.emit('open'));
-      return socket;
-    },
+test('a child exit while the socket probe is pending fails promptly and closes the probe', async () => {
+  resetFake('pending');
+  let alive = true;
+  const startedAt = Date.now();
+  const pending = openDevToolsSocket('ws://127.0.0.1:6670/devtools/browser/gone', {
+    timeoutMs: 5000, retryMs: 10, isAlive: () => alive, WebSocketImpl: FakeSocket,
   });
-  opened.emit('error');
-  await Promise.resolve();
-  assert.equal(afterOpen.length, 1);
-  assert.equal(opened.closeCalls, 0);
+  setTimeout(() => { alive = false; }, 25);
+  await assert.rejects(pending, /browser process exited before CDP WebSocket opened/);
+  assert.ok(Date.now() - startedAt < 1500, 'must not wait for the overall deadline');
+  assert.equal(FakeSocket.created.length, 1);
+  assert.equal(FakeSocket.created[0].closed, true);
+  assert.equal(FakeSocket.created[0].trackedListeners(), 0);
+});
+
+test('a socket that never opens times out with cleanup and no further retries', async () => {
+  resetFake('pending');
+  const startedAt = Date.now();
+  await assert.rejects(
+    openDevToolsSocket('ws://127.0.0.1:6671/devtools/browser/silent', {
+      timeoutMs: 80, retryMs: 10, WebSocketImpl: FakeSocket,
+    }),
+    /CDP WebSocket did not open within 80 ms/,
+  );
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed >= 60 && elapsed < 1500, `unexpected timeout duration ${elapsed} ms`);
+  assert.equal(FakeSocket.created.length, 1);
+  assert.equal(FakeSocket.created[0].closed, true);
+  assert.equal(FakeSocket.created[0].trackedListeners(), 0);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(FakeSocket.created.length, 1);
+  FakeSocket.created[0].dispatchEvent(new Event('error'));
 });
