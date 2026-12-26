@@ -286,7 +286,32 @@ const scenarioMatches = (control, worker) => {
   return worker === control.worker || worker.startsWith(control.worker) ? control.mode : null;
 };
 
-export function planFor(body, script) {
+/**
+ * Ticket #16 opt-in wake arming. The server owns the flag; planFor stays pure.
+ * t16WakeArmed is set only after the real screenshot-routing side call was handled,
+ * and is consumed by that pending personal wake (single pending screenshot flow).
+ */
+export function nextT16WakeState(armed, plan) {
+  const before = armed === true;
+  const prompt = plan?.prompt ?? {};
+  if (prompt.t16 === 'shot-match') {
+    return before
+      ? { armed: true, changed: false, reason: 'shot-routing-refreshed' }
+      : { armed: true, changed: true, reason: 'shot-routing-armed' };
+  }
+  if (!before) return { armed: false, changed: false, reason: 'unarmed' };
+  if (prompt.t16WakeOutcome === 'no-screenshot-reminder') return { armed: false, changed: true, reason: 'wake-without-screenshot-marker' };
+  if (prompt.t16 === 'wake-inbox-probe') return { armed: true, changed: false, reason: 'pending-inbox-probe' };
+  if (prompt.t16 === 'shot-conversation') {
+    return plan?.mode === 'mira_final'
+      ? { armed: false, changed: true, reason: 'shot-reply-complete' }
+      : { armed: true, changed: false, reason: 'confirmed-reminder-flow' };
+  }
+  if (plan?.mode === 'background_json') return { armed: true, changed: false, reason: 'background-preserved' };
+  return { armed: true, changed: false, reason: 'pending-preserved' };
+}
+
+export function planFor(body, script, options = {}) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const tools = Array.isArray(body.tools) ? body.tools.map((tool) => tool?.function?.name ?? tool?.name).filter((name) => typeof name === 'string') : [];
   const lastRole = messages.length > 0 ? messages[messages.length - 1]?.role ?? null : null;
@@ -381,7 +406,11 @@ export function planFor(body, script) {
     if (text.includes('reason="conversation"')) wakeIndex = index;
     break;
   }
-  if (personalAssistant && tools.includes('hub_inbox_read') && wakeIndex >= 0) {
+  // Ticket #16: only a real routed screenshot request opts this pending wake into probing.
+  // Single-pending-flow assumption: the first open conversation wake while armed is that pending
+  // screenshot flow; its inbox must prove the screenshot reminder, otherwise it falls through and
+  // the reducer disarms. Generic wakes, typed screenshots, connectors and background stay ordinary.
+  if (options?.t16WakeArmed === true && personalAssistant && tools.includes('hub_inbox_read') && wakeIndex >= 0) {
     const after = messages.slice(wakeIndex + 1);
     const calls = [];
     for (const message of after) {
@@ -412,6 +441,7 @@ export function planFor(body, script) {
       }
       return { mode: 'mira_final', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, text: STUB_T16_REPLY_SENT, chunks: [STUB_T16_REPLY_SENT] };
     }
+    prompt.t16WakeOutcome = 'no-screenshot-reminder';
   }
   // Ticket #16: owner types into Mira's own conversation (optionally with the pasted mock screenshot):
   // search the personal history through hub_search, read one source through hub_source, then answer.
@@ -576,6 +606,7 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
   };
   let requestSeq = 0;
   let toolSeq = 0;
+  let t16WakeArmed = false;
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -594,7 +625,11 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
         const body = JSON.parse(raw);
         const model = typeof body.model === 'string' && body.model ? body.model : STUB_MODEL_ID;
         const usage = usageFor(raw);
-        const plan = planFor(body, readScript());
+        const plan = planFor(body, readScript(), { t16WakeArmed });
+        const t16WakeBefore = t16WakeArmed;
+        const t16WakeNext = nextT16WakeState(t16WakeBefore, plan);
+        t16WakeArmed = t16WakeNext.armed;
+        const t16Wake = { before: t16WakeBefore, after: t16WakeArmed, changed: t16WakeNext.changed, reason: t16WakeNext.reason };
         if (plan.scripted && plan.mode === 'tool_call') {
           plan.toolCallId = `call_mira_script_${++toolSeq}_${String(plan.tool.name).replace(/[^a-zA-Z0-9_]/g, '_')}`;
         }
@@ -616,6 +651,7 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
           roles: (Array.isArray(body.messages) ? body.messages : []).map((message) => message?.role ?? null),
           tools: plan.tools, lastRole: plan.lastRole, decision, ruleId: plan.ruleId ?? null, toolCall: plan.tool ?? null, toolResults: plan.toolResults,
           prompt: plan.prompt,
+          t16Wake,
           images: imagePartCount(Array.isArray(body.messages) ? body.messages : []),
           ...(plan.workerKey !== undefined ? { worker: plan.workerKey, scenario } : {}),
           ...(plan.chunks !== undefined || plan.textChunks !== undefined || plan.mode === 'final_text' ? { textChunks: plan.textChunks ?? plan.chunks ?? STUB_TOOL_REPLY_CHUNKS, chunkDelayMs: plan.chunkDelayMs ?? STUB_CHUNK_DELAY_MS } : {}),
@@ -649,6 +685,7 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
   return {
     port: actualPort,
     server,
+    get t16WakeArmed() { return t16WakeArmed; },
     close: () => new Promise((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); }),
   };
 }

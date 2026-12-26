@@ -2,9 +2,13 @@
 // Pure planFor checks (no browser, Docker or real profile).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
-  planFor, STUB_T16_CALL, STUB_T16_DIRECT_TRIGGER, STUB_T16_SEARCH_QUERY, STUB_T16_REPLY_SENT,
+  planFor, startStub, nextT16WakeState, STUB_T16_CALL, STUB_T16_DIRECT_TRIGGER, STUB_T16_SEARCH_QUERY, STUB_T16_REPLY_SENT,
   STUB_T16_SHOT_REPLY_OK, STUB_T16_DIRECT_REPLY_OK, STUB_REPLY, STUB_MEMORY_RESTART_TRIGGER,
+  STUB_MEMORY_TRIGGER, STUB_CONNECTOR_TRIGGER, STUB_LOOK_NAME,
   t16ScreenshotInboxMessage,
 } from './container/stub-model.mjs';
 import {
@@ -46,7 +50,7 @@ test('T16 woken personal conversation reads the inbox, searches, reads the scree
   const wakeText = '<mira-wake project="总管" reason="conversation" unread="1" said="m_abc123">新动态：用户发来消息。先hub_inbox_read，再按问题hub_search或hub_source；用hub_reply回答用户消息并带实际来源。本轮必须以一次平台工具调用收尾。</mira-wake>';
   const reminder = { role: 'user', content: '<system-reminder>runtime context</system-reminder>' };
   const messages = [system, reminder, { role: 'user', content: wakeText }];
-  const step = () => planFor({ messages: [...messages], tools: hubTools }, { rules: [{ id: 'would-hijack', match: {}, action: { type: 'final_text', text: 'WRONG' } }] });
+  const step = () => planFor({ messages: [...messages], tools: hubTools }, { rules: [{ id: 'would-hijack', match: {}, action: { type: 'final_text', text: 'WRONG' } }] }, { t16WakeArmed: true });
 
   const inbox = step();
   assert.equal(inbox.mode, 'mira_tool_call');
@@ -102,7 +106,7 @@ test('T16 woken conversation only considers tool calls after the newest conversa
     { role: 'assistant', content: 'old answer' },
     newWake,
   ];
-  const plan = planFor({ messages, tools: hubTools }, null);
+  const plan = planFor({ messages, tools: hubTools }, null, { t16WakeArmed: true });
   assert.equal(plan.mode, 'mira_tool_call');
   assert.equal(plan.tool.name, 'hub_inbox_read');
   assert.equal(plan.toolCallId, STUB_T16_CALL.inbox);
@@ -110,26 +114,29 @@ test('T16 woken conversation only considers tool calls after the newest conversa
   assert.equal(plan.prompt.t16Calls, undefined);
 });
 
-test('T16 unrelated conversation wake probes its inbox then falls through to the normal stub without T16 output', () => {
+test('T16 armed pending wake whose inbox has no screenshot reminder falls back to the normal stub and marks the arm clearable', () => {
   const wake = { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_other">新动态 1 条：个人对话 1。先hub_inbox_read。</mira-wake>' };
   const messages = [system, wake];
-  const probe = planFor({ messages, tools: hubTools }, null);
+  const probe = planFor({ messages, tools: hubTools }, null, { t16WakeArmed: true });
   assert.equal(probe.mode, 'mira_tool_call');
   assert.equal(probe.prompt.t16, 'wake-inbox-probe');
   assert.equal(probe.tool.name, 'hub_inbox_read');
   messages.push(assistantCall(probe.toolCallId, probe.tool.name, JSON.parse(probe.tool.arguments)), tool('<item seq="7" kind="personal_message" id="m_other" from="用户">帮我看看旧消息</item>'));
-  const plan = planFor({ messages, tools: hubTools }, null);
+  const plan = planFor({ messages, tools: hubTools }, null, { t16WakeArmed: true });
   assert.equal(plan.mode, 'plain');
   assert.equal(plan.text, STUB_REPLY);
   assert.equal(plan.prompt.t16, undefined);
   assert.equal(plan.prompt.t16Calls, undefined);
+  assert.equal(plan.prompt.t16WakeOutcome, 'no-screenshot-reminder');
+  assert.deepEqual(nextT16WakeState(true, plan), { armed: false, changed: true, reason: 'wake-without-screenshot-marker' });
 });
 
 test('T16 an inbox with no personal message falls through to the normal stub', () => {
-  const plan = planFor({ messages: [system, { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="0" said="">wake</mira-wake>' }, assistantCall('c1', 'hub_inbox_read', { limit: 10 }), tool('没有未读消息。')], tools: hubTools }, null);
+  const plan = planFor({ messages: [system, { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="0" said="">wake</mira-wake>' }, assistantCall('c1', 'hub_inbox_read', { limit: 10 }), tool('没有未读消息。')], tools: hubTools }, null, { t16WakeArmed: true });
   assert.equal(plan.mode, 'plain');
   assert.equal(plan.text, STUB_REPLY);
   assert.equal(plan.prompt.t16, undefined);
+  assert.equal(plan.prompt.t16WakeOutcome, 'no-screenshot-reminder');
 });
 
 test('T16 an older completed screenshot wake never hijacks a later ordinary typed Mira turn', () => {
@@ -174,12 +181,12 @@ test('T16 a conversation wake after an older completed wake is still served when
     { role: 'assistant', content: 'MIRA_T16_REPLY_SENT' },
     { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_new">new</mira-wake>' },
   ];
-  let plan = planFor({ messages, tools: hubTools }, null);
+  let plan = planFor({ messages, tools: hubTools }, null, { t16WakeArmed: true });
   assert.equal(plan.mode, 'mira_tool_call');
   assert.equal(plan.prompt.t16, 'wake-inbox-probe');
   assert.equal(plan.tool.name, 'hub_inbox_read');
   messages.push(assistantCall(plan.toolCallId, plan.tool.name, JSON.parse(plan.tool.arguments)), tool(renderedInbox('m_new', SHOT_QUESTION)));
-  plan = planFor({ messages, tools: hubTools }, null);
+  plan = planFor({ messages, tools: hubTools }, null, { t16WakeArmed: true });
   assert.equal(plan.mode, 'mira_tool_call');
   assert.equal(plan.prompt.t16, 'shot-conversation');
   assert.equal(plan.prompt.t16Calls.includes('hub_inbox_read'), true);
@@ -703,6 +710,218 @@ test('T16 openRow marks only the exact row title, clicks its real selector, reco
     click: async (selector) => { clicked.push({ selector, target: document.querySelector(selector) }); },
   };
   const ev = { data: { rowClicks: [] }, noteInteract(value) { this.interactions = [...(this.interactions || []), value]; } };
+
+const GENERIC_REQ68_WAKE = '<mira-wake project="总管" reason="conversation" unread="3" request="attention" said="m_333560bc00"> 新动态3条 project attention1, mira requested1, personal dialogue1 ...</mira-wake>';
+const T16_GENERIC_WAKE = { role: 'user', content: GENERIC_REQ68_WAKE };
+const completedRestartHistory = [
+  system,
+  { role: 'user', content: '## 关于用户\n长期记忆：对花生过敏。' },
+  { role: 'user', content: '<system-reminder>time context</system-reminder>' },
+  { role: 'user', content: STUB_MEMORY_RESTART_TRIGGER },
+  { role: 'assistant', content: 'MIRA_MEMORY_RESTART_OK：对花生过敏，我是' + STUB_LOOK_NAME + '。' },
+];
+const T16_ROUTE_BODY = { system: '你帮他把一张截图送到对的对话里。', messages: [{ role: 'user', content: '前台：MIRA_T16_SHOT_APP\n标题：MIRA_T16_SHOT_TITLE' }], tools: [] };
+
+test('T16 unarmed req68-shaped generic conversation wake takes the ordinary plain path with no probe or T16 spill', () => {
+  const messages = [...completedRestartHistory, T16_GENERIC_WAKE];
+  const options = { t16WakeArmed: false };
+  const plan = planFor({ messages, tools: hubTools }, null, options);
+  assert.equal(plan.mode, 'plain');
+  assert.equal(plan.text, STUB_REPLY);
+  assert.equal(plan.tool, undefined);
+  assert.equal(plan.toolCallId, undefined);
+  assert.equal(plan.prompt.t16, undefined);
+  assert.equal(plan.prompt.t16Calls, undefined);
+  assert.equal(JSON.stringify(plan).includes('MIRA_T16'), false);
+  assert.deepEqual(options, { t16WakeArmed: false });
+  assert.deepEqual(nextT16WakeState(false, plan), { armed: false, changed: false, reason: 'unarmed' });
+  const defaulted = planFor({ messages, tools: hubTools }, null);
+  assert.equal(defaulted.mode, 'plain');
+  assert.equal(defaulted.prompt.t16, undefined);
+  assert.equal(defaulted.text, STUB_REPLY);
+});
+
+test('T16 typed memory save/use/restart and background requests do not arm the wake probe', () => {
+  const typedRestart = planFor({ messages: [system, { role: 'user', content: '## 关于用户\n长期记忆：对花生过敏。' }, { role: 'user', content: '<system-reminder>time context</system-reminder>' }, { role: 'user', content: STUB_MEMORY_RESTART_TRIGGER }], tools: hubTools }, null);
+  assert.equal(typedRestart.mode, 'mira_final');
+  assert.ok(typedRestart.text.startsWith('MIRA_MEMORY_RESTART_OK：'));
+  assert.ok(typedRestart.text.includes('对花生过敏'));
+  const memorySave = planFor({ messages: [system, { role: 'user', content: STUB_MEMORY_TRIGGER }], tools: hubTools }, null);
+  assert.equal(memorySave.mode, 'mira_tool_call');
+  assert.equal(memorySave.tool.name, 'hub_about_remember');
+  const background = planFor({ messages: [{ role: 'system', content: '你在给一位用户的个人助理整理长期记忆' }, { role: 'user', content: '对话：[m1] 摘要' }], tools: [] }, null);
+  assert.equal(background.mode, 'background_json');
+  for (const plan of [typedRestart, memorySave, background]) {
+    assert.equal(JSON.stringify(plan).includes('t16'), false);
+    assert.deepEqual(nextT16WakeState(false, plan), { armed: false, changed: false, reason: 'unarmed' });
+  }
+});
+
+test('T16 only an actually handled routing side call arms; typed screenshots, generic tools and connector turns do not', () => {
+  const routed = planFor(T16_ROUTE_BODY, null);
+  assert.equal(routed.prompt.t16, 'shot-match');
+  assert.deepEqual(nextT16WakeState(false, routed), { armed: true, changed: true, reason: 'shot-routing-armed' });
+  assert.deepEqual(nextT16WakeState(true, routed), { armed: true, changed: false, reason: 'shot-routing-refreshed' });
+  const typedShot = { role: 'user', content: [{ type: 'text', text: STUB_T16_DIRECT_TRIGGER }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] };
+  const typed = planFor({ messages: [system, typedShot], tools: hubTools }, null);
+  assert.equal(typed.prompt.t16, 'personal-search');
+  assert.equal(typed.tool.name, 'hub_search');
+  const generic = planFor({ messages: [system, { role: 'user', content: '你好，今天怎么样？' }], tools: hubTools }, null);
+  assert.equal(generic.mode, 'plain');
+  const connector = planFor({ messages: [system, { role: 'user', content: STUB_CONNECTOR_TRIGGER }], tools: hubTools }, null);
+  assert.equal(connector.tool.name, 'hub_search');
+  assert.equal(connector.prompt.connectorKind, 'summary');
+  for (const plan of [typed, generic, connector]) {
+    assert.equal(JSON.stringify(plan.prompt).includes('MIRA_T16_SHOT_QUESTION'), false);
+    assert.deepEqual(nextT16WakeState(false, plan), { armed: false, changed: false, reason: 'unarmed' });
+  }
+});
+
+test('T16 armed wake probes, keeps the arm through real reminder reply, then disarms so a later generic wake is untouched', () => {
+  let state = nextT16WakeState(false, planFor(T16_ROUTE_BODY, null));
+  assert.equal(state.armed, true);
+  const wake = { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_abc123">新动态：用户发来消息。</mira-wake>' };
+  const messages = [system, wake];
+  const step = () => planFor({ messages: [...messages], tools: hubTools }, null, { t16WakeArmed: state.armed });
+  const probe = step();
+  assert.equal(probe.prompt.t16, 'wake-inbox-probe');
+  assert.equal(probe.tool.name, 'hub_inbox_read');
+  state = nextT16WakeState(state.armed, probe);
+  assert.deepEqual(state, { armed: true, changed: false, reason: 'pending-inbox-probe' });
+  messages.push(assistantCall(probe.toolCallId, probe.tool.name, JSON.parse(probe.tool.arguments)), tool(renderedInbox('m_abc123', SHOT_QUESTION)));
+  const search = step();
+  assert.equal(search.prompt.t16, 'shot-conversation');
+  assert.equal(search.tool.name, 'hub_search');
+  state = nextT16WakeState(state.armed, search);
+  assert.deepEqual(state, { armed: true, changed: false, reason: 'confirmed-reminder-flow' });
+  messages.push(assistantCall(search.toolCallId, search.tool.name, JSON.parse(search.tool.arguments)), tool(searchPayload(SEARCH_ITEMS)));
+  const source = step();
+  assert.equal(source.tool.name, 'hub_source');
+  state = nextT16WakeState(state.armed, source);
+  assert.equal(state.armed, true);
+  messages.push(assistantCall(source.toolCallId, source.tool.name, JSON.parse(source.tool.arguments)), tool(JSON.stringify(SEARCH_ITEMS[0])));
+  const reply = step();
+  assert.equal(reply.tool.name, 'hub_reply');
+  state = nextT16WakeState(state.armed, reply);
+  assert.equal(state.armed, true);
+  messages.push(assistantCall(reply.toolCallId, reply.tool.name, JSON.parse(reply.tool.arguments)), tool(JSON.stringify({ ok: true, messageId: 'm_reply_1' })));
+  const final = step();
+  assert.equal(final.mode, 'mira_final');
+  assert.equal(final.text, STUB_T16_REPLY_SENT);
+  state = nextT16WakeState(state.armed, final);
+  assert.deepEqual(state, { armed: false, changed: true, reason: 'shot-reply-complete' });
+  const later = planFor({ messages: [...completedRestartHistory, T16_GENERIC_WAKE], tools: hubTools }, null, { t16WakeArmed: state.armed });
+  assert.equal(later.mode, 'plain');
+  assert.equal(later.text, STUB_REPLY);
+  assert.equal(later.prompt.t16, undefined);
+});
+
+test('T16 armed wake without a current screenshot marker falls back to the ordinary stub, emits no MIRA_T16 output and disarms', () => {
+  const messages = [system, T16_GENERIC_WAKE];
+  const probe = planFor({ messages, tools: hubTools }, null, { t16WakeArmed: true });
+  assert.equal(probe.prompt.t16, 'wake-inbox-probe');
+  assert.equal(probe.tool.name, 'hub_inbox_read');
+  let state = nextT16WakeState(true, probe);
+  assert.equal(state.armed, true);
+  messages.push(assistantCall(probe.toolCallId, probe.tool.name, JSON.parse(probe.tool.arguments)), tool('<item seq="7" kind="personal_message" id="m_other" from="用户">帮我看看旧消息</item>'));
+  const fallback = planFor({ messages, tools: hubTools }, null, { t16WakeArmed: state.armed });
+  assert.equal(fallback.mode, 'plain');
+  assert.equal(fallback.text, STUB_REPLY);
+  assert.equal(fallback.tool, undefined);
+  assert.equal(fallback.prompt.t16, undefined);
+  assert.equal(fallback.prompt.t16Calls, undefined);
+  assert.equal(JSON.stringify(fallback).includes('MIRA_T16'), false);
+  state = nextT16WakeState(state.armed, fallback);
+  assert.deepEqual(state, { armed: false, changed: true, reason: 'wake-without-screenshot-marker' });
+  const later = planFor({ messages: [...messages, { role: 'user', content: '今天辛苦了，随便聊聊。' }], tools: hubTools }, null, { t16WakeArmed: state.armed });
+  assert.equal(later.mode, 'plain');
+  assert.equal(later.tool, undefined);
+  assert.equal(later.prompt.t16, undefined);
+  // Single-pending-flow assumption: the first, unrelated wake consumed the armed state without a T16 reply.
+  // A later screenshot-looking reminder wake must stay on the ordinary pre-T16 path, not be hijacked.
+  const laterWake = { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_abc123">新动态：稍后到达的截图消息。</mira-wake>' };
+  const ordinary = planFor({ messages: [system, laterWake], tools: hubTools }, null, { t16WakeArmed: state.armed });
+  assert.equal(ordinary.mode, 'plain');
+  assert.equal(ordinary.text, STUB_REPLY);
+  assert.equal(ordinary.tool, undefined);
+  assert.equal(ordinary.prompt.t16, undefined);
+  assert.equal(JSON.stringify(ordinary).includes('MIRA_T16'), false);
+  assert.deepEqual(nextT16WakeState(state.armed, ordinary), { armed: false, changed: false, reason: 'unarmed' });
+});
+
+test('T16 live stub server arms only on the route call, survives concurrent non-routing traffic, probes and disarms after the real reminder reply', async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'mira-t16-stub-'));
+  const logPath = path.join(dir, 'stub.log');
+  const stub = await startStub({ port: 0, logPath, controlPath: path.join(dir, 'absent-control.json'), scriptPath: path.join(dir, 'absent-script.json') });
+  t.after(async () => { await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+  const post = async (body) => {
+    const response = await fetch(`http://127.0.0.1:${stub.port}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const readCalls = () => readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((e) => e.event === 'chat.completions');
+  assert.equal(stub.t16WakeArmed, false);
+  const unarmed = await post({ messages: [...completedRestartHistory, T16_GENERIC_WAKE], tools: hubTools });
+  assert.equal(unarmed.choices[0].message.content, STUB_REPLY);
+  assert.equal(unarmed.choices[0].message.tool_calls, undefined);
+  assert.equal(stub.t16WakeArmed, false);
+  const route = await post(T16_ROUTE_BODY);
+  assert.equal(JSON.parse(route.choices[0].message.content).pick, 'a');
+  assert.equal(stub.t16WakeArmed, true);
+  const backgroundBody = { messages: [{ role: 'system', content: '你在给一位用户的个人助理整理长期记忆' }, { role: 'user', content: '对话：[m1] 摘要' }], tools: [] };
+  const [bgA, bgB, health, models] = await Promise.all([
+    post(backgroundBody), post(backgroundBody),
+    fetch(`http://127.0.0.1:${stub.port}/healthz`), fetch(`http://127.0.0.1:${stub.port}/v1/models`),
+  ]);
+  assert.equal(JSON.parse(bgA.choices[0].message.content).notes.length, 0);
+  assert.equal(JSON.parse(bgB.choices[0].message.content).notes.length, 0);
+  assert.equal(health.status, 200);
+  assert.equal(models.status, 200);
+  assert.equal(stub.t16WakeArmed, true);
+  const messages = [system, { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_abc123">新动态：用户发来消息。</mira-wake>' }];
+  const probe = await post({ messages, tools: hubTools });
+  let message = probe.choices[0].message;
+  assert.equal(message.tool_calls[0].id, STUB_T16_CALL.inbox);
+  assert.equal(message.tool_calls[0].function.name, 'hub_inbox_read');
+  assert.equal(stub.t16WakeArmed, true);
+  messages.push(message, tool(renderedInbox('m_abc123', SHOT_QUESTION)));
+  const search = await post({ messages, tools: hubTools });
+  message = search.choices[0].message;
+  assert.equal(message.tool_calls[0].function.name, 'hub_search');
+  assert.equal(stub.t16WakeArmed, true);
+  messages.push(message, tool(searchPayload(SEARCH_ITEMS)));
+  const source = await post({ messages, tools: hubTools });
+  message = source.choices[0].message;
+  assert.equal(message.tool_calls[0].function.name, 'hub_source');
+  assert.equal(stub.t16WakeArmed, true);
+  messages.push(message, tool(JSON.stringify(SEARCH_ITEMS[0])));
+  const reply = await post({ messages, tools: hubTools });
+  message = reply.choices[0].message;
+  assert.equal(message.tool_calls[0].function.name, 'hub_reply');
+  assert.equal(stub.t16WakeArmed, true);
+  messages.push(message, tool(JSON.stringify({ ok: true, messageId: 'm_reply_1' })));
+  const final = await post({ messages, tools: hubTools });
+  assert.equal(final.choices[0].message.content, STUB_T16_REPLY_SENT);
+  assert.equal(stub.t16WakeArmed, false);
+  const after = await post({ messages: [...completedRestartHistory, T16_GENERIC_WAKE], tools: hubTools });
+  assert.equal(after.choices[0].message.content, STUB_REPLY);
+  assert.equal(after.choices[0].message.tool_calls, undefined);
+  assert.equal(stub.t16WakeArmed, false);
+  const calls = readCalls();
+  assert.deepEqual(calls.map((e) => [e.decision, e.prompt?.t16 ?? null, e.t16Wake.before, e.t16Wake.after, e.t16Wake.reason]), [
+    ['plain', null, false, false, 'unarmed'],
+    ['mira_final', 'shot-match', false, true, 'shot-routing-armed'],
+    ['background_json', null, true, true, 'background-preserved'],
+    ['background_json', null, true, true, 'background-preserved'],
+    ['mira_tool_call', 'wake-inbox-probe', true, true, 'pending-inbox-probe'],
+    ['mira_tool_call', 'shot-conversation', true, true, 'confirmed-reminder-flow'],
+    ['mira_tool_call', 'shot-conversation', true, true, 'confirmed-reminder-flow'],
+    ['mira_tool_call', 'shot-conversation', true, true, 'confirmed-reminder-flow'],
+    ['mira_final', 'shot-conversation', true, false, 'shot-reply-complete'],
+    ['plain', null, false, false, 'unarmed'],
+  ]);
+});
+
   await openRow(page, ev, '电脑');
   assert.equal(clicked.length, 1);
   assert.equal(clicked[0].selector, '[data-t16-click="t16-current-row-title"]');
