@@ -237,11 +237,12 @@ function inReadPane() {
       expanded: prev ? prev.getAttribute('aria-expanded') === 'true' : null,
       downloadLabel: anchor ? anchor.getAttribute('aria-label') : null,
       downloadHref: anchor ? anchor.getAttribute('href') : null,
+      downloadPath: anchor ? (() => { const u = new URL(anchor.href, location.href); return u.origin === location.origin ? u.pathname + u.search : null; })() : null,
       downloadAttr: anchor ? anchor.hasAttribute('download') : false,
       previewKind: !preview ? null : preview.querySelector('img.mp4-dfile-img') ? 'image' : preview.querySelector('.mp4-dfile-md') ? 'markdown' : preview.querySelector('pre') ? 'text' : preview.querySelector('iframe.mp4-dfile-frame') ? 'frame' : 'other',
       previewText: content ? String(content.innerText || '').trim().slice(0, 4000) : '',
       previewError: preview && preview.querySelector('.mp4-err') ? String(preview.querySelector('.mp4-err').innerText || '').trim() : null,
-      image: img ? { src: img.getAttribute('src'), currentSrc: img.currentSrc, complete: img.complete, naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight, alt: img.getAttribute('alt') } : null,
+      image: img ? { src: img.src, currentSrc: img.currentSrc, complete: img.complete, naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight, alt: img.getAttribute('alt') } : null,
     };
   });
   return { paneFound: true, filePane: Boolean(pane.querySelector('.mp4-filepane')), taskPane: Boolean(pane.querySelector('.mp4-task-manage')), rows };
@@ -252,8 +253,6 @@ const readPane = async (page) => callPage(page, inReadPane);
 async function clickDownload(page, ev, downloadRoot, label, item, fileName) {
   const dir = path.join(downloadRoot, label);
   fs.mkdirSync(dir, { recursive: true });
-  const target = path.join(dir, fileName);
-  try { fs.unlinkSync(target); } catch {}
   // All browser downloads go to this run's own directory under .verify (never the host user's Downloads).
   await page.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dir, eventsEnabled: true });
   const sel = 'a.mp4-dfile-dl[aria-label="下载 ' + item.name + '"]';
@@ -261,8 +260,15 @@ async function clickDownload(page, ev, downloadRoot, label, item, fileName) {
   await page.click(sel);
   const deadline = Date.now() + 15000;
   let bytes = null;
+  let target = path.join(dir, fileName);
   while (Date.now() < deadline) {
-    try { const st = fs.lstatSync(target); if (st.isFile() && !st.isSymbolicLink() && st.size === item.size) { bytes = fs.readFileSync(target); if (bytes.equals(item.bytes)) break; } } catch {}
+    // Chromium applies the response's Content-Disposition filename (the stored basename) to an empty download attribute.
+    // Record the file the browser actually saved instead of assuming the display name; its bytes must still match exactly.
+    const saved = fs.readdirSync(dir).filter((name) => !name.endsWith('.crdownload')).map((name) => path.join(dir, name));
+    for (const candidate of saved) {
+      try { const st = fs.lstatSync(candidate); if (st.isFile() && !st.isSymbolicLink() && st.size === item.size) { bytes = fs.readFileSync(candidate); if (bytes.equals(item.bytes)) { target = candidate; break; } } } catch {}
+    }
+    if (bytes && bytes.equals(item.bytes)) break;
     await sleep(150);
   }
   if (!bytes) { try { bytes = fs.readFileSync(target); } catch {} }
@@ -298,7 +304,7 @@ async function verifyPane(page, ev, options, label, items, ctx) {
   for (const item of items) {
     const row = pane.rows.find((r) => r.name === item.name);
     ev.check(label + '.rowMeta.' + item.key, Boolean(row) && row.meta.includes(item.dir) && row.meta.includes(pluginSizeText(item.size)) && row.meta.includes('第 1 版'), row ? { name: row.name, meta: row.meta, text: row.text.slice(0, 220) } : null, { name: item.name, dir: item.dir, size: pluginSizeText(item.size), version: '第 1 版' });
-    ev.check(label + '.downloadLink.' + item.key, Boolean(row) && row.downloadLabel === '下载 ' + item.name && row.downloadAttr === true && typeof row.downloadHref === 'string' && row.downloadHref.startsWith('/api/mira-projects/file?') && row.downloadHref.includes('projectId=' + encodeURIComponent(ctx.projectId)) && row.downloadHref.includes('fileId=' + encodeURIComponent(item.fileId)) && !/[?&]inline=/.test(row.downloadHref), row ? { downloadLabel: row.downloadLabel, downloadHref: row.downloadHref, downloadAttr: row.downloadAttr } : null, { label: '下载 ' + item.name, attachmentRoute: true });
+    ev.check(label + '.downloadLink.' + item.key, Boolean(row) && row.downloadLabel === '下载 ' + item.name && row.downloadAttr === true && typeof row.downloadPath === 'string' && row.downloadPath.startsWith('/api/mira-projects/file?') && row.downloadPath.includes('projectId=' + encodeURIComponent(ctx.projectId)) && row.downloadPath.includes('fileId=' + encodeURIComponent(item.fileId)) && !/[?&]inline=/.test(row.downloadPath), row ? { downloadLabel: row.downloadLabel, downloadHref: row.downloadHref, downloadPath: row.downloadPath, downloadAttr: row.downloadAttr } : null, { label: '下载 ' + item.name, attachmentRoute: true });
     ev.check(label + '.readable.' + item.key, Boolean(row) && row.readable === true && row.previewLabel === '预览 ' + item.name, row ? { readable: row.readable, previewLabel: row.previewLabel } : null, { readable: true, previewLabel: '预览 ' + item.name });
   }
   // Previews first, so the screenshot and the DOM evidence include the real rendered content.
@@ -382,8 +388,8 @@ const DELIVERABLES = [
   { key: 'afterRestart', name: 'after-restart.md', dir: 'deliverables', kind: 'markdown', needle: 'T6 after restart', needle2: '第三段交付已写入', spec: EXEC.after },
 ];
 
-function itemsFromState(shared, state, runDir) {
-  const byPath = new Map((state.project.files || []).map((f) => [f.path, f]));
+function itemsFromState(shared, project, runDir) {
+  const byPath = new Map((project.files || []).map((f) => [f.path, f]));
   return shared.uploads.map((u) => {
     const bytes = fs.readFileSync(path.join(runDir, 'fixtures', 'files', u.name));
     return { key: u.key, name: u.name, dir: 'uploads', mime: u.mime, bytes, size: bytes.length, sha256: u.sha256, kind: u.key === 'image' ? 'image' : 'markdown', needle: u.key === 'image' ? null : 'MIRA_T9_UPLOAD_NOTE_OK', ...(() => { const f = byPath.get(u.path); if (!f) throw new Error('registered upload missing from project state: ' + u.path); return { fileId: f.id, revision: f.revision }; })() };
