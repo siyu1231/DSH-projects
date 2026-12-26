@@ -14,6 +14,8 @@
         apiKeyEnv: MIRA_STUB_API_KEY
         api: openai-completions
         baseURL: http://127.0.0.1:4010/v1
+        compat:
+          supportsReasoningEffort: true
         models:
           - id: mira-stub-model
             name: MIRA Stub Model
@@ -22,6 +24,15 @@
             input:
               - text
               - image
+          # Ticket #7: 0.3 catalog entries for model switching and reasoning effort.
+          - id: mira-stub-alt
+            name: MIRA Stub Alt
+          - id: mira-stub-think
+            name: MIRA Stub Think
+            reasoningEfforts:
+              low: low
+              medium: medium
+              high: high
 - id: session-telemetry-otel
   config:
     mode: DISABLED

@@ -15,7 +15,9 @@ import { dismissPreviewNotice } from './lib/preview-notice.mjs';
 import { OWNER, runOwnerBeforeRestart, runOwnerAfterRestart } from './lib/owner-scenario.mjs';
 import { CHAT, runChatAfterRestart, runChatBeforeRestart } from './lib/chat-scenario.mjs';
 import { runExecution } from './lib/execution-scenario.mjs';
+import { runModelSelection } from './lib/model-scenario.mjs';
 import { runExternalRunners } from './lib/external-scenario.mjs';
+import { runFilesBeforeRestart, runFilesAfterRestart } from './lib/files-scenario.mjs';
 import { runCollab } from './lib/collab-scenario.mjs';
 import { runMiraAfterRestart, runMiraBeforeRestart, runRoleIsolation } from './lib/mira-scenario.mjs';
 import { runBackgroundAfterRestart, runBackgroundBeforeRestart } from './lib/background-scenario.mjs';
@@ -28,6 +30,7 @@ import {
   WEB_CONTAINER_PORT,
   expectedContainerName,
   expectedImageTag,
+  hostRunDirectories,
   inContainerProblems,
   inspectIsolation,
   looksLikeDockerUnavailable,
@@ -60,10 +63,11 @@ const WEB_LOG_PATH = 'logs/dsh-web.log';
 const USAGE = [
   'Usage: node scripts/verify/verify.mjs',
   '',
-  'Runs the ticket #5/#6/#8/#10/#11/#12/#13/#14/#15 isolated Web verification lane in a fresh unprivileged Docker container:',
+  'Runs the ticket #7/#5/#6/#8/#10/#11/#12/#13/#14/#15 isolated Web verification lane in a fresh unprivileged Docker container:',
   'installs the local plugin into a fresh DSH 0.3 profile, checks startup, renders the real Web UI, round-trips one plugin route, uses real UI input to create/edit a project and its tasks, then chats with the coordinator in the project conversation: the deterministic model stub scripts a real plugin tool call, streaming text and tool cards must render and persist into project messages, survive a page reload, and continue in the same coordinator session after a full DSH Web process restart.',
   'Ticket #13 also configures a ticket-linked project in the real UI against a deterministic local mock GitLab inside the container, then checks linked Issue/MR readback, task comments observed by the mock, external comment/status sync with untrusted summaries in the project chat, and sync failure/recovery without leaving the task mid-flight or bypassing acceptance.',
   'It also opens Mira personal assistant in the native 0.3 hub conversation: streams replies, runs a scripted hub_about_remember tool call with its result, shows the saved memory and a renamed assistant look in personal settings, proves later turns read the memory/look, persists history/memory/settings across reload and full Web restart, and checks role visibility (Mira sees hub tools but not project tools; coordinator/member never see hub tools).',
+  'Ticket #7: lists the real DSH 0.3 model catalog and default model via the plugin API and member/task selectors, saves reasoning effort, opens a real task session in the native model menu, switches model mid-stream (next step only), then switches model and reasoning effort mid-stream again; the next real stub requests must use the new provider/model/effort, follower avatars/tags/task controls must match actual execution, and choices must survive reload.',
   'Ticket #14 adds external executors: Claude Code and Codex are picked through the existing 「由谁执行」 member setting with only local CLI stubs on /verify/bin in the container PATH; tasks are handed over with the project instructions, member role, task brief and workspace, the task UI shows the run log/output, sign-in and failed-exit notices are shown and retryable, a message sent while the runner is working is queued and delivered to the resumed session, and replies are written back and survive a full Web restart.',
   'It also creates project automations from the real Web UI/action API on the genuine DSH 0.3 schedule service: real due occurrences wake the project coordinator (inbox read + mirrored reply), pause deletes the native plan and stays silent past its would-be due time, re-enable registers a fresh generation, and a full Web restart reconciles active/completed/paused plans so the pending periodic plan and a re-enabled one-shot still fire.',
   'For ticket #12 it enables two read-only connectors (Feishu chat and Graph mail) from the real 邮件与飞书来源 dialog against isolated loopback mocks: observes the first and incremental Feishu poll, a mail timeout that leaves Feishu and Mira working, retry after recovery, mail tombstone/dedupe/retention, Mira hub_search over pulled records, a next_step card on the 待你决定 board and today view, an isolated Feishu HTTP 500 with retained records and mail still syncing, UI pause/re-enable, and a full DSH Web process restart that keeps configuration, policies and pulled observations.',
@@ -169,12 +173,12 @@ async function main() {
   }
   const containerName = expectedContainerName(runId);
   const imageTag = expectedImageTag(runId);
-  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '9' };
+  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '7' };
   const dockerfile = [
     'FROM ' + NODE_IMAGE_DIGEST_REF,
     'LABEL mira.verify.owned="true"',
     `LABEL mira.verify.run-id="${runId}"`,
-    'LABEL mira.verify.ticket="9"',
+    'LABEL mira.verify.ticket="7"',
     "RUN sed -i 's|http://deb.debian.org|http://mirrors.aliyun.com|g; s|http://security.debian.org|http://mirrors.aliyun.com|g; s|https://mirrors.aliyun.com|http://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/* && git config --system --add safe.directory '*' && git --version",
     '',
   ].join('\n');
@@ -184,8 +188,8 @@ async function main() {
   const startedMs = Date.now();
   const record = {
     schema: 'mira.verify.run/v1',
-    ticket: 9,
-    title: 'ticket #9: real DSH 0.3 Web files, native composer attachments, project file registration/list/preview/download, worker task deliverables, and persisted profile storage across page refresh and full Web restart, on top of owner flow, project chat, Mira personal assistant, background jobs, task execution, collaboration, connectors and role isolation; preserving #5/#6/#8/#10/#11/#12/#13/#14/#15 regression flows',
+    ticket: 7,
+    title: 'ticket #7: DSH 0.3 model catalog + reasoning effort selection in member/task selectors and the native session model menu, live mid-stream switching effective on the next step, actual-run display on avatars/tags/task controls, reload persistence, while retaining the full isolated Web regression lane (restart, background jobs, task execution, role isolation)',
     runId,
     status: 'running',
     startedAt: nowIso(),
@@ -273,6 +277,8 @@ async function main() {
       miraScreenshots: 'evidence/mira-*.png',
       miraScreenshotsAfterRestart: 'evidence/mira-restart-*.png',
       roleScreenshots: 'evidence/role-*.png',
+      modelSelection: 'evidence/model-selection.json',
+      modelSelectionScreenshots: 'evidence/model-*.png',
       webRestart: 'evidence/web-restart.json',
       stateBeforeRestart: 'evidence/state-before-restart.json',
       stateAfterRestart: 'evidence/state-after-restart.json',
@@ -387,7 +393,7 @@ async function main() {
       imageAttempted = true;
       const buildArgs = ['build', '-f', path.join(runDirs.harness, 'Dockerfile'), '-t', imageTag,
         '--network', 'host',
-        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=9',
+        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=7',
         runDirs.harness];
       const build = runDocker(buildArgs, { timeoutMs: 180000 });
       fs.writeFileSync(path.join(runDirs.logs, 'docker-build.log'), build.stdout + build.stderr);
@@ -407,7 +413,7 @@ async function main() {
       containerAttempted = true;
       const createArgs = [
         'run', '-d', '--name', containerName,
-        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=9',
+        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=7',
         '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--read-only',
         '--publish', `127.0.0.1::${WEB_CONTAINER_PORT}/tcp`,
         '--mount', `type=bind,source=${runDir},target=${VERIFY_DIR}`,
@@ -539,7 +545,7 @@ async function main() {
       const blocks = [
         ['stub model accepts text and image input', /mira-stub:\n(?:.*\n){0,16}?\s+- id: mira-stub-model\n\s+name: MIRA Stub Model\n\s+input:\n\s+- text\n\s+- image\n/],
         ['default model uses stub provider', /- id: agent-default-model\n(?:.*\n){0,8}?\s+provider: mira-stub\n\s+model: mira-stub-model\n/],
-        ['stub provider configured', /- id: llm-pi-ai\n(?:.*\n){0,16}?\s+mira-stub:\n\s+displayName: MIRA Local Deterministic Stub\n\s+apiKeyEnv: MIRA_STUB_API_KEY\n\s+api: openai-completions\n\s+baseURL: http:\/\/127\.0\.0\.1:4010\/v1\n\s+models:\n\s+- id: mira-stub-model\n/],
+        ['stub provider configured', /- id: llm-pi-ai\n(?:.*\n){0,16}?\s+mira-stub:\n\s+displayName: MIRA Local Deterministic Stub\n\s+apiKeyEnv: MIRA_STUB_API_KEY\n\s+api: openai-completions\n\s+baseURL: http:\/\/127\.0\.0\.1:4010\/v1\n(?:\s+compat:\n\s+supportsReasoningEffort: true\n)?\s+models:\n\s+- id: mira-stub-model\n/],
         ['telemetry disabled', /- id: session-telemetry-otel\n(?:.*\n){0,8}?\s+mode: DISABLED\n/],
       ];
       const checks = {};
@@ -586,7 +592,8 @@ async function main() {
       const webLogPath = path.join(runDir, WEB_LOG_PATH);
       const launchPattern = /https?:\/\/[^\s"'<>]+token=[A-Za-z0-9_~.%-]+/;
       const started = Date.now();
-      // Cold first start under shared CI load can take much longer than a warm start; wait longer, without relaxing the URL/cookie checks below.
+      // Cold profile boot under concurrent verify lanes can approach five minutes; keep
+      // waiting for the real launch URL instead of failing a healthy generation early.
       const deadline = started + 480000;
       let lastAliveCheck = 0;
       while (Date.now() < deadline) {
@@ -1055,7 +1062,8 @@ async function main() {
       if (status.newPid === oldPid) throw new LaneError('web-restart', `restarted DSH Web kept the same pid ${oldPid}`);
       const launchPattern = /https?:\/\/[^\s"'<>]+token=[A-Za-z0-9_~.%-]+/;
       let nextLaunchUrl = null;
-      // Restarting under a loaded host can take several minutes before DSH Web prints its new launch URL.
+      // The restarted generation boots under the same heavy load as the initial one;
+      // keep waiting for its real launch URL without weakening the startup assertions.
       const nextDeadline = Date.now() + 480000;
       while (Date.now() < nextDeadline) {
         const currentSize = fs.statSync(webLogPath).size;
@@ -1629,6 +1637,32 @@ async function main() {
         ],
       };
       log('isolation evidence validated: docker inspect (initial + final) and in-container env/mountinfo both pass');
+    });
+
+    await step('model-selection', async () => {
+      if (!launchUrl || !sessionCookieHeader) throw new LaneError('model-selection', 'restarted Web launch URL or session cookie is missing');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-model'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runModelSelection(page, {
+          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'model',
+          stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome,
+          scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
+        });
+        record.evidence.modelSelection = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('model-selection: real 0.3 catalog listed and member effort saved; native session menu switched model mid-stream (next step used alt model) then model+effort high mid-stream (next step used think/high); avatars/tags/task controls matched actual requests and choices survived reload; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'model-selection.json')); } catch {}
+        record.evidence.modelSelection = { status: 'failed', evidence: 'evidence/model-selection.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600), expected: truncate(JSON.stringify(check.expected ?? null), 300) })) ?? [] };
+        throw new LaneError('model-selection', 'real UI model catalog / reasoning effort verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/model-selection.json, evidence/model-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
     });
   } catch (error) {
     record.failure ??= { step: record.currentStep ?? 'unknown', kind: error?.kind ?? 'error', message: String(error?.message ?? error) };
