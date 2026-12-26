@@ -40,6 +40,16 @@ export function expectedImageTag(runId) {
   return `${RESOURCE_PREFIX}${String(runId).toLowerCase()}-node24:local`;
 }
 
+/**
+ * Directories the host may pre-create for a fresh run. DSH_HOME is excluded:
+ * the container uid must create it so attachment storage can chmod it 0700.
+ * Docker Desktop maps host-created bind-mount directories to root:root, which
+ * makes that chmod fail with EPERM even though the directory is writable.
+ */
+export function hostRunDirectories(runDirs) {
+  return Object.entries(runDirs).filter(([key]) => key !== 'dshHome').map(([, dir]) => dir);
+}
+
 export function ownsResourceLabels(labels, runId) {
   return !!labels && labels['mira.verify.owned'] === 'true' && labels['mira.verify.run-id'] === runId;
 }

@@ -57,7 +57,8 @@ window.__ModuleLoader__.load({
 		const ACTION_URL = "api/mira-projects/action";
 		const DOCK_URL = "api/mira-projects/dock";
 		const FILE_URL = "api/mira-projects/file";
-		const fileURL = (projectId, fileId, revision) => FILE_URL + "?" + new URLSearchParams({ projectId, fileId, ...(revision ? { revision: String(revision) } : {}) });
+		// inline=1 asks the file route for a real MIME type to show in the page; downloads keep the attachment URL.
+		const fileURL = (projectId, fileId, revision, inline) => FILE_URL + "?" + new URLSearchParams({ projectId, fileId, ...(revision ? { revision: String(revision) } : {}), ...(inline ? { inline: "1" } : {}) });
 
 		async function act(op, body) {
 			const res = await fetch(ACTION_URL, {
@@ -683,8 +684,30 @@ window.__ModuleLoader__.load({
 			return out;
 		}
 
+		// Ticket #9: native uploads are stored as uploads/<day>/<sha8>-<original name>; people see the original name,
+		// the kind, and the size from the stored file record.
+		const uploadedName = path => { const m = /^uploads\/\d{4}-\d{2}-\d{2}\/[0-9a-f]{8}-(.+)$/.exec(String(path || "")); return m ? m[1] : null; };
+		const fileDisplayName = file => uploadedName(file?.path) || String(file?.path || "").split("/").at(-1) || "";
+		const fileDisplayDir = file => { const path = String(file?.path || ""); return uploadedName(path) ? "uploads" : path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""; };
+		const fileKind = file => {
+			const ext = (/\.([A-Za-z0-9]{1,5})$/.exec(fileDisplayName(file)) || [])[1];
+			if (ext) return ext.toUpperCase();
+			const mime = String(file?.mime || "");
+			return mime.includes("/") ? mime.split("/")[1].split("+")[0].slice(0, 5).toUpperCase() : "FILE";
+		};
+		const resolveProjectFile = (project, item) => {
+			const files = project?.files || [];
+			return files.find(file => file.id === item?.fileId) || files.find(file => file.path === item?.path) || null;
+		};
+
 		function FileLinks({ project, files }) {
-			return files?.length ? h("div", { className: "mp-file-links" }, files.map(file => h("a", { key: file.fileId, href: fileURL(project.id, file.fileId), download: true }, file.path, `，v${file.latestRevision ?? file.revision}`))) : null;
+			return files?.length ? h("div", { className: "mp-file-links" }, files.map(item => {
+				const file = resolveProjectFile(project, item) || item, name = fileDisplayName(file), kind = fileKind(file);
+				const size = Number.isFinite(file.size) ? sizeLabel(file.size) : "", label = [name, kind, size].filter(Boolean).join(" · ");
+				return h("a", { key: item.fileId, className: "mp-file-link", href: fileURL(project.id, item.fileId), download: true, title: label, "aria-label": `下载 ${label}` },
+					h("span", { className: "mp-file-name" }, name), h("span", { className: "mp-file-kind" }, kind),
+					size ? h("span", { className: "mp-file-size" }, size) : null, h("span", { className: "mp-file-ver" }, `，v${item.latestRevision ?? item.revision}`));
+			})) : null;
 		}
 
 		/** Ticket #8: a steer receipt shown under the owner's words: delivered to the executor, processed, or dropped. */
@@ -1316,7 +1339,7 @@ window.__ModuleLoader__.load({
 				setUpload(null);setPath("");
 			});
 			const edit = file => run(async () => {
-				const response = await fetch(fileURL(project.id, file.id, file.revision), { credentials: "same-origin" });
+				const response = await fetch(fileURL(project.id, file.id, file.revision, true), { credentials: "same-origin" });
 				if (!response.ok) throw Error((await response.json()).error || "文件暂不可读");
 				setDraft(await response.text());setEditing(file);
 			});
@@ -2695,13 +2718,13 @@ window.__ModuleLoader__.load({
 			useEffect(() => {
 				if (!readable || thumbText.has(id)) return;
 				let alive = true;
-				fetch(fileURL(project.id, file.id, file.revision), { credentials: "same-origin" }).then(r => r.ok ? r.text() : "").catch(() => "")
+				fetch(fileURL(project.id, file.id, file.revision, true), { credentials: "same-origin" }).then(r => r.ok ? r.text() : "").catch(() => "")
 					.then(t => { const head = t.split("\n").filter(l => l.trim()).slice(0, 14).map(l => l.replace(/^#+\s*|[*_`>]/g, "")).join("\n"); thumbText.set(id, head); if (alive) setText(head); });
 				return () => { alive = false; };
 			}, [id]);
-			const ext = (file.path.split(".").at(-1) || "").slice(0, 4).toUpperCase();
+			const ext = (fileDisplayName(file).split(".").at(-1) || "").slice(0, 4).toUpperCase();
 			return h("span", { className: "mp4-thumb", "aria-hidden": true },
-				isImage ? h("img", { src: fileURL(project.id, file.id, file.revision), alt: "", loading: "lazy" })
+				isImage ? h("img", { src: fileURL(project.id, file.id, file.revision, true), alt: "", loading: "lazy" })
 					: readable && text ? h("span", { className: "mp4-thumb-text" }, text)
 					: h("span", { className: "mp4-thumb-kind" }, ext || "FILE"));
 		}
@@ -2719,7 +2742,7 @@ window.__ModuleLoader__.load({
 					files.map(f => h("button", { key: f.id, type: "button", role: "listitem", className: "mp4-fcard", title: f.path, onClick: () => open(f) },
 						h("span", { className: "mp4-fcard-pic" }, hasPreview(f) ? h(FileThumb, { project, file: f }) : h("span", { className: "mp4-thumb mp4-thumb-none" }, h(Icon, { name: "file", size: 16 })),
 							isNewFile(f, seen) ? h("span", { className: "mp4-new" }, "新内容") : null),
-						h("span", { className: "mp4-fcard-foot" }, h("span", { className: "mp4-fcard-name mp4-ell" }, f.path.split("/").at(-1)), h("span", { className: "mp4-fcard-time" }, shortAgo(f.at))))),
+						h("span", { className: "mp4-fcard-foot" }, h("span", { className: "mp4-fcard-name mp4-ell" }, fileDisplayName(f)), h("span", { className: "mp4-fcard-time" }, shortAgo(f.at))))),
 					sessionId ? h("button", { type: "button", className: "mp4-fcard mp4-fcard-all", title: `${(project.files || []).length} 个文件`, onClick: () => revealTabs(sessionId, ["mira-projects-project-files"]) }, "查看全部") : null));
 		}
 		/** What a task delivered, under its row: up to five cards; past five, the fifth is dimmed and says how many more. */
@@ -2728,7 +2751,7 @@ window.__ModuleLoader__.load({
 			if (!files.length) return null;
 			const shown = files.slice(0, OUT_MAX), more = files.length - OUT_MAX + 1;
 			return h("div", { className: "mp4-trow-outs" }, shown.map((f, i) => {
-				const plus = files.length > OUT_MAX && i === OUT_MAX - 1, name = f.path.split("/").at(-1);
+				const plus = files.length > OUT_MAX && i === OUT_MAX - 1, name = fileDisplayName(f);
 				const open = () => { if (plus) return onMore(); markSeen(f); if (!openDocTab(project.id, f)) onMore(); };
 				return h("button", { key: f.id, type: "button", className: "mp4-trow-out" + (plus ? " mp4-trow-out-more" : ""), title: plus ? `还有 ${more} 个产物` : [name, sizeLabel(f.size), shortAgo(f.at)].filter(Boolean).join(" · "), "aria-label": plus ? `还有 ${more} 个产物` : "打开 " + name, onClick: open },
 					hasPreview(f) ? h(FileThumb, { project, file: f }) : h("span", { className: "mp4-thumb mp4-thumb-none" }, h(Icon, { name: "file", size: 16 }), h("span", { className: "mp4-ell" }, name)),
@@ -3066,7 +3089,7 @@ window.__ModuleLoader__.load({
 			if (typeof address !== "string" || !address.startsWith(DOC_PREFIX)) return null;
 			try {
 				const [projectId, fileId, revision, path] = address.slice(DOC_PREFIX.length).split("/").map(decodeURIComponent);
-				return projectId && fileId && path && Number(revision) > 0 ? { projectId, fileId, revision: Number(revision), path, name: path.split("/").at(-1) } : null;
+				return projectId && fileId && path && Number(revision) > 0 ? { projectId, fileId, revision: Number(revision), path, name: fileDisplayName({ path }) } : null;
 			} catch (_e) { return null; }
 		}
 		function openDocTab(projectId, file) {
@@ -3092,7 +3115,7 @@ window.__ModuleLoader__.load({
 		function DocTab({ useTabInfo }) {
 			const info = useTabInfo ? useTabInfo() : null, doc = docOf(info?.tab?.contentId);
 			const [text, setText] = useState(null), [error, setError] = useState(null);
-			const src = doc ? fileURL(doc.projectId, doc.fileId, doc.revision) : null;
+			const src = doc ? fileURL(doc.projectId, doc.fileId, doc.revision, true) : null;
 			useEffect(() => {
 				if (!doc || isImagePath(doc.path)) return;
 				let alive = true;
@@ -3102,7 +3125,7 @@ window.__ModuleLoader__.load({
 				return () => { alive = false; };
 			}, [src]);
 			if (!doc) return h("div", { className: "mp4-tabpane" }, h("p", { className: "mp4-muted" }, "这个标签页的文件信息丢了，回到任务的交付里再点一次。"));
-			const dir = doc.path.slice(0, doc.path.length - doc.name.length).replace(/\/$/, "");
+			const dir = fileDisplayDir(doc);
 			return h("div", { className: "mp4-doc" },
 				h("div", { className: "mp4-doc-bar" },
 					h("span", { className: "mp4-doc-meta mp4-ell" }, parts(dir, `第 ${doc.revision} 版`)),
@@ -3121,13 +3144,13 @@ window.__ModuleLoader__.load({
 			// A web page renders in a sandboxed frame (scripts may run, but it gets no access to this page or its cookies); an image shows as itself.
 			const isImage = isImagePath(file.path, file.mime), isHtml = isHtmlPath(file.path, file.mime);
 			const readable = isImage || ((file.mime.startsWith("text/") || file.mime === "application/json") && file.size <= 512 * 1024);
-			const name = file.path.split("/").at(-1), dir = file.path.slice(0, file.path.length - name.length).replace(/\/$/, "");
+			const name = fileDisplayName(file), dir = fileDisplayDir(file);
 			useEffect(() => { if (startOpen && readable) toggle(); }, []);
 			const toggle = async () => {
 				setOpen(v => !v);
 				if (text !== null || isImage) return;
 				try {
-					const response = await fetch(fileURL(project.id, file.id, file.revision), { credentials: "same-origin" });
+					const response = await fetch(fileURL(project.id, file.id, file.revision, true), { credentials: "same-origin" });
 					if (!response.ok) throw Error("文件暂不可读");
 					setText(await response.text());
 				} catch (e) { setError(e.message); }
@@ -3141,7 +3164,7 @@ window.__ModuleLoader__.load({
 					readable ? h("button", { type: "button", className: "mp4-dfile-dl", "aria-expanded": open, title: open ? "收起预览" : "在这里预览", "aria-label": `${open ? "收起" : "预览"} ${name}`, onClick: toggle },
 						h("span", { className: "mp-sec-chev" + (open ? " mp-sec-chev-on" : "") }, h(Icon, { name: "chevron", size: 12 }))) : null,
 					h("a", { className: "mp4-dfile-dl", href: fileURL(project.id, file.id), download: true, title: "下载", "aria-label": `下载 ${name}` }, h(Icon, { name: "download", size: 16 }))),
-				open ? h("div", { className: "mp4-dfile-preview" + (isHtml || isImage ? " mp4-dfile-preview-wide" : "") }, h("div", { className: "mp4-dfile-bar" }, h("button", { type: "button", className: "mp4-pill-btn", onClick: e => { if (!draftInto(e.currentTarget, `请修改 ${file.path}：`) && !draftIntoVisible(`请修改 ${file.path}：`)) setError("没找到这个任务的输入框，先打开任务对话"); } }, h(Icon, { name: "reply", size: 14 }), "请求修改")), error ? h("p", { className: "mp4-err" }, error) : h(DocContent, { path: file.path, mime: file.mime, text, src: fileURL(project.id, file.id, file.revision), name })) : null);
+				open ? h("div", { className: "mp4-dfile-preview" + (isHtml || isImage ? " mp4-dfile-preview-wide" : "") }, h("div", { className: "mp4-dfile-bar" }, h("button", { type: "button", className: "mp4-pill-btn", onClick: e => { if (!draftInto(e.currentTarget, `请修改 ${file.path}：`) && !draftIntoVisible(`请修改 ${file.path}：`)) setError("没找到这个任务的输入框，先打开任务对话"); } }, h(Icon, { name: "reply", size: 14 }), "请求修改")), error ? h("p", { className: "mp4-err" }, error) : h(DocContent, { path: file.path, mime: file.mime, text, src: fileURL(project.id, file.id, file.revision, true), name })) : null);
 		}
 
 		/** What was counted when a task last changed hands, in a few words. */
@@ -6667,6 +6690,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.executionRows = executionRows; exports.threadCardsFromResult = threadCardsFromResult; exports.ListThreadsView = ListThreadsView;
 		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.boardColumn = boardColumn; exports.boardColumns = boardColumns; exports.assigneeChoices = assigneeChoices; exports.TASK_STATE_OPTIONS = TASK_STATE_OPTIONS; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow; exports.taskBrief = taskBrief; exports.waitsOnYou = waitsOnYou;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
+		exports.resolveProjectFile = resolveProjectFile; exports.fileDisplayName = fileDisplayName; exports.fileDisplayDir = fileDisplayDir; exports.fileKind = fileKind;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.quietTurnRule = quietTurnRule; exports.agentChildState = agentChildState; exports.agentChildOwner = agentChildOwner; exports.steerReceiptLabel = steerReceiptLabel;
 		exports.openNativeSession = openNativeSession;

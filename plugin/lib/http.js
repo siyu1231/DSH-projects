@@ -16,7 +16,7 @@ import { diaryHtml } from './dream.js'
 import { todayHtml } from './today-page.js'
 import { conversationDetail, historyWindowDetail, workersView } from './workers-view.js'
 import { workersHtml } from './workers-page.js'
-import { decodeFileChunk } from './files.js'
+import { decodeFileChunk, previewMime } from './files.js'
 import { sessionHistory, taskExperience } from './task-experience.js'
 import { runtimeView } from './external-runtime.js'
 import { placeOf } from './computers.js'
@@ -412,8 +412,10 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
       if (!files) throw new Error('项目文件服务尚未就绪')
       const query = new URL(request.url).searchParams, projectId = query.get('projectId')
       const { file, bytes } = await files.read(projectId, { file_id: query.get('fileId'), ...(query.has('revision') ? { revision: Number(query.get('revision')) } : {}) })
-      return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'content-length': String(bytes.length),
-        'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(file.path.split('/').at(-1)),
+      const inline = query.get('inline') === '1' ? previewMime(file) : null
+      const type = inline ? inline + (inline.startsWith('text/') || inline === 'application/json' || inline === 'image/svg+xml' ? '; charset=utf-8' : '') : 'application/octet-stream'
+      return new Response(bytes, { headers: { 'content-type': type, 'content-length': String(bytes.length),
+        'content-disposition': (inline ? 'inline' : 'attachment') + "; filename*=UTF-8''" + encodeURIComponent(file.path.split('/').at(-1)),
         'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'" } })
     } catch (error) { return json({ error: String(error?.message ?? error) }, 400) }
   } })

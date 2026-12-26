@@ -404,8 +404,31 @@ async function addWorkerUi(page, actions, name, persona) {
 }
 
 async function createTaskUi(page, actions, title, brief, workerName) {
-  await page.clickText('新建任务', { timeoutMs: 8000 });
-  await waitPane(page, 'form[aria-label="新建任务"]', 15000, '新建任务 form');
+  // Opening the task form is local UI state on a freshly shown pane. A real CDP click can land on the
+  // button as the dock/pane rerenders, leaving the old button's click unapplied. Retry a fresh visible
+  // click only while the button is still there; filling and creating the task remain strictly required.
+  let attempts = 0;
+  let opened = false;
+  for (let n = 1; n <= 3; n += 1) {
+    const button = await callPage(page, () => {
+      const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+      const pane = Array.from(document.querySelectorAll('.mp4-tabpane')).find(vis);
+      const el = pane ? Array.from(pane.querySelectorAll('button')).find((b) => vis(b) && !b.disabled && String(b.innerText || '').trim() === '新建任务') : null;
+      return el ? true : null;
+    });
+    if (!button) break;
+    await page.clickText('新建任务', { timeoutMs: 8000 });
+    attempts += 1;
+    if (n > 1) actions.push('ui:retry:open-new-task:' + n);
+    try {
+      await waitPane(page, 'form[aria-label="新建任务"]', 3500, '新建任务 form');
+      opened = true;
+      break;
+    } catch (error) {
+      if (n === 3) throw error;
+    }
+  }
+  if (!opened) await waitPane(page, 'form[aria-label="新建任务"]', 15000, '新建任务 form');
   await page.fill('.mp4-tabpane form[aria-label="新建任务"] [aria-label="新任务标题"]', title);
   await page.fill('.mp4-tabpane form[aria-label="新建任务"] [aria-label="新任务说明"]', brief);
   await page.selectOption('[aria-label="新任务优先级"]', 'P1');
@@ -425,6 +448,7 @@ async function createTaskUi(page, actions, title, brief, workerName) {
     if (r && r.error) throw new Error('createTask: ' + r.error);
     return r && r.ok;
   }, 20000, 'task created in UI');
+  return attempts;
 }
 
 async function openTaskDetail(page, taskId) {
@@ -517,7 +541,7 @@ export async function runExecution(page, options) {
     const projectId = ev.data.projectId;
     ev.data.interactions.push('ui:project-created');
     await addWorkerUi(page, actionsRef, EXEC.workerName, EXEC.persona);
-    await createTaskUi(page, actionsRef, EXEC.taskTitle, EXEC.taskBrief, EXEC.workerName);
+    ev.data.taskCreateOpenAttempts = await createTaskUi(page, actionsRef, EXEC.taskTitle, EXEC.taskBrief, EXEC.workerName);
     await sleep(500);
 
     let snap = await serverSnapshot(auth, projectId);

@@ -267,6 +267,21 @@ function createPage(browser, targetId, sessionId) {
       await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', buttons: 0, clickCount: 1 });
       return point.target;
     },
+    // Feeds files into a real <input type=file> the way the native picker does (CDP DOM.setFileInputFiles).
+    // Paths are resolved by the host browser process, so they must be host-visible absolute paths.
+    async setInputFiles(selector, files) {
+      const expr = `(() => { const sel = ${JSON.stringify(selector)}; const els = Array.from(document.querySelectorAll(sel)); const el = els.find((e) => { if (e.tagName !== 'INPUT' || e.type !== 'file') return false; const region = e.closest('[data-conversation-region]') || e; const r = region.getBoundingClientRect(); return r.width > 0 && r.height > 0; }) || els[0]; return el && el.tagName === 'INPUT' && el.type === 'file' ? el : null; })()`;
+      const evaluated = await send('Runtime.evaluate', { expression: expr, returnByValue: false });
+      if (evaluated.exceptionDetails) throw new Error(`setInputFiles evaluate failed: ${evaluated.exceptionDetails.exception?.description ?? evaluated.exceptionDetails.text}`);
+      const objectId = evaluated.result?.objectId;
+      if (!objectId) throw new Error(`file input not found: ${selector}`);
+      try {
+        const described = await send('Runtime.callFunctionOn', { objectId, functionDeclaration: 'function () { return { accept: this.accept || "", multiple: Boolean(this.multiple), title: this.title || "" }; }', returnByValue: true });
+        const info = described.result?.value ?? null;
+        await send('DOM.setFileInputFiles', { files, objectId });
+        return { count: files.length, input: info };
+      } finally { try { await send('Runtime.releaseObject', { objectId }); } catch {} }
+    },
     async type(selector, text) {
       const ok = await page.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false; el.focus(); return true; })()`);
       if (!ok) throw new Error(`type target not found: ${selector}`);
