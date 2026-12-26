@@ -9,7 +9,9 @@ import {
 } from './container/stub-model.mjs';
 import {
   PAUSED_OBSERVATION_CODE, PAUSED_OBSERVATION_MESSAGE, pausedObservationReceipt,
-  t16ObservationEvents, acceptedOwnerPost,
+  t16ObservationEvents, acceptedOwnerPost, mockGatewayResult, mockCommandResult, startedMockComputer,
+  operationComputer, projectTaskCard, projectTaskReplies, personalHistoryReply,
+  waitForMockComputerOnline,
 } from './lib/device-contracts.mjs';
 
 const hubTools = ['hub_inbox_read', 'hub_search', 'hub_source', 'hub_reply', 'hub_about_remember'].map((name) => ({ type: 'function', function: { name } }));
@@ -297,7 +299,8 @@ test('T16 owner task post must return its message id and the matching persisted 
 });
 
 const pausedReceipt = { eventId: 't16-disabled-001', status: 'error', code: 'OBSERVATION_PAUSED', error: '设备同步已暂停，待发资料保留在设备' };
-const pausedResult = (receipts = [pausedReceipt]) => ({ status: 200, ok: true, text: '', json: { ok: true, receipts } });
+// Shape returned by httpResult(await mock.rpc('raw'/'ingest', ...)): the mock's gateway() stores the decoded JSON in `body`.
+const pausedResult = (receipts = [pausedReceipt]) => ({ status: 200, ok: true, body: { ok: true, receipts } });
 
 test('T16 paused observation ingest accepts only the exact per-item error receipt', () => {
   assert.equal(PAUSED_OBSERVATION_CODE, 'OBSERVATION_PAUSED');
@@ -305,12 +308,18 @@ test('T16 paused observation ingest accepts only the exact per-item error receip
   assert.deepEqual(pausedObservationReceipt(pausedResult(), 't16-disabled-001'), pausedReceipt);
 });
 
+test('T16 paused observation ingest reads the raw mock gateway result body and rejects a json-only shape', () => {
+  assert.deepEqual(pausedObservationReceipt(pausedResult(), 't16-disabled-001'), pausedReceipt);
+  assert.throws(() => pausedObservationReceipt({ status: 200, ok: true, json: { ok: true, receipts: [pausedReceipt] } }, 't16-disabled-001'), /JSON body missing/);
+  assert.throws(() => pausedObservationReceipt({ status: 200, ok: true, body: 'not json' }, 't16-disabled-001'), /JSON body missing/);
+});
+
 test('T16 paused observation ingest rejects a top-level refusal, missing or extra receipts and any changed field', () => {
   const bad = [
-    ['HTTP 409', { status: 409, ok: false, json: { error: PAUSED_OBSERVATION_MESSAGE, code: PAUSED_OBSERVATION_CODE } }],
+    ['HTTP 409', { status: 409, ok: false, body: { error: PAUSED_OBSERVATION_MESSAGE, code: PAUSED_OBSERVATION_CODE } }],
     ['HTTP 200 with non-2xx flag', { ...pausedResult(), ok: false }],
-    ['body ok false', { ...pausedResult(), json: { ok: false, receipts: [pausedReceipt] } }],
-    ['missing json', { status: 200, ok: true, json: null }],
+    ['body ok false', { ...pausedResult(), body: { ok: false, receipts: [pausedReceipt] } }],
+    ['missing body', { status: 200, ok: true, body: null }],
     ['zero receipts', pausedResult([])],
     ['two receipts', pausedResult([pausedReceipt, pausedReceipt])],
     ['extra receipt with another event id', pausedResult([pausedReceipt, { ...pausedReceipt, eventId: 't16-extra' }])],
@@ -322,7 +331,139 @@ test('T16 paused observation ingest rejects a top-level refusal, missing or extr
     ['changed error punctuation', pausedResult([{ ...pausedReceipt, error: '设备同步已暂停,待发资料保留在设备' }])],
     ['unexpected receipt field', pausedResult([{ ...pausedReceipt, accepted: true }])],
   ];
-  for (const [name, result] of bad) {
-    assert.throws(() => pausedObservationReceipt(result, 't16-disabled-001'), /paused observation ingest contract mismatch/, name);
+for (const [name, result] of bad) {
+  assert.throws(() => pausedObservationReceipt(result, 't16-disabled-001'), /paused observation ingest contract mismatch/, name);
+}
+});
+
+// Shapes below follow the mock control loop, Settings/Link computer start, product /action and /state responses.
+// They exercise the same contract helpers the isolated scenario uses, without a fake service or browser.
+const controlReply = (result, id = 't16-test-1') => ({ id, ok: !(result && typeof result.status === 'number' && result.status >= 400), result, error: result && result.status >= 400 ? 'HTTP ' + result.status : null });
+const gatewayReply = (status, body) => controlReply({ status, ok: status >= 200 && status < 300, body });
+
+test('T16 raw mock RPC responses carry the gateway body for 2xx and error statuses; a json-only or inconsistent envelope is rejected', () => {
+  const paused = gatewayReply(200, { ok: true, receipts: [pausedReceipt] });
+  assert.deepEqual(mockGatewayResult(paused, 'ingest'), paused.result);
+  assert.deepEqual(pausedObservationReceipt(mockGatewayResult(paused, 'ingest'), pausedReceipt.eventId), pausedReceipt);
+  const auth = gatewayReply(401, { error: '设备凭据无效', code: 'UNAUTHORIZED' });
+  const refusal = mockGatewayResult(auth, 'missing token');
+  assert.equal(auth.ok, false);
+  assert.equal(auth.error, 'HTTP 401');
+  assert.equal(refusal.status, 401);
+  assert.equal(refusal.ok, false);
+  assert.equal(refusal.body.code, 'UNAUTHORIZED');
+  const conflict = mockGatewayResult(gatewayReply(409, { error: 'stale', code: 'STALE_POLICY' }), 'stale chunk');
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.code, 'STALE_POLICY');
+  const valid = gatewayReply(200, { ok: true, sha256: OBS_SHA, size: 1234 });
+  for (const [name, envelope] of [
+    ['result missing', { id: 't16-test-1', ok: true, result: null, error: null }],
+    ['gateway result json-only', controlReply({ status: 200, ok: true, json: { ok: true } })],
+    ['gateway result missing body', controlReply({ status: 200, ok: true })],
+    ['string body is not decoded JSON', gatewayReply(200, 'not json')],
+    ['http ok disagrees with status', controlReply({ status: 400, ok: true, body: {} })],
+    ['control ok disagrees with status', { ...valid, ok: false, error: 'HTTP 409' }],
+    ['control error missing on failure', { ...auth, error: null }],
+  ]) assert.throws(() => mockGatewayResult(envelope, name), /mock gateway/, name);
+});
+
+test('T16 mock computer start is a control result with real computer fields, not a raw gateway response', () => {
+  const started = { id: 't16-test-2', ok: true, result: { computerId: 'pc_t16_mock', name: 'T16-MOCK 验收电脑', folderId: 'f1', online: true }, error: null };
+  assert.deepEqual(mockCommandResult(started, 'ping'), started.result);
+  assert.equal(startedMockComputer(started), started.result);
+  assert.equal(startedMockComputer({ ...started, result: { ...started.result, folderId: null } }).folderId, null);
+  for (const [name, envelope] of [
+    ['gateway wrapper instead of computer', controlReply({ status: 200, ok: true, body: { computerId: 'pc_t16_mock', name: 'T16-MOCK 验收电脑', folderId: 'f1', online: true } })],
+    ['missing folderId field', { ...started, result: { computerId: 'pc_t16_mock', name: 'T16-MOCK 验收电脑', online: true } }],
+    ['online string', { ...started, result: { ...started.result, online: 'true' } }],
+    ['failed command', { ...started, ok: false, error: 'HTTP 409' }],
+    ['result missing', { ...started, result: undefined }],
+  ]) assert.throws(() => startedMockComputer(envelope), /mock computer|mock command/, name);
+});
+
+const fakeClock = () => { let time = 0; const sleeps = []; return { sleeps, now: () => time, sleep: async (ms) => { sleeps.push(ms); time += ms; } }; };
+const mockPong = (overrides = {}) => ({ alive: true, deviceId: 'dev-t16-mock', computer: { computerId: 'pc_t16_mock', online: true }, ...overrides });
+
+test('T16 after-restart mock reconnect wait accepts an already online computer without sleeping', async () => {
+  const clock = fakeClock();
+  let pings = 0;
+  const pong = await waitForMockComputerOnline(async () => { pings += 1; return mockPong(); }, { deviceId: 'dev-t16-mock', timeoutMs: 65000, intervalMs: 1000, now: clock.now, sleep: clock.sleep });
+  assert.equal(pong.computer.online, true);
+  assert.equal(pings, 1);
+  assert.deepEqual(clock.sleeps, []);
+});
+
+test('T16 after-restart mock reconnect wait retries transient Link offline then accepts the same device', async () => {
+  const clock = fakeClock();
+  let pings = 0;
+  const replies = [mockPong({ computer: { computerId: 'pc_t16_mock', online: false } }), mockPong({ computer: { computerId: 'pc_t16_mock', online: false } }), mockPong()];
+  const pong = await waitForMockComputerOnline(async () => { pings += 1; return replies.shift(); }, { deviceId: 'dev-t16-mock', timeoutMs: 65000, intervalMs: 1000, now: clock.now, sleep: clock.sleep });
+  assert.equal(pong.computer.online, true);
+  assert.equal(pings, 3);
+  assert.deepEqual(clock.sleeps, [1000, 1000]);
+  assert.equal(clock.now(), 2000);
+});
+
+test('T16 after-restart mock reconnect wait times out strictly and never accepts another device or a truthy online value', async () => {
+  for (const [name, reply] of [
+    ['never online', mockPong({ computer: { computerId: 'pc_t16_mock', online: false } })],
+    ['other device online', mockPong({ deviceId: 'dev_t16_other' })],
+    ['missing device id', mockPong({ deviceId: undefined })],
+    ['missing computer', mockPong({ computer: undefined })],
+    ['string online', mockPong({ computer: { computerId: 'pc_t16_mock', online: 'true' } })],
+    ['numeric online', mockPong({ computer: { computerId: 'pc_t16_mock', online: 1 } })],
+  ]) {
+    const clock = fakeClock();
+    let pings = 0;
+    await assert.rejects(() => waitForMockComputerOnline(async () => { pings += 1; return reply; }, { deviceId: 'dev-t16-mock', timeoutMs: 2500, intervalMs: 1000, now: clock.now, sleep: clock.sleep }), (error) => error.message.includes('mock computer for dev-t16-mock did not become online within 2500 ms') && error.message.includes('"computerOnline":'), name);
+    assert.equal(pings, 4, name);
+    assert.deepEqual(clock.sleeps, [1000, 1000, 1000], name);
+    assert.equal(clock.now(), 3000, name);
   }
+});
+
+test('T16 computers action reads the direct raw operation object and its view entries', () => {
+  const computer = { id: 'pc_t16_mock', name: 'T16-MOCK 验收电脑', open: true, look: 'own', online: true, paused: false, executors: { codex: { version: '0.16.0-mock', models: ['t16-mock-model'] } } };
+  const response = { computers: [computer], joins: [], program: null };
+  assert.equal(operationComputer(response, computer.id), computer);
+  assert.equal(operationComputer({ ...response, computers: [] }, computer.id), null);
+  for (const [name, wrapped] of [
+    ['mock command envelope', { ok: true, result: response }],
+    ['api fetch json tuple', { json: response }],
+    ['missing computers array', { joins: [], program: null }],
+    ['computers not an array', { computers: { pc_t16_mock: computer } }],
+    ['entry lacks executors', { ...response, computers: [{ ...computer, executors: undefined }] }],
+    ['entry online wrong type', { ...response, computers: [{ ...computer, online: 'yes' }] }],
+  ]) assert.throws(() => operationComputer(wrapped, computer.id), /computers action/, name);
+});
+
+test('T16 task state and timeline use the raw project snapshot and assistant message rows', () => {
+  const reply = { kind: 'message', id: 'm_reply', seq: 12, author: { kind: 'assistant', id: 'executor', name: '默认执行者' }, text: 'MIRA_T16_COMPUTER_REPLY 已在 T16-MOCK 电脑上完成任务。' };
+  const card = { id: 't_task', computer: 'pc_t16_mock', runner: 'codex', state: 'running', timeline: [{ kind: 'event', type: 'thread.opened' }, { ...reply, id: 'm_owner', author: { kind: 'human', id: 'owner' }, text: 'MIRA_T16_TASK_ASK' }, reply, { ...reply, id: 'm_other', text: 'other' }] };
+  const snapshot = { project: { id: 'p_t16', threads: [card] }, projects: [{ id: 'p_t16' }] };
+  assert.equal(projectTaskCard(snapshot, card.id), card);
+  assert.equal(projectTaskCard(snapshot, 'missing'), null);
+  assert.deepEqual(projectTaskReplies(card, 'MIRA_T16_COMPUTER_REPLY'), [reply]);
+  for (const [name, wrapped] of [
+    ['threads at top level', { threads: [card] }],
+    ['action wrapper', { result: snapshot }],
+    ['api response wrapper', { json: snapshot }],
+    ['missing project', {}],
+  ]) assert.throws(() => projectTaskCard(wrapped, card.id), /project state response/, name);
+  assert.throws(() => projectTaskReplies({ ...card, timeline: null }, 'MIRA_T16_COMPUTER_REPLY'), /timeline/);
+});
+
+test('T16 personal history exposes projected messages by id and the scenario reports that id after restart', () => {
+  const projected = { id: 'm_reply_1', seq: 18, at: '2026-12-26T05:00:00.000Z', text: 'MIRA_T16_SHOT_REPLY_OK MIRA_T16_SHOT_OCR MIRA_T16_OBS_TEXT2', typed: null, native: true, author: { kind: 'assistant', id: 'mira', name: 'Mira' }, refs: ['hub#7', 'hub#6'], replyTo: 'm_user_1', replyToRef: 'hub#8' };
+  const personal = { messages: [{ ...projected, id: 'm_host', author: { kind: 'human', id: 'owner' }, replyTo: null, refs: [], text: 'host reply' }, projected], retention: { policy: { rawDays: 1, summaryDays: 30 } } };
+  const expected = { replyTo: 'm_user_1', marker: STUB_T16_SHOT_REPLY_OK };
+  assert.equal(personalHistoryReply(personal, expected), projected);
+  assert.equal(personalHistoryReply({ ...personal, messages: [] }, expected), null);
+  for (const [name, wrapped] of [
+    ['only messageId instead of projected id', { messages: [{ ...projected, id: undefined, messageId: 'm_reply_1' }] }],
+    ['missing refs', { messages: [{ ...projected, refs: undefined }] }],
+    ['raw messages in a mock envelope', { ok: true, result: personal }],
+    ['fetch tuple messages', { json: personal }],
+    ['messages not an array', { messages: { m_reply_1: projected } }],
+  ]) assert.throws(() => personalHistoryReply(wrapped, expected), /personal (history message|snapshot)/, name);
 });

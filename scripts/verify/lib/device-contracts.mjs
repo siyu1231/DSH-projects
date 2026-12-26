@@ -3,6 +3,112 @@
 export const PAUSED_OBSERVATION_CODE = 'OBSERVATION_PAUSED'
 export const PAUSED_OBSERVATION_MESSAGE = '设备同步已暂停，待发资料保留在设备'
 
+const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+function requireObject(value, label) {
+  if (!isObject(value)) throw new Error(label + ': expected a JSON object, got ' + String(JSON.stringify(value) ?? value).slice(0, 200))
+  return value
+}
+
+// The control channel wraps every command as { id, ok, result, error }. Raw device commands return the mock
+// gateway's fetch result in `result`: { status, ok, body } where body is decoded JSON (never `json`). HTTP 4xx
+// therefore has outer ok=false/error='HTTP <status>' while still carrying that result for negative assertions.
+export function mockGatewayResult(envelope, label = 'mock device command') {
+  requireObject(envelope, label + ': mock control response')
+  const result = requireObject(envelope.result, label + ': mock gateway result')
+  const bad = []
+  if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599) bad.push('result.status must be an HTTP status')
+  if (typeof result.ok !== 'boolean' || result.ok !== (result.status >= 200 && result.status < 300)) bad.push('result.ok must match result.status')
+  if (!isObject(result.body)) bad.push('result.body must be the decoded JSON object (a missing body or a json-only shape is not a gateway response)')
+  if (typeof envelope.ok !== 'boolean' || envelope.ok !== (result.status < 400)) bad.push('control ok must match the mock HTTP result')
+  if (envelope.error !== (envelope.ok === true ? null : 'HTTP ' + result.status)) bad.push('control error must match the mock HTTP result')
+  if (bad.length) throw new Error(label + ': mock gateway response contract mismatch: ' + bad.join('; '))
+  return result
+}
+
+export function mockCommandResult(envelope, label = 'mock command') {
+  requireObject(envelope, label + ': mock control response')
+  if (envelope.ok !== true || envelope.error !== null) throw new Error(label + ': mock command failed: ' + JSON.stringify(envelope).slice(0, 300))
+  return requireObject(envelope.result, label + ': mock command result')
+}
+
+// computer-start is a control command, not a gateway fetch: its result is the mock computer created from real
+// product Settings/Link, with folderId from Settings.addFolder (or null before a folder is added).
+export function startedMockComputer(envelope) {
+  const started = mockCommandResult(envelope, 'mock computer start')
+  const bad = []
+  if (typeof started.computerId !== 'string' || !started.computerId) bad.push('computerId must be a non-empty string')
+  if (typeof started.name !== 'string' || !started.name) bad.push('name must be a non-empty string')
+  if (!(started.folderId === null || typeof started.folderId === 'string')) bad.push('folderId must be a string or null')
+  if (typeof started.online !== 'boolean') bad.push('online must be a boolean')
+  if (bad.length) throw new Error('mock computer start contract mismatch: ' + bad.join('; '))
+  return started
+}
+
+// POST /action returns the operation object directly. op=computers is { computers, joins, program }, with each view
+// carrying the same id/name/online/paused/executors fields the settings UI reads. Null just means the mock has not
+// polled into the list yet; a wrapped or missing list is a contract mismatch, not an empty list.
+export function operationComputer(response, computerId) {
+  const data = requireObject(response, 'computers action response')
+  if (!Array.isArray(data.computers)) throw new Error('computers action response must carry computers: [] directly')
+  const computer = data.computers.find((item) => isObject(item) && item.id === computerId) ?? null
+  if (computer) {
+    const bad = []
+    if (typeof computer.name !== 'string' || !computer.name) bad.push('name must be a non-empty string')
+    if (typeof computer.online !== 'boolean') bad.push('online must be a boolean')
+    if (!isObject(computer.executors)) bad.push('executors must be an object')
+    if (bad.length) throw new Error('computers action entry contract mismatch: ' + bad.join('; '))
+  }
+  return computer
+}
+
+// GET /state?project=<id> returns the raw snapshot { project: { threads }, ... }. Its task timeline rows are
+// { kind: 'message', ...message }; replies are assistant messages carrying the unique mock marker.
+export function projectTaskCard(snapshot, threadId) {
+  const state = requireObject(snapshot, 'project state response')
+  const threads = state.project && state.project.threads
+  if (!Array.isArray(threads)) throw new Error('project state response must carry project.threads: [] directly')
+  return threads.find((thread) => isObject(thread) && thread.id === threadId) ?? null
+}
+export function projectTaskReplies(card, marker) {
+  requireObject(card, 'project task card')
+  if (!Array.isArray(card.timeline)) throw new Error('project task card must carry timeline: [] directly')
+  return card.timeline.filter((row) => row && row.kind === 'message' && row.author && row.author.kind === 'assistant' && String(row.text || '').includes(marker))
+}
+
+// GET /personal projects stored messages with `id` (not `messageId`), `replyTo`, `refs` and `author`.
+export function personalHistoryReply(personal, { replyTo, marker }) {
+  const snapshot = requireObject(personal, 'personal snapshot')
+  if (!Array.isArray(snapshot.messages)) throw new Error('personal snapshot must carry messages: [] directly')
+  const reply = snapshot.messages.find((m) => m && m.author && m.author.kind === 'assistant' && m.replyTo === replyTo && String(m.text || '').includes(marker)) ?? null
+  if (reply) {
+    const bad = []
+    if (typeof reply.id !== 'string' || !reply.id) bad.push('projected message id must be a non-empty string')
+    if (!Array.isArray(reply.refs)) bad.push('projected refs must be an array')
+    if (reply.messageId !== undefined) bad.push('projected messages expose id, not messageId')
+    if (bad.length) throw new Error('personal history message contract mismatch: ' + bad.join('; '))
+  }
+  return reply
+}
+
+// The real computer Link goes offline and backs off when its long-poll loses the Web process. After a restart
+// wait for that same mock process to report the exact computer online again; a wrong device or truthy non-boolean
+// never passes. Real timers are injectable so the timing policy can be checked deterministically.
+export async function waitForMockComputerOnline(ping, { deviceId, timeoutMs = 65000, intervalMs = 1000, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
+  if (typeof ping !== 'function') throw new TypeError('mock ping must be a function')
+  if (typeof deviceId !== 'string' || !deviceId) throw new Error('expected mock device id must be a non-empty string')
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('mock reconnect timeoutMs must be positive')
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) throw new Error('mock reconnect intervalMs must be positive')
+  const deadline = now() + timeoutMs
+  for (;;) {
+    const pong = await ping()
+    const sameDevice = Boolean(pong) && pong.deviceId === deviceId
+    const computerOnline = Boolean(pong && pong.computer && pong.computer.online === true)
+    if (sameDevice && computerOnline) return pong
+    if (now() >= deadline) throw new Error('mock computer for ' + deviceId + ' did not become online within ' + timeoutMs + ' ms: ' + JSON.stringify({ deviceId: pong && pong.deviceId !== undefined ? pong.deviceId : null, computerOnline, at: now() }))
+    await sleep(intervalMs)
+  }
+}
+
 export function pausedObservationReceipt(result, eventId) {
   const bad = []
   if (!result || typeof result !== 'object') bad.push('response missing')
@@ -10,7 +116,8 @@ export function pausedObservationReceipt(result, eventId) {
     if (result.status !== 200) bad.push('HTTP status must be 200, got ' + result.status)
     if (result.ok !== true) bad.push('response.ok must be true')
   }
-  const body = result && result.json
+  // httpResult(mock.rpc('raw'|'ingest', ...)) returns the mock gateway's { status, ok, body } shape.
+  const body = result && result.body
   if (!body || typeof body !== 'object') bad.push('JSON body missing')
   else if (body.ok !== true) bad.push('body.ok must be true')
   const receipts = body && body.receipts

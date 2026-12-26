@@ -12,6 +12,8 @@ import { cleanPng } from './files-scenario.mjs'
 import {
   PAUSED_OBSERVATION_CODE, PAUSED_OBSERVATION_MESSAGE, pausedObservationReceipt,
   OBS_APP, OBS_TITLE1, OBS_TEXT1, OBS_TITLE2, OBS_TEXT2, t16ObservationEvents, acceptedOwnerPost,
+  mockGatewayResult, startedMockComputer, operationComputer, projectTaskCard, projectTaskReplies, personalHistoryReply,
+  waitForMockComputerOnline,
 } from './device-contracts.mjs'
 import {
   STUB_T16_DIRECT_TRIGGER, STUB_T16_SEARCH_QUERY, STUB_T16_SHOT_QUESTION,
@@ -143,9 +145,7 @@ class Mock {
 }
 
 function httpResult(parsed, label) {
-  const result = parsed && parsed.result
-  if (!result || typeof result.status !== 'number') throw new Error(label + ': mock command failed: ' + JSON.stringify(parsed).slice(0, 500))
-  return result
+  return mockGatewayResult(parsed, label)
 }
 
 // ---------------------------------------------------------------- browser helpers
@@ -292,7 +292,7 @@ export async function runDeviceBeforeRestart(page, options) {
     const disabledIngest = httpResult(await mock.rpc('ingest', { revision: rev0, events: [{ eventId: 't16-disabled-001', localSeq: 1, source: 'screen', occurredAt: Date.now(), app: 'MIRA_T16_DISABLED', title: 'MIRA_T16_DISABLED', text: 'MIRA_T16_DISABLED_SHOULD_NOT_STORE' }] }), 'ingest while disabled')
     let pausedReceipt = null, pausedMismatch = null
     try { pausedReceipt = pausedObservationReceipt(disabledIngest, 't16-disabled-001') } catch (error) { pausedMismatch = error.message }
-    ev.check('ingest while observation sync is paused returns HTTP 200 with only the exact OBSERVATION_PAUSED error receipt', pausedReceipt !== null, { status: disabledIngest.status, ok: disabledIngest.ok, body: disabledIngest.json ?? disabledIngest.text.slice(0, 300), mismatch: pausedMismatch }, { status: 200, ok: true, json: { ok: true, receipts: [{ eventId: 't16-disabled-001', status: 'error', code: PAUSED_OBSERVATION_CODE, error: PAUSED_OBSERVATION_MESSAGE }] } })
+    ev.check('ingest while observation sync is paused returns HTTP 200 with only the exact OBSERVATION_PAUSED error receipt', pausedReceipt !== null, { status: disabledIngest.status, ok: disabledIngest.ok, body: disabledIngest.body ?? null, mismatch: pausedMismatch }, { status: 200, ok: true, body: { ok: true, receipts: [{ eventId: 't16-disabled-001', status: 'error', code: PAUSED_OBSERVATION_CODE, error: PAUSED_OBSERVATION_MESSAGE }] } })
     const refusedStored = hubEvents(options, 'observation.accepted').filter((e) => String(e.eventId || '').startsWith('t16-disabled'))
     ev.check('nothing from the paused ingest reached the observation journal', refusedStored.length === 0, refusedStored.map((e) => ({ ref: refOf(e), eventId: e.eventId })), [])
 
@@ -447,16 +447,15 @@ export async function runDeviceBeforeRestart(page, options) {
     const pairing = await act(options, { op: 'computerPair' })
     ev.check('owner generates a pairing code for a new computer', typeof pairing.code === 'string' && pairing.code.length > 0, { code: pairing.code, expiresAt: pairing.expiresAt }, { code: 'non-empty' })
     const started = await mock.rpc('computer-start', { code: pairing.code, name: COMPUTER_NAME }, 30000)
-    ev.check('mock computer paired using the real product computer link', started.ok === true && Boolean(started.result && started.result.computerId) && started.result.name === COMPUTER_NAME, started, { paired: true, name: COMPUTER_NAME })
-    const computerId = started.result.computerId
-    const folderId = started.result.folderId
+    const startedComputer = startedMockComputer(started)
+    ev.check('mock computer paired using the real product computer link', started.ok === true && Boolean(startedComputer.computerId) && startedComputer.name === COMPUTER_NAME, started, { paired: true, name: COMPUTER_NAME })
+    const computerId = startedComputer.computerId
+    const folderId = startedComputer.folderId
     shared.computerId = computerId
     shared.computerName = COMPUTER_NAME
     shared.folderId = folderId
     const onlineComputer = await waitUntil(async () => {
-      const data = await act(options, { op: 'computers' })
-      const list = Array.isArray(data.computers) ? data.computers : []
-      const c = list.find((x) => x.id === computerId)
+      const c = operationComputer(await act(options, { op: 'computers' }), computerId)
       return c && c.online === true && c.paused !== true && c.executors && c.executors.codex ? c : null
     }, 45000, 'paired mock computer online with codex executor', 400)
     ev.check('computers API lists the mock computer as online with its advertised executor', onlineComputer.online === true && onlineComputer.name === COMPUTER_NAME && Boolean(onlineComputer.executors.codex), { id: onlineComputer.id, name: onlineComputer.name, online: onlineComputer.online, paused: onlineComputer.paused, executors: onlineComputer.executors }, { online: true, executor: 'codex' })
@@ -483,7 +482,7 @@ export async function runDeviceBeforeRestart(page, options) {
     const runner = await act(options, { op: 'setTaskRunner', projectId, threadId, provider: 'codex' })
     ev.check('task runner is set to the executor the mock computer advertises', runner.ok === true && runner.runner === 'codex', runner, { runner: 'codex' })
     const beforePost = await apiGet(options, '/api/mira-projects/state?project=' + encodeURIComponent(projectId))
-    const thread0 = ((beforePost.project && beforePost.project.threads) || []).find((t) => t.id === threadId)
+    const thread0 = projectTaskCard(beforePost, threadId)
     ev.check('project state records the chosen computer and runner on the task', Boolean(thread0) && thread0.computer === computerId && thread0.runner === 'codex', thread0 ? { computer: thread0.computer, runner: thread0.runner, state: thread0.state } : null, { computer: computerId, runner: 'codex' })
     const posted = await act(options, { op: 'post', projectId, threadId, text: TASK_ASK, typed: TASK_ASK })
     let postedEvent = null, postMismatch = null
@@ -494,8 +493,8 @@ export async function runDeviceBeforeRestart(page, options) {
     const taskDeadline = Date.now() + 120000
     while (Date.now() < taskDeadline && !threadDone) {
       const snap = await apiGet(options, '/api/mira-projects/state?project=' + encodeURIComponent(projectId))
-      const card = ((snap.project && snap.project.threads) || []).find((t) => t.id === threadId)
-      const msgs = ((card && card.timeline) || []).filter((x) => x.kind === 'message' && x.author && x.author.kind === 'assistant' && String(x.text || '').includes('MIRA_T16_COMPUTER_REPLY'))
+      const card = projectTaskCard(snap, threadId)
+      const msgs = card ? projectTaskReplies(card, 'MIRA_T16_COMPUTER_REPLY') : []
       if (msgs.length > 0) threadDone = { card, msgs }
       else await sleep(800)
     }
@@ -631,16 +630,15 @@ export async function runDeviceAfterRestart(page, options) {
     ev.data.projectId = shared.projectId
     ev.data.taskId = shared.taskId
     ev.data.sessionId = shared.sessionId
-    const ping = await mock.ping()
-    ev.check('in-container mock process survived the Web restart', ping.deviceId === DEVICE_ID && ping.computer && ping.computer.online === true, ping, { computerOnline: true })
+    const ping = await waitForMockComputerOnline(() => mock.ping(), { deviceId: DEVICE_ID, timeoutMs: 65000, intervalMs: 1000 })
+    ev.check('in-container mock process survived the Web restart and its computer reconnected', ping.deviceId === DEVICE_ID && ping.computer && ping.computer.online === true, ping, { computerOnline: true, withinMs: 65000 })
     ev.phase('mock-alive')
 
     // 1. Stored personal records, retention and screenshot history survive the full Web process restart.
     const personal = await apiGet(options, '/api/mira-projects/personal')
     ev.check('personal assistant keeps the same native session after restart', personal.sessionId === shared.sessionId, personal.sessionId, shared.sessionId)
-    const messages = Array.isArray(personal.messages) ? personal.messages : []
-    const keptReply = messages.find((m) => m && m.author && m.author.kind === 'assistant' && m.replyTo === shared.messageId && String(m.text || '').includes(STUB_T16_SHOT_REPLY_OK))
-    ev.check('shot question/assistant reply remain in personal history after restart', Boolean(keptReply) && String(keptReply.text).includes('MIRA_T16_SHOT_OCR') && String(keptReply.text).includes('MIRA_T16_OBS_'), keptReply ? { messageId: keptReply.messageId, replyTo: keptReply.replyTo, text: String(keptReply.text).slice(0, 300), refs: keptReply.refs } : { count: messages.length }, { replyTo: shared.messageId })
+    const keptReply = personalHistoryReply(personal, { replyTo: shared.messageId, marker: STUB_T16_SHOT_REPLY_OK })
+    ev.check('shot question/assistant reply remain in personal history after restart', Boolean(keptReply) && String(keptReply.text).includes('MIRA_T16_SHOT_OCR') && String(keptReply.text).includes('MIRA_T16_OBS_'), keptReply ? { id: keptReply.id, replyTo: keptReply.replyTo, text: String(keptReply.text).slice(0, 300), refs: keptReply.refs } : { count: Array.isArray(personal.messages) ? personal.messages.length : null }, { replyTo: shared.messageId })
     ev.check('retention policy persisted across restart', personal.retention && personal.retention.policy && personal.retention.policy.rawDays === 1 && personal.retention.policy.summaryDays === 30, personal.retention ? { policy: personal.retention.policy, status: personal.retention.status, pending: personal.retention.pending } : null, { rawDays: 1, summaryDays: 30 })
     const dev = (personal.observationDevices || []).find((d) => d.id === DEVICE_ID)
     ev.check('mock device sync policy persisted across restart', Boolean(dev) && dev.policy.enabled === true && dev.policy.uploadImages === true, dev ? { id: dev.id, name: dev.name, enabled: dev.policy.enabled, uploadImages: dev.policy.uploadImages, connection: dev.connection } : null, { enabled: true, uploadImages: true })
@@ -649,7 +647,7 @@ export async function runDeviceAfterRestart(page, options) {
     const rawSnapshot = await apiGet(options, '/api/mira-projects/observations?limit=50&deviceId=' + encodeURIComponent(DEVICE_ID))
     const raw1 = (rawSnapshot.items || []).find((i) => i.ref === shared.rawRef1)
     const raw2 = (rawSnapshot.items || []).find((i) => i.ref === shared.rawRef2)
-    ev.check('raw observations survived restart with their text', Boolean(raw1) && raw1.text === OBS_TEXT1 && Boolean(raw2) && raw2.text === OBS_TEXT2 && raw1.sourceState !== 'expired' && raw1.mediaState === 'available', { raw1: raw1 && { ref: raw1.ref, text: raw1.text, mediaState: raw1.mediaState, sourceState: raw1.sourceState || null }, raw2: raw2 && { ref: raw2.ref, text: raw2.text } }, { raw1: OBS_TEXT1, raw2: OBS_TEXT2 })
+    ev.check('raw observations survived restart with their text and an unexpired one-day source deadline', Boolean(raw1) && raw1.text === OBS_TEXT1 && Boolean(raw2) && raw2.text === OBS_TEXT2 && raw1.sourceState === undefined && Number.isFinite(raw1.sourceExpiresAt) && raw1.sourceExpiresAt > Date.now() && raw1.mediaState === 'available', { raw1: raw1 && { ref: raw1.ref, text: raw1.text, mediaState: raw1.mediaState, sourceState: raw1.sourceState ?? null, sourceExpiresAt: raw1.sourceExpiresAt ?? null }, raw2: raw2 && { ref: raw2.ref, text: raw2.text } }, { raw1: OBS_TEXT1, raw2: OBS_TEXT2, sourceState: 'unexpired', sourceExpiresAt: 'finite future timestamp' })
     const imgBytes = await apiBytes(options, raw1.media.url)
     ev.check('raw observation key image bytes match the mock PNG after restart', sha256Hex(imgBytes.bytes) === shared.pngHash && imgBytes.bytes.length === shared.pngSize, { sha256: sha256Hex(imgBytes.bytes), bytes: imgBytes.bytes.length }, { sha256: shared.pngHash, bytes: shared.pngSize })
     const sums = await apiGet(options, '/api/mira-projects/observations?limit=50&deviceId=' + encodeURIComponent(DEVICE_ID) + '&source=summary')
@@ -704,8 +702,7 @@ export async function runDeviceAfterRestart(page, options) {
     await closeDialog(page, ev, RET_DIALOG, 'dialog.mp-retention-dialog button[aria-label="关闭资料保留"]', '资料保留')
 
     const onlineAgain = await waitUntil(async () => {
-      const data = await act(options, { op: 'computers' })
-      const c = (Array.isArray(data.computers) ? data.computers : []).find((x) => x.id === shared.computerId)
+      const c = operationComputer(await act(options, { op: 'computers' }), shared.computerId)
       return c && c.online === true && c.paused !== true ? c : null
     }, 70000, 'mock computer reconnected to the restarted Web app', 500)
     ev.check('computers list still contains the mock computer and it reconnected after restart', onlineAgain.id === shared.computerId && onlineAgain.name === COMPUTER_NAME && onlineAgain.online === true, { id: onlineAgain.id, name: onlineAgain.name, online: onlineAgain.online, paused: onlineAgain.paused }, { online: true })
@@ -718,8 +715,8 @@ export async function runDeviceAfterRestart(page, options) {
 
     // 4. The remote task timeline result persisted across the Web restart.
     const snap = await apiGet(options, '/api/mira-projects/state?project=' + encodeURIComponent(shared.projectId))
-    const card = ((snap.project && snap.project.threads) || []).find((t) => t.id === shared.taskId)
-    const replies = ((card && card.timeline) || []).filter((x) => x.kind === 'message' && x.author && x.author.kind === 'assistant' && String(x.text || '').includes('MIRA_T16_COMPUTER_REPLY'))
+    const card = projectTaskCard(snap, shared.taskId)
+    const replies = card ? projectTaskReplies(card, 'MIRA_T16_COMPUTER_REPLY') : []
     ev.check('task computer placement and remote reply persist after restart', Boolean(card) && card.computer === shared.computerId && card.runner === 'codex' && replies.length === 1, card ? { computer: card.computer, runner: card.runner, replies: replies.map((r) => ({ seq: r.seq, text: String(r.text).slice(0, 160) })) } : null, { computer: shared.computerId, runner: 'codex', replies: 1 })
     ev.phase('ui-and-computer-persisted', { computerId: shared.computerId, taskId: shared.taskId })
 
