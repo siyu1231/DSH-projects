@@ -51,14 +51,131 @@ async function callPage(page, fn, ...args) {
   return page.evaluate('(' + fn.toString() + ')(' + args.map((a) => JSON.stringify(a)).join(',') + ')');
 }
 
+// #7 harness hardening: the right dock may still hold an old, clipped, or covered pane while a click opens the next task.
+// This is the single observer for external-runner panes. It never falls back to the first DOM node: only one actually
+// visible, hit-testable pane counts, and a task pane must also prove its identity with the runner's exclusive composer.
+// Standalone on purpose: callPage serializes this function into Chrome; the fake-DOM tests call it with doc/win.
+export function inspectExternalPanes(options = {}, doc = document, win = window) {
+  const wanted = options.expectedLabel || null;
+  const wantedPlaceholder = wanted ? '给 ' + wanted + ' 留言' : null;
+  const round = (value) => Math.round(value * 10) / 10;
+  const describeNode = (node) => node ? { tag: node.tagName || null, className: String(node.className || '').slice(0, 120) } : null;
+  const panes = Array.from(doc.querySelectorAll('.mp4-tabpane'));
+  const details = panes.map((pane, index) => {
+    const rect = pane.getBoundingClientRect();
+    const reasons = [];
+    if (!(rect.width > 0 && rect.height > 0)) reasons.push('empty bounds');
+    if (typeof pane.checkVisibility === 'function' && !pane.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, checkVisibilityAuto: true })) reasons.push('checkVisibility false');
+    const style = win.getComputedStyle(pane);
+    if (style.display === 'none' || style.visibility !== 'visible' || style.contentVisibility === 'hidden' || Number(style.opacity) === 0) reasons.push('hidden by style');
+    if (typeof pane.closest === 'function' && pane.closest('[hidden], [aria-hidden="true"], [inert]')) reasons.push('hidden or inert ancestor');
+    const left = Math.max(0, rect.left); const top = Math.max(0, rect.top);
+    const right = Math.min(win.innerWidth, rect.right); const bottom = Math.min(win.innerHeight, rect.bottom);
+    let hit = null;
+    if (!(right - left >= 1 && bottom - top >= 1)) reasons.push('outside viewport');
+    else {
+      hit = doc.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+      if (!hit || !(hit === pane || pane.contains(hit))) reasons.push('covered at viewport-visible centre');
+    }
+    const placeholders = Array.from(pane.querySelectorAll('.mp-composer textarea')).map((area) => String(area.getAttribute('placeholder') || ''));
+    return {
+      index, active: reasons.length === 0, reasons,
+      rect: [rect.left, rect.top, rect.width, rect.height].map(round),
+      identityMatch: wanted ? placeholders.includes(wantedPlaceholder) : true,
+      placeholders, hit: describeNode(hit),
+    };
+  });
+  const active = details.filter((entry) => entry.active);
+  const ambiguous = active.length > 1;
+  const match = active.length === 1 && active[0].identityMatch;
+  const only = match ? panes[active[0].index] : null;
+  const result = {
+    expectedLabel: wanted, expectedPlaceholder: wantedPlaceholder, total: panes.length, activeCount: active.length,
+    ambiguous, identityMatch: active.length === 1 ? active[0].identityMatch : false, paneActive: Boolean(only), details,
+  };
+  if (ambiguous) result.error = 'ambiguous active task panes: ' + JSON.stringify(active);
+  else if (active.length === 1 && wanted && !active[0].identityMatch) result.error = 'active pane does not belong to the requested task runner ' + wanted + ': ' + JSON.stringify(active[0]);
+  else if (active.length !== 1) result.error = 'no single active task pane: ' + JSON.stringify(details);
+  if (!only) return result;
+
+  if (options.locateTaskId) {
+    const rows = Array.from(only.querySelectorAll('.mp4-trow')).filter((row) => row.getAttribute('data-task-id') === options.locateTaskId);
+    const button = rows.length === 1 ? rows[0].querySelector('button.mp4-row') : null;
+    if (rows.length !== 1 || !button) { result.locator = { found: false, reason: rows.length === 0 ? 'task row not in the single active pane' : 'task row is not unique or has no open button', taskId: options.locateTaskId }; return result; }
+    button.scrollIntoView({ block: 'center', inline: 'center' });
+    const rect = button.getBoundingClientRect();
+    const x = rect.left + rect.width / 2; const y = rect.top + rect.height / 2;
+    const hit = doc.elementFromPoint(x, y);
+    const hitOk = Boolean(hit && (hit === button || button.contains(hit)));
+    result.locator = { found: true, taskId: options.locateTaskId, x, y, hitOk, buttonRect: [rect.left, rect.top, rect.width, rect.height], hit: describeNode(hit) };
+    if (hitOk && options.probeToken) {
+      const previous = win.__miraVerifyTaskClick;
+      if (previous && typeof previous.remove === 'function') previous.remove();
+      const probe = { token: options.probeToken, taskId: options.locateTaskId, records: [], remove: null };
+      const handler = (event) => {
+        const target = event.target;
+        const current = button.getBoundingClientRect();
+        probe.records.push({
+          isTrusted: event.isTrusted === true, type: event.type, clientX: event.clientX, clientY: event.clientY,
+          eventHit: Boolean(target && (target === button || button.contains(target))), target: describeNode(target),
+          withinRect: event.clientX >= current.left && event.clientX <= current.right && event.clientY >= current.top && event.clientY <= current.bottom,
+          targetRect: [current.left, current.top, current.width, current.height],
+        });
+      };
+      doc.addEventListener('click', handler, true);
+      probe.remove = () => doc.removeEventListener('click', handler, true);
+      win.__miraVerifyTaskClick = probe;
+    }
+  }
+
+  if (options.selector) result.hasSelector = Boolean(only.querySelector(options.selector));
+  if (options.expandTimeline) {
+    const more = only.querySelector('button.mp4-tline-more');
+    if (more) more.click();
+    result.clickedMore = Boolean(more);
+    return result;
+  }
+  const read = (element) => String(element && element.innerText || '').replace(/\s+/g, ' ').trim();
+  const lines = Array.from(only.querySelectorAll('ol.mp4-tline li')).map(read).filter(Boolean);
+  const setline = only.querySelector('.mp4-setline-plain');
+  const more = only.querySelector('button.mp4-tline-more');
+  const areas = Array.from(only.querySelectorAll('.mp-composer textarea'));
+  const placeholders = areas.map((area) => String(area.getAttribute('placeholder') || ''));
+  const ta = wanted ? areas.find((area) => String(area.getAttribute('placeholder') || '') === wantedPlaceholder) || null : null;
+  const send = ta && ta.closest ? ta.closest('.mp-composer') : null;
+  const btn = send ? send.querySelector('button.mp-send') : null;
+  result.read = {
+    lines, text: String(only.innerText || '').slice(0, 8000), statusLine: setline ? read(setline) : null, more: more ? read(more) : null,
+    composerPlaceholders: placeholders, hasTaskManage: Boolean(only.querySelector('.mp4-task-manage')), hasTaskGroups: Boolean(only.querySelector('.mp4-tgroups')),
+    composer: { found: Boolean(ta), placeholders, value: ta ? String(ta.value || '') : null, button: Boolean(btn), disabled: btn ? Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true') : null },
+  };
+  return result;
+}
+
+// An activation event is evidence only if Chrome marked it trusted, it really targeted the located button (or a child),
+// and the button still covered those viewport coordinates when the event was delivered. A layout shift is not a hit.
+export function clickLandedOnExpectedTarget(report, expectedRect) {
+  if (!report || report.isTrusted !== true || report.type !== 'click' || report.eventHit !== true || report.withinRect !== true) return false;
+  if (!Array.isArray(expectedRect) || !Array.isArray(report.targetRect) || report.targetRect.length !== 4) return false;
+  return report.targetRect[2] > 0 && report.targetRect[3] > 0 && report.clientX >= report.targetRect[0] && report.clientX <= report.targetRect[0] + report.targetRect[2] && report.clientY >= report.targetRect[1] && report.clientY <= report.targetRect[1] + report.targetRect[3];
+}
+
+async function inspectPanes(page, options) {
+  return callPage(page, inspectExternalPanes, options);
+}
+
+let lastReadDetailDiagnostic = null;
+
 async function waitUntil(check, timeoutMs, description, intervalMs = 150) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
+  lastReadDetailDiagnostic = null;
   while (Date.now() < deadline) {
     try { last = await check(); if (last) return last; } catch (error) { last = String(error && error.message ? error.message : error); }
     await sleep(intervalMs);
   }
-  throw new Error('timed out after ' + timeoutMs + ' ms waiting for ' + description + ' (last: ' + JSON.stringify(last) + ')');
+  const dom = lastReadDetailDiagnostic ? '; last task pane DOM/read/errors: ' + JSON.stringify(lastReadDetailDiagnostic) : '';
+  throw new Error('timed out after ' + timeoutMs + ' ms waiting for ' + description + ' (last: ' + JSON.stringify(last) + dom + ')');
 }
 
 async function serverSnapshot(auth, projectId) {
@@ -70,12 +187,10 @@ async function serverSnapshot(auth, projectId) {
 
 async function waitPane(page, selector, timeoutMs, description) {
   return waitUntil(async () => {
-    const ok = await callPage(page, (sel) => {
-      const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
-      const pane = Array.from(document.querySelectorAll('.mp4-tabpane')).find(vis);
-      return Boolean(pane && pane.querySelector(sel));
-    }, selector);
-    return ok ? selector : null;
+    const snap = await inspectPanes(page, { selector });
+    if (snap.ambiguous) throw new Error(snap.error);
+    if (snap.hasSelector) return selector;
+    throw new Error(snap.error + '; wanted selector ' + selector + '; page DOM diagnostic ' + JSON.stringify({ activeCount: snap.activeCount, details: snap.details }));
   }, timeoutMs, description);
 }
 
@@ -215,10 +330,62 @@ async function createTaskUi(page, actions, title, brief, workerName) {
   }, 20000, 'task created in UI: ' + title);
 }
 
-async function openTaskDetail(page, taskId) {
-  await page.click('.mp4-trow[data-task-id="' + taskId + '"] button.mp4-row');
-  await waitPane(page, '.mp4-task-manage', 20000, '任务详情');
-  await sleep(700);
+let clickProbeSequence = 0;
+async function openTaskDetail(page, taskId, expectedLabel) {
+  if (!expectedLabel) throw new Error('openTaskDetail needs the expected runner label: ' + taskId);
+  openedTaskExpectedLabel = expectedLabel;
+  const deadline = Date.now() + 20000;
+  let clicks = 0;
+  let last = 'no click attempted';
+  const readProbe = async (token) => callPage(page, (wanted) => {
+    const probe = window.__miraVerifyTaskClick;
+    if (!probe || probe.token !== wanted) return { records: [] };
+    if (typeof probe.remove === 'function') probe.remove();
+    delete window.__miraVerifyTaskClick;
+    return { records: probe.records.slice() };
+  }, token);
+  while (Date.now() < deadline) {
+    const token = 'external-task-click-' + (++clickProbeSequence);
+    const before = await inspectPanes(page, { locateTaskId: taskId, probeToken: token });
+    const locator = before.locator;
+    if (!before.paneActive || !locator || !locator.found || !locator.hitOk) {
+      last = 'locator not ready: ' + JSON.stringify({ error: before.error || null, locator: locator || null, activeCount: before.activeCount, ambiguous: before.ambiguous, details: before.details });
+      if (clicks >= 8) break;
+      await sleep(150);
+      continue;
+    }
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: locator.x, y: locator.y });
+    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: locator.x, y: locator.y, button: 'left', buttons: 1, clickCount: 1 });
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: locator.x, y: locator.y, button: 'left', buttons: 0, clickCount: 1 });
+    clicks += 1;
+    await sleep(60);
+    const report = (await readProbe(token)).records[0] || null;
+    if (!clickLandedOnExpectedTarget(report, locator.buttonRect)) {
+      last = 'click was not delivered to the located button: ' + JSON.stringify({ locator, report });
+      if (clicks >= 8) break;
+      await sleep(120);
+      continue;
+    }
+    const activeUntil = Math.min(deadline, Date.now() + 1500);
+    let current = null;
+    while (Date.now() < activeUntil) {
+      current = await inspectPanes(page, { expectedLabel });
+      if (current.activeCount === 1 && current.paneActive && current.read && current.read.hasTaskManage) break;
+      await sleep(100);
+    }
+    if (!current || current.activeCount !== 1 || !current.paneActive || !current.read || !current.read.hasTaskManage) {
+      last = 'verified click did not activate the unique task detail for ' + expectedLabel + ': ' + JSON.stringify({ error: current && current.error, activeCount: current && current.activeCount, details: current && current.details });
+      if (clicks >= 8) break;
+      await sleep(120);
+      continue;
+    }
+    await sleep(700);
+    const confirmed = await inspectPanes(page, { expectedLabel });
+    if (confirmed.activeCount === 1 && confirmed.paneActive && confirmed.read && confirmed.read.hasTaskManage) return confirmed.read;
+    last = 'task detail did not stay active/unique after opening: ' + JSON.stringify({ error: confirmed.error, activeCount: confirmed.activeCount, details: confirmed.details });
+    if (clicks >= 8) break;
+  }
+  throw new Error('could not activate task detail ' + taskId + ' for ' + expectedLabel + ' after ' + clicks + ' real click attempt(s): ' + last);
 }
 
 function prepareRepo(runDir) {
@@ -265,44 +432,39 @@ class Evidence {
   }
 }
 
-// Expand the task timeline (button.mp4-tline-more) and read all visible rows of the open task pane.
+let openedTaskExpectedLabel = null;
+
+function detailDiagnostic(snapshot, expectedLabel, page) {
+  const read = snapshot.read || null;
+  return {
+    expectedLabel, total: snapshot.total, activeCount: snapshot.activeCount, ambiguous: snapshot.ambiguous,
+    identityMatch: snapshot.identityMatch, paneActive: snapshot.paneActive, error: snapshot.error || null, details: snapshot.details,
+    read: read ? { ...read, text: read.text.slice(-2500) } : null,
+    pageErrors: (page.errors || []).slice(-5),
+  };
+}
+
+// Expand the timeline and read only the one active pane owned by the opened runner. A stale pane, or any ambiguity,
+// yields no rows at all; the real DOM snapshot is kept for the waitUntil timeout instead of reporting last:null.
 async function readDetail(page) {
+  const expectedLabel = openedTaskExpectedLabel;
+  if (!expectedLabel) throw new Error('readDetail needs an opened task runner');
   for (let i = 0; i < 10; i += 1) {
-    const clicked = await callPage(page, () => {
-      const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
-      const pane = Array.from(document.querySelectorAll('.mp4-tabpane')).find(vis);
-      if (!pane) return false;
-      const btn = pane.querySelector('button.mp4-tline-more');
-      if (!btn) return false;
-      btn.click();
-      return true;
-    });
-    if (!clicked) break;
+    const snapshot = await inspectPanes(page, { expectedLabel, expandTimeline: true });
+    lastReadDetailDiagnostic = detailDiagnostic(snapshot, expectedLabel, page);
+    if (!snapshot.clickedMore) break;
     await sleep(300);
   }
   await sleep(200);
-  return callPage(page, () => {
-    const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
-    const pane = Array.from(document.querySelectorAll('.mp4-tabpane')).find(vis);
-    if (!pane) return { lines: [], text: '', statusLine: null, more: null, composerPlaceholders: [] };
-    const lines = Array.from(pane.querySelectorAll('ol.mp4-tline li')).map((li) => String(li.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
-    const more = pane.querySelector('button.mp4-tline-more');
-    const setline = pane.querySelector('.mp4-setline-plain');
-    const composerPlaceholders = Array.from(pane.querySelectorAll('.mp-composer textarea')).map((a) => String(a.getAttribute('placeholder') || ''));
-    return { lines, text: String(pane.innerText || '').slice(0, 8000), statusLine: setline ? String(setline.innerText || '').replace(/\s+/g, ' ').trim() : null, more: more ? String(more.innerText || '').trim() : null, composerPlaceholders };
-  });
+  const snapshot = await inspectPanes(page, { expectedLabel });
+  lastReadDetailDiagnostic = detailDiagnostic(snapshot, expectedLabel, page);
+  return snapshot.paneActive && snapshot.read ? snapshot.read : { lines: [], text: '', statusLine: null, more: null, composerPlaceholders: [], composer: { found: false } };
 }
 
 async function composerState(page, label) {
-  return callPage(page, (label) => {
-    const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
-    const pane = Array.from(document.querySelectorAll('.mp4-tabpane')).find(vis);
-    if (!pane) return { found: false };
-    const areas = Array.from(pane.querySelectorAll('.mp-composer textarea')).filter(vis);
-    const ta = areas.find((a) => String(a.getAttribute('placeholder') || '') === '给 ' + label + ' 留言') || null;
-    const btn = ta ? ta.closest('.mp-composer').querySelector('button.mp-send') : null;
-    return { found: Boolean(ta), placeholders: areas.map((a) => a.getAttribute('placeholder')), value: ta ? String(ta.value || '') : null, button: Boolean(btn), disabled: btn ? Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true') : null };
-  }, label);
+  const snapshot = await inspectPanes(page, { expectedLabel: label });
+  if (!snapshot.paneActive || !snapshot.read) throw new Error('task composer for ' + label + ' is not uniquely active: ' + JSON.stringify({ error: snapshot.error || null, activeCount: snapshot.activeCount, details: snapshot.details }));
+  return snapshot.read.composer;
 }
 
 // An owner-made task is a record until someone hands it to its executor. The real project chat does that:
@@ -493,7 +655,7 @@ export async function runExternalRunners(page, options) {
     ev.check('claude.signedOutTimelineEvent', Boolean(ev1) && ev1.text.includes('这台机器上的 Claude Code 没登录或登录已过期') && ev1.text.includes('换回 DSH') && !ev1.text.includes('可以在「执行」里换回'), ev1 && ev1.text, 'Claude Code 这一轮没跑起来：<sign-in error>');
     ev.check('claude.signedOutNoAssistantMessage', !(s1.card.timeline || []).some((r) => r.kind === 'message' && r.author && r.author.kind === 'assistant'), (s1.card.timeline || []).filter((r) => r.kind === 'message').map((r) => ({ author: r.author && r.author.kind, text: String(r.text || '').slice(0, 60) })), []);
     checkCwd('claude.firstCall', r1, s1.snap, s1.card);
-    await openTaskDetail(page, TA);
+    await openTaskDetail(page, TA, EXT.claude.label);
     const ui1 = await waitUntil(async () => { const d = await readDetail(page); return d.text.includes('唤醒失败：') ? d : null; }, 15000, 'signed-out notice in task UI');
     ev.check('claude.signedOutNoticeVisibleInTaskUi', ui1.text.includes('唤醒失败：这台机器上的 Claude Code 没登录或登录已过期') && ui1.text.includes('换回 DSH'), (ui1.text.match(/唤醒失败：[^\n]*/) || [null])[0], '唤醒失败：这台机器上的 Claude Code 没登录或登录已过期…');
     ev.check('claude.signedOutEventRowVisibleInTaskUi', ui1.lines.some((l) => l.includes('Claude Code 这一轮没跑起来：这台机器上的 Claude Code 没登录或登录已过期') && l.includes('换回 DSH')), ui1.lines, 'error event row from turn.failed');
@@ -603,7 +765,7 @@ export async function runExternalRunners(page, options) {
     await page.goto(restart1.launchUrl, { timeoutMs: 60000 });
     await sleep(500);
     await enterProjectTasks(page, actions, EXT.projectName);
-    await openTaskDetail(page, TA);
+    await openTaskDetail(page, TA, EXT.claude.label);
     const uiR1 = await waitUntil(async () => { const d = await readDetail(page); return d.lines.some((l) => l.includes(EXT.claude.name + '：' + TX.claudeReply2)) ? d : null; }, 20000, 'claude history visible after restart');
     ev.check('restart1.claudeHistoryPersisted', uiR1.lines.some((l) => l.includes(EXT.claude.name + '：' + TX.claudeReply2)) && uiR1.lines.some((l) => l.includes(EXT.claude.name + '：' + TX.claudeHold)) && uiR1.lines.some((l) => l.includes('你：' + TX.m4)), uiR1.lines, 'both replies + queued message after restart');
     ev.check('restart1.claudeNoFailureNotice', !uiR1.text.includes('唤醒失败：'), (uiR1.text.match(/唤醒失败：[^\n]*/) || [null])[0], null);
@@ -651,7 +813,7 @@ export async function runExternalRunners(page, options) {
     ev.check('codex.firstRoundOutputProjectedWithoutReply', Boolean(eventRow(sx1.card, '执行输出：' + TX.codexFinal1)) && !(sx1.card.timeline || []).some((r) => r.kind === 'message' && r.author && r.author.kind === 'assistant'), { events: (sx1.card.timeline || []).filter((r) => r.kind === 'event').map((r) => r.text), assistant: (sx1.card.timeline || []).filter((r) => r.kind === 'message' && r.author && r.author.kind === 'assistant').length }, '执行输出：' + TX.codexFinal1 + ' and no assistant reply');
     ev.check('codex.firstRoundRecordsExternalSession', sx1.card.runtime.externalSessionId === 'stub-codex-thread-1' && Boolean(sx1.card.runtime.takeoverCommand) && sx1.card.runtime.provider === 'codex', sx1.card.runtime, { provider: 'codex', externalSessionId: 'stub-codex-thread-1', takeoverCommand: 'present' });
     checkCwd('codex.firstCall', x1, sx1.snap, sx1.card);
-    await openTaskDetail(page, TB);
+    await openTaskDetail(page, TB, EXT.codex.label);
     const uix1 = await waitUntil(async () => { const d = await readDetail(page); return d.lines.some((l) => l.includes('执行输出：' + TX.codexFinal1)) ? d : null; }, 20000, 'codex output rendered in task timeline');
     ev.check('codex.uiShowsFinalOutput', uix1.lines.some((l) => l.includes('执行输出：' + TX.codexFinal1)), uix1.lines, '执行输出：' + TX.codexFinal1);
     ev.check('codex.uiShowsFoldedToolStep', uix1.lines.some((l) => l.includes('执行了 1 步')), uix1.lines, '执行了 1 步');
@@ -716,14 +878,14 @@ export async function runExternalRunners(page, options) {
     await enterProjectTasks(page, actions, EXT.projectName);
     await sleep(3500);
     ev.check('restart2.noAgentReawakened', countOf('claude') === beforeFinal.claude && countOf('codex') === beforeFinal.codex, { before: beforeFinal, after: { claude: countOf('claude'), codex: countOf('codex') } }, beforeFinal);
-    await openTaskDetail(page, TB);
+    await openTaskDetail(page, TB, EXT.codex.label);
     const uiF1 = await waitUntil(async () => { const d = await readDetail(page); return d.lines.some((l) => l.includes(EXT.codex.name + '：' + TX.codexFinal2)) ? d : null; }, 20000, 'codex history visible after final restart');
     ev.check('restart2.codexReplyPersisted', uiF1.lines.some((l) => l.includes(EXT.codex.name + '：' + TX.codexFinal2)) && uiF1.lines.some((l) => l.includes('执行输出：' + TX.codexFinal1)) && uiF1.lines.some((l) => l.includes('你：' + TX.x2)), uiF1.lines, 'reply + first output + user message after restart');
     ev.check('restart2.codexNoFailureNotice', !uiF1.text.includes('唤醒失败：'), (uiF1.text.match(/唤醒失败：[^\n]*/) || [null])[0], null);
     ev.check('restart2.codexStillExternalTask', uiF1.text.includes('这个任务由 Codex 执行，没有 DSH 对话') && uiF1.text.includes('在终端接着做'), (uiF1.text.match(/这个任务由[^\n]*/) || [null])[0], 'external Codex task panel');
     await ev.shot(page, 'restart-codex-visible');
     await enterProjectTasks(page, actions, EXT.projectName);
-    await openTaskDetail(page, TA);
+    await openTaskDetail(page, TA, EXT.claude.label);
     const uiF2 = await waitUntil(async () => { const d = await readDetail(page); return d.lines.some((l) => l.includes(EXT.claude.name + '：' + TX.claudeAfterRestart)) ? d : null; }, 20000, 'claude history visible after final restart');
     ev.check('restart2.claudeReplyPersisted', uiF2.lines.some((l) => l.includes(EXT.claude.name + '：' + TX.claudeAfterRestart)) && uiF2.lines.some((l) => l.includes(EXT.claude.name + '：' + TX.claudeReply2)) && uiF2.lines.some((l) => l.includes(EXT.claude.name + '：' + TX.claudeReply1)), uiF2.lines, 'all Claude replies after restart');
     ev.check('restart2.claudeNoFailureNotice', !uiF2.text.includes('唤醒失败：'), (uiF2.text.match(/唤醒失败：[^\n]*/) || [null])[0], null);
