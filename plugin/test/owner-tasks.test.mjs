@@ -136,4 +136,6 @@ test("the live project UI offers the owner task creation, a full task editor, bo
 test("saving project settings follows the rebound project conversation so the open right-panel tabs keep showing the project", () => {
 	assert.ok(source.includes('await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members });'))
 	assert.ok(source.includes('if (shell.workspace) await openProject(project.id);'))
+	assert.ok(source.includes('else onClose();'), 'only the legacy path without a rebound conversation closes the old tab')
+	assert.doesNotMatch(source, /if \(shell\.workspace\) await openProject\(project\.id\);\s*onClose\(\);/, 'a stale onClose must not reveal tabs on the pre-save session again')
 })

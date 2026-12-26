@@ -8,6 +8,9 @@ import { planWithScript, requestContext, toolResultsOf } from './stub-script.mjs
 
 export const STUB_PROVIDER_ID = 'mira-stub';
 export const STUB_MODEL_ID = 'mira-stub-model';
+// Ticket #7: two more catalog models — an alternate without reasoning metadata, and a thinker offering low/medium/high effort.
+export const STUB_ALT_MODEL_ID = 'mira-stub-alt';
+export const STUB_THINK_MODEL_ID = 'mira-stub-think';
 export const STUB_REPLY = 'MIRA_STUB_OK';
 // Ticket #5: when the coordinator session offers the plugin tool below, the stub
 // scripts one real tool call and streams its final text back in several chunks.
@@ -65,6 +68,25 @@ export const STUB_CONNECTOR_CARD_CALL_ID = 'call_mira_stub_connector_card';
 export const STUB_CONNECTOR_SUMMARY_OK = 'MIRA_CONNECTOR_SUMMARY_OK';
 export const STUB_CONNECTOR_ASK_OK = 'MIRA_CONNECTOR_ASK_OK';
 export const STUB_CONNECTOR_RESTART_OK = 'MIRA_CONNECTOR_RESTART_OK';
+// Ticket #16: mock device observations/screenshots. The stub never invents synced data:
+// it answers from the real hub_search / hub_source results of the personal assistant.
+export const STUB_T16_DIRECT_TRIGGER = '翻一下刚才设备同步来的观察和截图记录。';
+export const STUB_T16_SEARCH_QUERY = 'MIRA_T16';
+export const STUB_T16_SHOT_QUESTION = 'MIRA_T16_SHOT_QUESTION 这张截图里的报销单要在什么时候交？';
+export const STUB_T16_REPLY_SENT = 'MIRA_T16_REPLY_SENT';
+export const STUB_T16_SHOT_REPLY_OK = 'MIRA_T16_SHOT_REPLY_OK';
+export const STUB_T16_DIRECT_REPLY_OK = 'MIRA_T16_DIRECT_REPLY_OK';
+export const STUB_T16_CALL = {
+  inbox: 'call_mira_stub_t16_inbox',
+  search: 'call_mira_stub_t16_search',
+  source: 'call_mira_stub_t16_source',
+  reply: 'call_mira_stub_t16_reply',
+  directSearch: 'call_mira_stub_t16_direct_search',
+  directSource: 'call_mira_stub_t16_direct_source',
+};
+// hub_inbox_read caps one page at 60 unread items and reports the remainder in an exact trailing footer.
+const T16_INBOX_PAGE_LIMIT = 60;
+const T16_INBOX_MAX_PAGES = 20;
 export const BACKGROUND_MARKERS = [
   ['autoMemory', '你在给一位用户的个人助理整理长期记忆'],
   ['autoMemoryTidy', '你在整理一位用户的个人助理的长期记忆'],
@@ -92,6 +114,7 @@ const DETERMINISTIC_MODEL = {
   created: CREATED,
   owned_by: 'mira-verify',
 };
+const CATALOG_MODELS = [DETERMINISTIC_MODEL, { ...DETERMINISTIC_MODEL, id: STUB_ALT_MODEL_ID }, { ...DETERMINISTIC_MODEL, id: STUB_THINK_MODEL_ID }];
 
 function sendJson(res, status, body) {
   const text = JSON.stringify(body);
@@ -128,6 +151,67 @@ function messageText(message) {
   if (Array.isArray(content)) return content.map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '')).join('\n');
   if (typeof message?.text === 'string') return message.text;
   return '';
+}
+
+// Ticket #16 evidence: count image content parts (the native composer pastes the mock screenshot as an image).
+function imagePartCount(messages) {
+  let count = 0;
+  for (const message of messages) {
+    const content = message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      const type = typeof part?.type === 'string' ? part.type : '';
+      if (type.startsWith('image') || part?.image_url) count += 1;
+    }
+  }
+  return count;
+}
+
+// Tool results reach the model as strings; hub tools JSON.stringify their payload, and DSH may wrap them again.
+function parseT16ToolResult(raw) {
+  if (typeof raw !== 'string') return raw ?? null;
+  const candidates = [raw];
+  const start = raw.indexOf('{'), end = raw.lastIndexOf('}');
+  if (start >= 0 && end > start) candidates.push(raw.slice(start, end + 1));
+  for (const candidate of candidates) { try { return JSON.parse(candidate); } catch {} }
+  return null;
+}
+
+function t16SearchItems(raw) {
+  const parsed = parseT16ToolResult(raw);
+  return parsed && Array.isArray(parsed.items) ? parsed.items : [];
+}
+
+// The real hub renders a screenshot question as a personal_message item immediately followed by an XML-escaped
+// system-reminder with the same message id (hub.renderHubItem -> protocol.escapeText). Recognize only that pairing:
+// the screenshot tags and the unique mock OCR marker must both be inside that reminder, never just somewhere in the inbox.
+export function t16ScreenshotInboxMessage(inboxText) {
+  if (typeof inboxText !== 'string') return null;
+  for (const item of inboxText.matchAll(/<item\b[^>]*\bkind="personal_message"[^>]*>[\s\S]*?<\/item>/g)) {
+    const open = /^<item\b([^>]*)>/.exec(item[0]);
+    const messageId = open ? /\bid="([^"]+)"/.exec(open[1])?.[1] : undefined;
+    if (!messageId) continue;
+    const reminder = /^\s*<system-reminder\b([^>]*)>([\s\S]*?)<\/system-reminder>/.exec(inboxText.slice(item.index + item[0].length));
+    if (!reminder || /\bfor="([^"]+)"/.exec(reminder[1])?.[1] !== messageId) continue;
+    const screenshotText = /&lt;screenshot-text&gt;([\s\S]*?)&lt;\/screenshot-text&gt;/.exec(reminder[2]);
+    if (screenshotText && screenshotText[1].includes('MIRA_T16_SHOT_OCR')) return messageId;
+  }
+  return null;
+}
+// Only the exact final lines emitted by hub-tools.js authorize continuing the probe or ending it.
+function t16InboxFooter(inboxText) {
+  if (typeof inboxText !== 'string') return null;
+  const last = inboxText.split('\n').at(-1);
+  if (last === '未读已全部读完。' || last === '收件箱没有未读条目。') return { more: false, rest: 0 };
+  const more = /^还有 ([1-9]\d*) 条未读，再调用一次。$/.exec(last);
+  return more ? { more: true, rest: Number(more[1]) } : null;
+}
+
+// Prefer the screenshot record and synced observations over ordinary chat messages that happen to contain the marker.
+function t16Headlines(items) {
+  const rank = (item) => item?.kind === 'shot.matched' ? 3 : String(item?.kind ?? '').startsWith('observation.') ? 2 : 1;
+  const chosen = [...items].map((item, index) => ({ item, index })).sort((a, b) => rank(b.item) - rank(a.item) || a.index - b.index).map((entry) => entry.item);
+  return chosen.slice(0, 3).map((item) => `${item?.title ?? ''}：${String(item?.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 80)}`);
 }
 
 // Which background worker (if any) is asking. Only the system prompt carries these markers.
@@ -217,7 +301,32 @@ const scenarioMatches = (control, worker) => {
   return worker === control.worker || worker.startsWith(control.worker) ? control.mode : null;
 };
 
-export function planFor(body, script) {
+/**
+ * Ticket #16 opt-in wake arming. The server owns the flag; planFor stays pure.
+ * t16WakeArmed is set only after the real screenshot-routing side call was handled,
+ * and is consumed by that pending personal wake (single pending screenshot flow).
+ */
+export function nextT16WakeState(armed, plan) {
+  const before = armed === true;
+  const prompt = plan?.prompt ?? {};
+  if (prompt.t16 === 'shot-match') {
+    return before
+      ? { armed: true, changed: false, reason: 'shot-routing-refreshed' }
+      : { armed: true, changed: true, reason: 'shot-routing-armed' };
+  }
+  if (!before) return { armed: false, changed: false, reason: 'unarmed' };
+  if (prompt.t16WakeOutcome === 'no-screenshot-reminder') return { armed: false, changed: true, reason: 'wake-without-screenshot-marker' };
+  if (prompt.t16 === 'wake-inbox-probe') return { armed: true, changed: false, reason: 'pending-inbox-probe' };
+  if (prompt.t16 === 'shot-conversation') {
+    return plan?.mode === 'mira_final'
+      ? { armed: false, changed: true, reason: 'shot-reply-complete' }
+      : { armed: true, changed: false, reason: 'confirmed-reminder-flow' };
+  }
+  if (plan?.mode === 'background_json') return { armed: true, changed: false, reason: 'background-preserved' };
+  return { armed: true, changed: false, reason: 'pending-preserved' };
+}
+
+export function planFor(body, script, options = {}) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const tools = Array.isArray(body.tools) ? body.tools.map((tool) => tool?.function?.name ?? tool?.name).filter((name) => typeof name === 'string') : [];
   const lastRole = messages.length > 0 ? messages[messages.length - 1]?.role ?? null : null;
@@ -294,6 +403,105 @@ export function planFor(body, script) {
     lastUserTail: lastUser.slice(-300),
     personalAssistant, executorRole, aboutMemorySeen, memoryInUserMessage, lookNameSeen, trigger,
   };
+  // Ticket #16: screenshot routing side call (shots.ask) picks the personal assistant deterministically.
+  if (joined.includes('你帮他把一张截图送到对的对话里')) {
+    const text = JSON.stringify({ pick: 'a', others: [], why: 'MIRA_T16_MOCK 截图问题归个人助理回答' });
+    return { mode: 'mira_final', tools, lastRole, toolResults, prompt: { ...prompt, t16: 'shot-match' }, chunkDelayMs: 5, text, chunks: [text] };
+  }
+  // Ticket #16: screenshot question wake. Only the still-open turn's newest wake counts: DSH replays
+  // completed turns, so an older wake must never script a later typed or unrelated turn. A conversation
+  // wake is only a candidate until the real inbox shows the unique mock screenshot reminder beside it.
+  let wakeIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message?.role === 'assistant' && !(Array.isArray(message.tool_calls) && message.tool_calls.length > 0)) break;
+    if (message?.role !== 'user') continue;
+    const text = textOf(message);
+    if (!text.includes('<mira-wake')) continue;
+    if (text.includes('reason="conversation"')) wakeIndex = index;
+    break;
+  }
+  // Ticket #16: only a real routed screenshot request opts this pending wake into probing.
+  // Single-pending-flow assumption: the first open conversation wake while armed is that pending
+  // screenshot flow; its inbox must prove the screenshot reminder, otherwise it falls through and
+  // the reducer disarms. Generic wakes, typed screenshots, connectors and background stay ordinary.
+  if (options?.t16WakeArmed === true && personalAssistant && tools.includes('hub_inbox_read') && wakeIndex >= 0) {
+    const after = messages.slice(wakeIndex + 1);
+    const calls = [];
+    for (const message of after) {
+      if (message?.role !== 'assistant' || !Array.isArray(message.tool_calls)) continue;
+      for (const call of message.tool_calls) calls.push(call?.function?.name ?? call?.name ?? '');
+    }
+    const results = after.filter((message) => message?.role === 'tool').map(textOf);
+    const inboxIndexes = calls.map((name, index) => name === 'hub_inbox_read' ? index : -1).filter((index) => index >= 0);
+    const probeCall = (pageNumber) => ({
+      mode: 'mira_tool_call', tools, lastRole, toolResults,
+      prompt: { ...prompt, t16: 'wake-inbox-probe', t16InboxPage: pageNumber }, chunkDelayMs: 5,
+      // Each page is a new real tool call with its own id; earlier real results stay in messages.
+      toolCallId: pageNumber === 1 ? STUB_T16_CALL.inbox : `${STUB_T16_CALL.inbox}_page_${pageNumber}`,
+      tool: { name: 'hub_inbox_read', arguments: JSON.stringify({ limit: T16_INBOX_PAGE_LIMIT }) },
+    });
+    if (inboxIndexes.length === 0) return probeCall(1);
+    // Paging only follows the real hub_inbox_read results in this open turn. The first page may hold
+    // older unread mail; the screenshot reminder can only come from the latest real rendered page.
+    let messageId = null;
+    let awaitingMore = false;
+    let halted = false;
+    for (const index of inboxIndexes) {
+      const inboxRaw = results[index];
+      const inbox = parseT16ToolResult(inboxRaw);
+      const inboxText = typeof inbox === 'string' ? inbox : String(inboxRaw ?? '');
+      const footer = t16InboxFooter(inboxText);
+      if (footer === null) { halted = true; break; }
+      const found = t16ScreenshotInboxMessage(inboxText);
+      if (found !== null) { messageId = found; break; }
+      if (!footer.more) { halted = true; break; }
+      awaitingMore = true;
+    }
+    if (messageId === null && !halted && awaitingMore) {
+      if (inboxIndexes.length < T16_INBOX_MAX_PAGES) return probeCall(inboxIndexes.length + 1);
+    }
+    if (messageId !== null) {
+      const t16Prompt = { ...prompt, t16: 'shot-conversation', t16Calls: calls };
+      const toolCall = (id, name, args) => ({ mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, toolCallId: id, tool: { name, arguments: JSON.stringify(args) } });
+      const searchIndex = calls.indexOf('hub_search');
+      if (searchIndex < 0) return toolCall(STUB_T16_CALL.search, 'hub_search', { query: STUB_T16_SEARCH_QUERY, limit: 20 });
+      const items = t16SearchItems(results[searchIndex]);
+      const refs = [...new Set(items.map((item) => item?.ref).filter((ref) => typeof ref === 'string' && ref.startsWith('hub#')))].slice(0, 6);
+      const shotItem = items.find((item) => item?.kind === 'shot.matched' && typeof item?.ref === 'string');
+      if (shotItem && !calls.includes('hub_source')) return toolCall(STUB_T16_CALL.source, 'hub_source', { ref: shotItem.ref });
+      if (!calls.includes('hub_reply')) {
+        const parts = t16Headlines(items);
+        const text = parts.length > 0 ? `${STUB_T16_SHOT_REPLY_OK}：${parts.join('；')}` : `${STUB_T16_SHOT_REPLY_OK}_EMPTY`;
+        return toolCall(STUB_T16_CALL.reply, 'hub_reply', { text, reply_to: messageId, refs });
+      }
+      return { mode: 'mira_final', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, text: STUB_T16_REPLY_SENT, chunks: [STUB_T16_REPLY_SENT] };
+    }
+    prompt.t16WakeOutcome = 'no-screenshot-reminder';
+  }
+  // Ticket #16: owner types into Mira's own conversation (optionally with the pasted mock screenshot):
+  // search the personal history through hub_search, read one source through hub_source, then answer.
+  if (personalAssistant && tools.includes('hub_search') && typeof selectedUserText === 'string' && selectedUserText.includes(STUB_T16_DIRECT_TRIGGER)) {
+    const after = messages.slice(triggerIndex + 1);
+    const calls = [];
+    for (const message of after) {
+      if (message?.role !== 'assistant' || !Array.isArray(message.tool_calls)) continue;
+      for (const call of message.tool_calls) calls.push(call?.function?.name ?? call?.name ?? '');
+    }
+    const results = after.filter((message) => message?.role === 'tool').map(textOf);
+    const t16Prompt = { ...prompt, t16: 'personal-search', t16Calls: calls };
+    const toolCall = (id, name, args) => ({ mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, toolCallId: id, tool: { name, arguments: JSON.stringify(args) } });
+    const searchIndex = calls.indexOf('hub_search');
+    if (searchIndex < 0) return toolCall(STUB_T16_CALL.directSearch, 'hub_search', { query: STUB_T16_SEARCH_QUERY, limit: 20 });
+    const items = t16SearchItems(results[searchIndex]);
+    if (!calls.includes('hub_source') && items.length > 0) {
+      const sourceItem = items.find((item) => item?.kind === 'shot.matched' && typeof item?.ref === 'string') ?? items.find((item) => typeof item?.ref === 'string');
+      if (sourceItem) return toolCall(STUB_T16_CALL.directSource, 'hub_source', { ref: sourceItem.ref });
+    }
+    const parts = t16Headlines(items);
+    const reply = parts.length > 0 ? `${STUB_T16_DIRECT_REPLY_OK}：${parts.join('；')}` : `${STUB_T16_DIRECT_REPLY_OK}_EMPTY`;
+    return { mode: 'mira_final', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, text: reply, chunks: [reply] };
+  }
   // Ticket #6: host-authored rules for member arrivals, slow turns and pure text replies.
   const scripted = planWithScript(body, script);
   if (scripted) return scripted;
@@ -434,6 +642,7 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
   };
   let requestSeq = 0;
   let toolSeq = 0;
+  let t16WakeArmed = false;
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -443,7 +652,7 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
       }
       if (req.method === 'GET' && url.pathname === '/v1/models') {
         log({ event: 'models' });
-        return sendJson(res, 200, { object: 'list', data: [DETERMINISTIC_MODEL] });
+        return sendJson(res, 200, { object: 'list', data: CATALOG_MODELS });
       }
       if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
         const startedAt = Date.now();
@@ -452,7 +661,11 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
         const body = JSON.parse(raw);
         const model = typeof body.model === 'string' && body.model ? body.model : STUB_MODEL_ID;
         const usage = usageFor(raw);
-        const plan = planFor(body, readScript());
+        const plan = planFor(body, readScript(), { t16WakeArmed });
+        const t16WakeBefore = t16WakeArmed;
+        const t16WakeNext = nextT16WakeState(t16WakeBefore, plan);
+        t16WakeArmed = t16WakeNext.armed;
+        const t16Wake = { before: t16WakeBefore, after: t16WakeArmed, changed: t16WakeNext.changed, reason: t16WakeNext.reason };
         if (plan.scripted && plan.mode === 'tool_call') {
           plan.toolCallId = `call_mira_script_${++toolSeq}_${String(plan.tool.name).replace(/[^a-zA-Z0-9_]/g, '_')}`;
         }
@@ -470,10 +683,12 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
         const lastUserMessage = (Array.isArray(body.messages) ? body.messages : []).filter((message) => message?.role === 'user').at(-1);
         const lastUserText = typeof lastUserMessage?.content === 'string' ? lastUserMessage.content : JSON.stringify(lastUserMessage?.content ?? '');
         log({
-          event: 'chat.completions', requestId, startedAt, lastUser: lastUserText.slice(0, 8000), model, stream: body.stream === true, messages: Array.isArray(body.messages) ? body.messages.length : 0,
+          event: 'chat.completions', requestId, startedAt, provider: STUB_PROVIDER_ID, lastUser: lastUserText.slice(0, 8000), model, reasoningEffort: typeof body.reasoning_effort === 'string' && body.reasoning_effort ? body.reasoning_effort : null, stream: body.stream === true, messages: Array.isArray(body.messages) ? body.messages.length : 0,
           roles: (Array.isArray(body.messages) ? body.messages : []).map((message) => message?.role ?? null),
           tools: plan.tools, lastRole: plan.lastRole, decision, ruleId: plan.ruleId ?? null, toolCall: plan.tool ?? null, toolResults: plan.toolResults,
           prompt: plan.prompt,
+          t16Wake,
+          images: imagePartCount(Array.isArray(body.messages) ? body.messages : []),
           ...(plan.workerKey !== undefined ? { worker: plan.workerKey, scenario } : {}),
           ...(plan.chunks !== undefined || plan.textChunks !== undefined || plan.mode === 'final_text' ? { textChunks: plan.textChunks ?? plan.chunks ?? STUB_TOOL_REPLY_CHUNKS, chunkDelayMs: plan.chunkDelayMs ?? STUB_CHUNK_DELAY_MS } : {}),
           ...(plan.delayMs ? { delayMs: plan.delayMs } : {}),
@@ -506,6 +721,7 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
   return {
     port: actualPort,
     server,
+    get t16WakeArmed() { return t16WakeArmed; },
     close: () => new Promise((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); }),
   };
 }

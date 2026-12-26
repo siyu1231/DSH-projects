@@ -236,7 +236,7 @@ export function apply(ctx, config = {}) {
     hub.attention = new FeishuAttention({ hubStore, request: reason => hubActions.request(reason) })
     hub.feishuLive = new FeishuLive({ executable: config.feishuCliExecutable })
     ctx.effect(() => () => hub.feishuLive.stop(), 'mira-projects: feishu live')
-    hub.personal = new PersonalMira(hubStore, hubDriver, store, actions, { observations: hub.observations, connectors: hub.connectors, retention, gitlab })
+    hub.personal = new PersonalMira(hubStore, hubDriver, store, actions, { observations: hub.observations, connectors: hub.connectors, retention, gitlab, shots: hub.shots })
     ctx.effect(() => () => hub.personal.close(), 'mira-projects: personal search index')
     ctx.effect(() => () => retention.close(), 'mira-projects: source retention')
     ctx.effect(() => {

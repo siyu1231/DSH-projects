@@ -527,3 +527,32 @@ test('a DSH repeat-call guard after the third inbox_read keeps the GitLab MR sum
   assert.match(continued.prompt.toolResultSnippet, /gitlab_mr_change/);
   assert.match(continued.toolResults.at(-1).content, /状态变为 closed/);
 });
+
+
+// Merge 14e6f42 dropped this import while keeping its call in main(); the real lane then
+// crashed with ReferenceError before Docker started. Pin both halves of the contract.
+test('the verify entry imports hostRunDirectories from safety, which exports it', async () => {
+  const source = fs.readFileSync(path.join(SCRIPT_DIR, 'verify.mjs'), 'utf8');
+  const block = source.match(/import\s*\{([^}]*)\}\s*from\s*'\.\/lib\/safety\.mjs'/);
+  assert.ok(block, 'verify.mjs must import ./lib/safety.mjs');
+  const names = block[1].split(',').map((name) => name.trim()).filter(Boolean);
+  assert.ok(names.includes('hostRunDirectories'), 'verify.mjs safety import must include hostRunDirectories');
+  const safety = await import('./lib/safety.mjs');
+  assert.equal(typeof safety.hostRunDirectories, 'function');
+  for (const name of names) assert.ok(name in safety, 'safety.mjs must export imported name ' + name);
+});
+
+// Merge 14e6f42 also dropped the ticket-9 files flow import while keeping both calls in main();
+// the real lane then failed at files-attachments with ReferenceError after task-execution.
+test('the verify entry imports both files flow functions from files-scenario, which exports them', async () => {
+  const source = fs.readFileSync(path.join(SCRIPT_DIR, 'verify.mjs'), 'utf8');
+  const block = source.match(/import\s*\{([^}]*)\}\s*from\s*'\.\/lib\/files-scenario\.mjs'/);
+  assert.ok(block, 'verify.mjs must import ./lib/files-scenario.mjs');
+  const names = block[1].split(',').map((name) => name.trim()).filter(Boolean);
+  const files = await import('./lib/files-scenario.mjs');
+  for (const fn of ['runFilesBeforeRestart', 'runFilesAfterRestart']) {
+    assert.ok(names.includes(fn), 'verify.mjs files-scenario import must include ' + fn);
+    assert.equal(typeof files[fn], 'function', 'files-scenario.mjs must export ' + fn);
+  }
+  for (const name of names) assert.ok(name in files, 'files-scenario.mjs must export imported name ' + name);
+});

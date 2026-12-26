@@ -187,6 +187,49 @@ export async function openDevToolsSocket(webSocketUrl, {
   });
 }
 
+// A native <select> whose React onChange saves immediately disables/rolls back while the save
+// is in flight. Send one real arrow key only after the prior intermediate value is committed and
+// the control is enabled (observed identically on consecutive reads), never a blind key batch.
+// Disabling a focused select also blurs it; re-focus the re-enabled control before every arrow,
+// otherwise the next real key goes to <body> instead of the select.
+export async function selectNativeOption({ selector, wanted, options, pressKey, read, focus = async () => undefined, timeoutMs = 10000, intervalMs = 50, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+  const deadline = now() + timeoutMs;
+  const targetIndex = options.findIndex((o) => o.value === wanted);
+  if (targetIndex < 0) throw new Error(`select ${selector}: option not found: ${wanted}`);
+  let result = await read();
+  while (result && !result.missing && result.value !== wanted && now() < deadline) {
+    if (result.disabled) { await sleep(intervalMs); result = await read(); continue; }
+    const focused = await focus();
+    result = await read();
+    if (!result || result.missing) break;
+    if (result.disabled || focused?.focused === false) { await sleep(intervalMs); result = await read(); continue; }
+    const currentIndex = options.findIndex((o) => o.value === result.value);
+    if (currentIndex < 0) break;
+    const down = targetIndex > currentIndex;
+    const before = result.value;
+    await pressKey(down ? 'ArrowDown' : 'ArrowUp', down ? 40 : 38);
+    let lastObserved;
+    let reflected = false;
+    do {
+      await sleep(intervalMs);
+      result = await read();
+      if (!result || result.missing) break;
+      // Ignore the native value while busy, and do not trust its first enabled sighting: a
+      // controlled select can still roll back to its snapshot until a save is truly settled.
+      if (result.disabled || result.value === before) { lastObserved = undefined; continue; }
+      if (lastObserved === result.value) { reflected = true; break; }
+      lastObserved = result.value;
+    } while (now() < deadline);
+    if (!reflected) break;
+  }
+  while (result && !result.missing && result.value !== wanted && now() < deadline) {
+    await sleep(intervalMs);
+    result = await read();
+  }
+  if (!result || result.value !== wanted) throw new Error(`select ${selector} did not change to ${JSON.stringify(wanted)} (got ${JSON.stringify(result)})`);
+  return { value: result.value, label: result.label };
+}
+
 function createPage(browser, targetId, sessionId) {
   const errors = [];
   const consoleMessages = [];
@@ -311,25 +354,11 @@ function createPage(browser, targetId, sessionId) {
         await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: name, code: name, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
         await send('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code: name, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
       };
-      const targetValue = info.options[info.index].value;
-      // Step from the current option in the shorter direction. A single adjacent move matters for
-      // selects whose onChange saves immediately (the board): every intermediate change would save too.
-      const currentIndex = info.options.findIndex((o) => o.value === info.current);
-      if (info.current !== targetValue && currentIndex >= 0) {
-        const down = info.index > currentIndex;
-        for (let step = 0; step < Math.abs(info.index - currentIndex); step += 1) await key(down ? 'ArrowDown' : 'ArrowUp', down ? 40 : 38);
-      }
-      // Selects bound straight to server state (the board) briefly snap back to the old value while
-      // the save is in flight and the control is disabled, then take the new value from the snapshot.
-      const read = () => page.evaluate(`(() => { const sel = ${JSON.stringify(selector)}; const el = Array.from(document.querySelectorAll(sel)).find((e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; }); return el ? { value: el.value, label: String(el.options[el.selectedIndex]?.textContent || '').trim() } : { missing: true }; })()`);
-      let result = await read();
-      const deadline = Date.now() + 10000;
-      while (result.value !== targetValue && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 120));
-        result = await read();
-      }
-      if (result.value !== targetValue) throw new Error(`select ${selector} did not change to ${JSON.stringify(targetValue)} (got ${JSON.stringify(result)})`);
-      return { value: result.value, label: result.label };
+      // Selects bound straight to server state (board/task execution) briefly disable and snap back
+      // while saving each adjacent change. Wait for each key to be reflected before the next one.
+      const read = () => page.evaluate(`(() => { const sel = ${JSON.stringify(selector)}; const el = Array.from(document.querySelectorAll(sel)).find((e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; }); return el ? { value: el.value, label: String(el.options[el.selectedIndex]?.textContent || '').trim(), disabled: Boolean(el.disabled) } : { missing: true }; })()`);
+      const focus = () => page.evaluate(`(() => { const sel = ${JSON.stringify(selector)}; const el = Array.from(document.querySelectorAll(sel)).find((e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; }); if (!el) return { focused: false, missing: true }; if (el.disabled) return { focused: false, disabled: true }; el.focus(); return { focused: document.activeElement === el, disabled: Boolean(el.disabled) }; })()`);
+      return selectNativeOption({ selector, wanted: info.options[info.index].value, options: info.options, pressKey: key, read, focus });
     },
     async reload({ timeoutMs = 45000 } = {}) {
       const loaded = new Promise((resolve) => { const remove = browser._on('Page.loadEventFired', (_params, sid) => { if (sid !== sessionId) return; remove(); resolve(); }); });

@@ -304,6 +304,9 @@ test('the AI on a computer looks at the other computers and the projects only wh
   w.computers.setOpen({ computerId: mac.id, open: true }); w.computers.setLook({ computerId: win.id, look: false })
   assert.ok((await call('dsh_list', { place: '我的 Mac' })).bad)
   assert.equal(new Computers({ hubStore: w.hubStore }).get(win.id).look, false, 'the same after a restart')
+  // Windows keeps the tool server's working folder busy until it has fully exited; stop it before the temp folder cleanup hook runs.
+  child.stdin.end()
+  await new Promise(done => { if (child.exitCode !== null || child.signalCode !== null) return done(); child.once('close', done); child.kill('SIGKILL') })
 })
 
 /** A home folder with conversations with both agents in it. */
@@ -883,7 +886,8 @@ test('the assistant sets a computer up by sentence: taking away at once, giving 
   // Giving more: the person there is asked, with the task, the reason and the folder itself — no file window.
   answers.push(0)
   assert.match(await exec(w, key, 'computer_setup', { what: 'allow_folder', path: shown, why: '装 Elfy 要用' }), /他点了允许，已经配好：「Win」放行一个文件夹/)
-  assert.match(asked.at(-1), new RegExp(`^任务「装好 Elfy」要读这台电脑上的 ${shown}。允许吗？\n\n它说：装 Elfy 要用\n\n${shown}\n\n允许以后`))
+  const quoted = shown.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  assert.match(asked.at(-1), new RegExp(`^任务「装好 Elfy」要读这台电脑上的 ${quoted}。允许吗？\n\n它说：装 Elfy 要用\n\n${quoted}\n\n允许以后`))
   assert.deepEqual(w.computers.info(pc.id).folders, [{ id: 'f1', label: 'downloads', path: realpathSync(shown), write: false }])
   assert.equal(asked.some(x => /选文件夹的窗口/.test(x)), false)
   // Taking away: no question at all.
@@ -1090,15 +1094,17 @@ function fakeHome(t) {
 }
 
 test('what an agent may not read in the home folder: keys, programs\' own data, other people\'s work; not the tools, not what is allowed', t => {
-  const { home, base } = fakeHome(t), at = list => list.map(p => p.slice(home.length + 1)).sort(), folders = [{ path: join(home, 'work', 'a') }]
+  const { home, base } = fakeHome(t), slash = p => p.replaceAll('\\', '/'), at = list => list.map(p => slash(p.slice(home.length + 1))).sort(), folders = [{ path: join(home, 'work', 'a') }]
   const some = offLimits({ value: { folders } }, base, home)
   assert.deepEqual(at(some.off).filter(p => !p.startsWith('.cargo') && !p.startsWith('.m2') && !p.startsWith('.gradle') && !p.startsWith('.cache') && !p.includes('keyrings')), ['.api_key', '.config', '.local/state', '.ssh', 'DSH-projects/two', 'Documents', 'Library', 'work/b'])
   assert.ok(at(some.tools).includes('.config/git') && at(some.tools).includes('Library/Caches/pip') && !at(some.tools).includes('.local'))
-  assert.equal(some.off.some(p => base === p || base.startsWith(p + '/')), false, 'nothing on the way to the folder')
+  assert.equal(some.off.some(p => slash(base) === slash(p) || slash(base).startsWith(slash(p) + '/')), false, 'nothing on the way to the folder')
   const whole = offLimits({ value: { folders: [{ path: home, whole: true }] } }, base, home)
   assert.equal(at(whole.off).includes('Documents'), false)
   for (const p of ['.ssh', '.api_key', '.config', 'Library', '.local/state']) assert.ok(at(whole.off).includes(p), p)
-  assert.match(codexProfile({ value: { folders: [] } }, base, home), /^permissions\.dsh\.filesystem=\{":root"="read",":workspace_roots"=\{"\."="write"\}.*\/\.ssh"="deny".*\/\.config\/git"="read"/)
+  // TOML escapes Windows backslashes in the profile; compare its path separators uniformly.
+  const profile = codexProfile({ value: { folders: [] } }, base, home).replace(/\\+/g, '/').replace(/\/+/g, '/')
+  assert.match(profile, /^permissions\.dsh\.filesystem=\{":root"="read",":workspace_roots"=\{"\."="write"\}.*\/\.ssh"="deny".*\/\.config\/git"="read"/)
 })
 
 test('a command held to the folder reads the system, the tools, the folder and what is allowed, and nothing else of the home folder', { skip: !MAC }, async t => {
@@ -1201,12 +1207,18 @@ test('what is started on a computer is held to the folder unless the person ther
   assert.equal(claude[claude.indexOf('--permission-mode') + 1], 'acceptEdits')
   assert.equal(claude[claude.indexOf('--setting-sources') + 1], '')
   assert.deepEqual(JSON.parse(claude[claude.indexOf('--settings') + 1]).sandbox.allowUnsandboxedCommands, false)
-  assert.equal(statSync(join(home, 'run', 'r', 'mcp.json')).mode & 0o077, 0)
+  if (process.platform !== 'win32') assert.equal(statSync(join(home, 'run', 'r', 'mcp.json')).mode & 0o077, 0)
   // With what is off limits in the home folder: Codex by its own permission profile (it takes one or the other), Claude Code by its rules.
   const held = make('codex', { profile: 'permissions.dsh.filesystem={}' })
   assert.ok(held.includes('default_permissions="dsh"') && !held.some(a => a.startsWith('sandbox_mode')))
-  const rules = JSON.parse(make('claude', { off: ['/h/.ssh'], home: '/h' })[claude.indexOf('--settings') + 1])
-  assert.deepEqual([rules.sandbox.filesystem.denyRead, rules.permissions.deny], [['/h/.ssh'], ['Read(~/.ssh)', 'Read(~/.ssh/**)']])
+  const limited = make('claude', { off: ['/h/.ssh'], home: '/h' }), rules = JSON.parse(limited[limited.indexOf('--settings') + 1])
+  if (process.platform === 'win32') {
+    // Claude Code's filesystem sandbox settings are POSIX-only here; on Windows its shell tools are refused and home rules still deny reads.
+    assert.equal(rules.sandbox.filesystem, undefined)
+    assert.deepEqual(rules.permissions.deny, ['Read(~/.ssh)', 'Read(~/.ssh/**)'])
+    const at = limited.indexOf('--disallowedTools', limited.indexOf('--disallowedTools') + 1)
+    assert.deepEqual(limited.slice(at, at + 3), ['--disallowedTools', 'Bash', 'PowerShell'])
+  } else assert.deepEqual([rules.sandbox.filesystem.denyRead, rules.permissions.deny], [['/h/.ssh'], ['Read(~/.ssh)', 'Read(~/.ssh/**)']])
   settings.save({ level: 'full' })
   assert.ok(make('codex').includes('--dangerously-bypass-approvals-and-sandbox'))
   assert.equal(make('claude')[make('claude').indexOf('--permission-mode') + 1], 'bypassPermissions')
@@ -1262,7 +1274,7 @@ test('paths on Windows: drives, shares, reserved names and streams are refused, 
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'dshc-w-')))
   for (const path of ['C:\\x', 'c:x', '\\\\server\\share', 'CON', 'a/nul.txt', 'a.txt:stream', 'a./b', 'x ', 'a|b']) if (path !== 'x ') assert.throws(() => within(base, path, { windows: true }), /相对|Windows/, path)
   assert.equal(inside('/A/b', '/a/B/c', { windows: true }), true)
-  assert.equal(inside('/A/b', '/a/B/c', { windows: false }), false)
+  if (process.platform !== 'win32') assert.equal(inside('/A/b', '/a/B/c', { windows: false }), false)
   assert.equal(inside('/a/b', '/a/bc'), false)
   assert.equal(folderNameOf('报告: 第1版?. ', 'p_1'), '报告- 第1版-')
   assert.equal(folderNameOf('CON', 'p_1'), 'p_1'); assert.equal(folderNameOf('..', 'p_1'), 'p_1')

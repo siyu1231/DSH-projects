@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { openDevToolsSocket } from './lib/browser-driver.mjs';
+import { openDevToolsSocket, selectNativeOption } from './lib/browser-driver.mjs';
 
 const TRACKED = new Set(['open', 'error', 'close']);
 
@@ -90,4 +90,99 @@ test('a socket that never opens times out with cleanup and no further retries', 
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(FakeSocket.created.length, 1);
   FakeSocket.created[0].dispatchEvent(new Event('error'));
+});
+
+const EFFORT_OPTIONS = [
+  { value: '', label: '默认' }, { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' },
+]
+const optionLabel = (value) => EFFORT_OPTIONS.find((o) => o.value === value).label
+const arrowStep = (value, name) => {
+  const index = EFFORT_OPTIONS.findIndex((o) => o.value === value);
+  return EFFORT_OPTIONS[index + (name === 'ArrowDown' ? 1 : -1)].value;
+}
+
+// Deterministic page model: the first key starts an async save while the select is busy;
+// arrows delivered while disabled are dropped, as with the real controlled TaskRunner select.
+test('controlled select sends the next arrow only after the preceding async save commits and re-enables', async () => {
+  let time = 0, saveDue = Infinity, pending = null;
+  let state = { value: '', disabled: false };
+  const presses = [], reads = [], dropped = [];
+  const sleep = async (ms) => {
+    time += ms;
+    if (pending !== null && time >= saveDue) { state = { value: pending, disabled: false }; pending = null; }
+  };
+  const read = async () => {
+    reads.push({ at: time, value: state.value, disabled: state.disabled });
+    return { ...state, label: optionLabel(state.value) };
+  };
+  const pressKey = async (name) => {
+    presses.push({ name, at: time, value: state.value });
+    if (state.disabled || pending !== null) { dropped.push(name); return; }
+    pending = arrowStep(state.value, name); saveDue = time + 180; state = { value: state.value, disabled: true };
+  };
+  const result = await selectNativeOption({ selector: 'effort', wanted: 'medium', options: EFFORT_OPTIONS, pressKey, read, timeoutMs: 5000, intervalMs: 50, now: () => time, sleep });
+  assert.deepEqual(result, { value: 'medium', label: 'Medium' });
+  assert.deepEqual(presses, [{ name: 'ArrowDown', at: 0, value: '' }, { name: 'ArrowDown', at: 250, value: 'low' }]);
+  assert.deepEqual(dropped, []);
+  assert.ok(reads.some((entry) => entry.disabled && entry.value === ''), 'the save was still busy at the previous value before it settled');
+});
+
+// Some controlled selects expose a brief enabled native value that rolls back while the
+// in-flight snapshot is still authoritative. One sighting is not permission to send the
+// next key; the intermediate low must be observed settled before requesting medium.
+test('controlled select does not send the next arrow on a transient enabled value before commit', async () => {
+  let time = 0, committed = '', pending = null, previous = '', start = 0, phase = 'idle', savedAt = null;
+  const presses = [];
+  const sleep = async (ms) => {
+    time += ms;
+    if (phase === 'optimistic' && time > start + 50) phase = 'rolled-back';
+    if (phase === 'rolled-back' && time >= start + 220) { committed = pending; if (savedAt === null) savedAt = time; pending = null; phase = 'idle'; }
+  };
+  const read = async () => {
+    if (phase === 'optimistic') return { value: pending, disabled: false, label: optionLabel(pending) };
+    if (phase === 'rolled-back') return { value: previous, disabled: true, label: optionLabel(previous) };
+    return { value: committed, disabled: false, label: optionLabel(committed) };
+  };
+  const pressKey = async (name) => {
+    presses.push({ name, at: time, committed });
+    if (phase !== 'idle') return;
+    previous = committed; pending = arrowStep(committed, name); start = time; phase = 'optimistic';
+  };
+  const result = await selectNativeOption({ selector: 'effort', wanted: 'medium', options: EFFORT_OPTIONS, pressKey, read, timeoutMs: 5000, intervalMs: 50, now: () => time, sleep });
+  assert.deepEqual(result, { value: 'medium', label: 'Medium' });
+  assert.deepEqual(presses.map((p) => p.name), ['ArrowDown', 'ArrowDown']);
+  assert.equal(presses[1].committed, 'low');
+  assert.ok(presses[1].at >= savedAt, `second key at ${presses[1].at} ms was sent before the first save committed at ${savedAt} ms`);
+});
+
+// Real TaskRunner save sets busy/disabled on the focused select; Chrome then blurs it. The
+// re-enabled select shows the committed intermediate value, but a raw ArrowDown without
+// focusing it again is dispatched to <body>. Every step must re-focus the actual control.
+test('controlled select refocuses after a disabling save before sending the next real key', async () => {
+  let time = 0, value = '', disabled = false, focused = true, pending = null, saveDue = Infinity;
+  const presses = [], dropped = [];
+  let focusCalls = 0;
+  const sleep = async (ms) => {
+    time += ms;
+    if (pending !== null && time >= saveDue) { value = pending; pending = null; disabled = false; }
+  };
+  const read = async () => ({ value, label: optionLabel(value), disabled });
+  const focus = async () => {
+    focusCalls += 1;
+    if (disabled) return { focused: false, disabled: true };
+    focused = true;
+    return { focused: true, disabled: false };
+  };
+  const pressKey = async (name) => {
+    presses.push({ name, at: time, value, focused });
+    if (!focused || disabled || pending !== null) { dropped.push(name); return; }
+    focused = false; // disabling the focused select blurs it; re-enabling does not restore focus
+    pending = arrowStep(value, name); disabled = true; saveDue = time + 140;
+  };
+  const result = await selectNativeOption({ selector: 'effort', wanted: 'medium', options: EFFORT_OPTIONS, pressKey, read, focus, timeoutMs: 5000, intervalMs: 50, now: () => time, sleep });
+  assert.deepEqual(result, { value: 'medium', label: 'Medium' });
+  assert.deepEqual(presses, [{ name: 'ArrowDown', at: 0, value: '', focused: true }, { name: 'ArrowDown', at: 200, value: 'low', focused: true }]);
+  assert.deepEqual(dropped, []);
+  assert.equal(focusCalls, 2, 'the native control is refocused before each arrow');
 });

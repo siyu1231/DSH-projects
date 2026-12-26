@@ -70,8 +70,10 @@ export class Driver {
     this.handoffMs = text.handoffMs ?? HANDOFF_MS
     /** How long a pending wake stays visible as queued; the isolated verification profile widens this window to observe the real UI. */
     this.debounceMs = text.debounceMs ?? DEBOUNCE_MS
-    /** Replacement sessions made by opening the project conversation; their first wake still carries the continuity notice. */
+    /** Replacement sessions whose first wake still has to carry the continuity notice. */
     this.pendingContinuity = new Set()
+    /** project id + inbox key → the one in-flight creation/resume, shared by opening a conversation and its wakes. */
+    this.opening = new Map()
     /** project id → the digest waiting to wake the project assistant: { first, timer } */
     this.digests = new Map()
     this.digestQuietMs = text.digestQuietMs ?? DIGEST_QUIET_MS
@@ -295,13 +297,16 @@ export class Driver {
     this.watched.add(agent)
     const note = (route) => {
       if (route && typeof route.model === 'string' && route.model !== '') {
+        const next = { provider: typeof route.provider === 'string' ? route.provider : null, model: route.model, ...(typeof route.reasoningEffort === 'string' && route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}) }
         const prev = this.models.get(agent.id)
-        if (prev?.model === route.model && prev?.provider === route.provider) return
-        this.models.set(agent.id, { provider: typeof route.provider === 'string' ? route.provider : null, model: route.model })
+        if (prev?.model === next.model && prev?.provider === next.provider && (prev?.reasoningEffort ?? null) === (next.reasoningEffort ?? null)) return
+        this.models.set(agent.id, next)
         this.store.touch()
       }
     }
-    try { note(agent.session?.requestHeader?.()?.config) } catch { /* no header yet */ }
+    // 0.3 agent.model.current() knows the session's own (possibly persisted) selection; the header covers older agents.
+    try { note(agent.model?.current?.()) } catch { /* not available on this agent */ }
+    try { if (!this.models.has(agent.id)) note(agent.session?.requestHeader?.()?.config) } catch { /* no header yet */ }
     try {
       agent.ctx?.on?.('agent/status', () => this.store.touch())
       // Ticket #6: DSH's agent loop swallows a failed turn (whenIdle resolves), so remember the error for run() to record.
@@ -323,6 +328,13 @@ export class Driver {
   modelOf(sessionId) {
     const seen = sessionId ? this.models.get(sessionId) : undefined
     if (seen !== undefined) return { ...seen, source: 'session' }
+    // After a restart the map is empty until the first request: 0.3 keeps the session's own selection in the agent.
+    try {
+      const current = sessionId ? this.ctx.agents?.get?.(sessionId)?.model?.current?.() : undefined
+      if (current && typeof current.model === 'string' && current.model !== '') {
+        return { provider: typeof current.provider === 'string' ? current.provider : null, model: current.model, ...(typeof current.reasoningEffort === 'string' && current.reasoningEffort ? { reasoningEffort: current.reasoningEffort } : {}), source: 'session' }
+      }
+    } catch { /* not available on this profile */ }
     return this.defaultModel()
   }
 
@@ -330,7 +342,7 @@ export class Driver {
     try {
       const selection = this.ctx.get('agentDefaultModel')?.currentSelection?.()
       if (selection && typeof selection.model === 'string' && selection.model !== '') {
-        return { provider: selection.provider ?? null, model: selection.model, source: 'default' }
+        return { provider: selection.provider ?? null, model: selection.model, ...(typeof selection.reasoningEffort === 'string' && selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}), source: 'default' }
       }
     } catch { /* not available on this profile */ }
     return null
@@ -352,8 +364,8 @@ export class Driver {
 
   /**
    * Push a changed task model (key 'w:<thread>') or member model (key = member id) into its live sessions.
-   * DSH uses the selection from the next step; a task's own pick still wins over its member's.
-   * Switching back to default cannot clear an already recorded selection in DSH 0.3, so only new sessions follow it.
+   * DSH uses the selection from the next step; a task's own pick still wins over its member's, and clearing both
+   * goes back to DSH's own default selection (agent.model.select accepts any selection; there is no clear).
    */
   syncModel(projectId, key) {
     const project = this.store.get(projectId)
@@ -361,7 +373,9 @@ export class Driver {
     for (const [bindingKey, binding] of project.sessions) {
       if (bindingKey !== key && this.assigneeOf(project, bindingKey) !== key) continue
       const agent = this.ctx.agents?.get?.(binding.sessionId)
+      const fallback = this.defaultModel()
       const desired = this.configuredSelection(projectId, bindingKey)
+        ?? (fallback ? { provider: fallback.provider, model: fallback.model, ...(fallback.reasoningEffort ? { reasoningEffort: fallback.reasoningEffort } : {}) } : undefined)
       if (agent !== undefined && desired) {
         try { agent.model?.select?.(desired) } catch (error) { this.ctx.logger.warn(`mira-projects: could not switch the model of ${agent.id}`, error) }
       }
@@ -409,6 +423,20 @@ export class Driver {
   }
 
   async ensureAgent(project, key) {
+    const id = `${project.id}|${key}`
+    const inFlight = this.opening.get(id)
+    if (inFlight !== undefined) return inFlight
+    const opening = this.ensureAgentNow(project, key)
+    this.opening.set(id, opening)
+    try {
+      return await opening
+    } finally {
+      // A failed creation must be retryable; a later call may already own the next attempt.
+      if (this.opening.get(id) === opening) this.opening.delete(id)
+    }
+  }
+
+  async ensureAgentNow(project, key) {
     const controller = this.controller
     const thread = key.startsWith('w:') ? project.threads.get(key.slice(2)) : undefined
     if (thread !== undefined && !(this.repositories && await this.repositories.ensureThread(project, thread))) this.workspaces.ensure(project, thread)
@@ -467,7 +495,10 @@ export class Driver {
     const resolved = await controller.resolveAgent(created.sessionId)
     if ('error' in resolved) throw resolved.error
     this.nameSession(resolved.agent, project, thread, member)
-    return { agent: resolved.agent, continuity: binding !== undefined }
+    const continuity = binding !== undefined
+    // Recorded once before any concurrent opener or wake resumes, so its first wake gets one notice.
+    if (continuity) this.pendingContinuity.add(resolved.agent.id)
+    return { agent: resolved.agent, continuity }
   }
 
   /**
@@ -475,9 +506,8 @@ export class Driver {
    * project, Mira's for the hub. Returns that Session, making it when there is none yet or the configuration changed since.
    */
   async openChat(project, key = COORDINATOR) {
-    const { agent, continuity } = await this.ensureAgent(project, key)
+    const { agent } = await this.ensureAgent(project, key)
     this.registerScoped(agent)
-    if (continuity) this.pendingContinuity.add(agent.id)
     return agent.id
   }
 
