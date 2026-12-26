@@ -175,6 +175,23 @@ function t16SearchItems(raw) {
   return parsed && Array.isArray(parsed.items) ? parsed.items : [];
 }
 
+// The real hub renders a screenshot question as a personal_message item immediately followed by an XML-escaped
+// system-reminder with the same message id (hub.renderHubItem -> protocol.escapeText). Recognize only that pairing:
+// the screenshot tags and the unique mock OCR marker must both be inside that reminder, never just somewhere in the inbox.
+export function t16ScreenshotInboxMessage(inboxText) {
+  if (typeof inboxText !== 'string') return null;
+  for (const item of inboxText.matchAll(/<item\b[^>]*\bkind="personal_message"[^>]*>[\s\S]*?<\/item>/g)) {
+    const open = /^<item\b([^>]*)>/.exec(item[0]);
+    const messageId = open ? /\bid="([^"]+)"/.exec(open[1])?.[1] : undefined;
+    if (!messageId) continue;
+    const reminder = /^\s*<system-reminder\b([^>]*)>([\s\S]*?)<\/system-reminder>/.exec(inboxText.slice(item.index + item[0].length));
+    if (!reminder || /\bfor="([^"]+)"/.exec(reminder[1])?.[1] !== messageId) continue;
+    const screenshotText = /&lt;screenshot-text&gt;([\s\S]*?)&lt;\/screenshot-text&gt;/.exec(reminder[2]);
+    if (screenshotText && screenshotText[1].includes('MIRA_T16_SHOT_OCR')) return messageId;
+  }
+  return null;
+}
+
 // Prefer the screenshot record and synced observations over ordinary chat messages that happen to contain the marker.
 function t16Headlines(items) {
   const rank = (item) => item?.kind === 'shot.matched' ? 3 : String(item?.kind ?? '').startsWith('observation.') ? 2 : 1;
@@ -378,9 +395,8 @@ export function planFor(body, script) {
     const inboxRaw = results[calls.indexOf('hub_inbox_read')];
     const inbox = parseT16ToolResult(inboxRaw);
     const inboxText = typeof inbox === 'string' ? inbox : String(inboxRaw ?? '');
-    const messageId = /<item[^>]*kind="personal_message"[^>]*\bid="([^"]+)"/.exec(inboxText)?.[1] ?? null;
-    const screenshotQuestion = messageId !== null && inboxText.includes('<screenshot-text>') && inboxText.includes('MIRA_T16_SHOT_OCR');
-    if (screenshotQuestion) {
+    const messageId = t16ScreenshotInboxMessage(inboxText);
+    if (messageId !== null) {
       const t16Prompt = { ...prompt, t16: 'shot-conversation', t16Calls: calls };
       const toolCall = (id, name, args) => ({ mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, toolCallId: id, tool: { name, arguments: JSON.stringify(args) } });
       const searchIndex = calls.indexOf('hub_search');

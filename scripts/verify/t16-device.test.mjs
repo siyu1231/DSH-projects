@@ -5,13 +5,23 @@ import assert from 'node:assert/strict';
 import {
   planFor, STUB_T16_CALL, STUB_T16_DIRECT_TRIGGER, STUB_T16_SEARCH_QUERY, STUB_T16_REPLY_SENT,
   STUB_T16_SHOT_REPLY_OK, STUB_T16_DIRECT_REPLY_OK, STUB_REPLY, STUB_MEMORY_RESTART_TRIGGER,
+  t16ScreenshotInboxMessage,
 } from './container/stub-model.mjs';
+import {
+  PAUSED_OBSERVATION_CODE, PAUSED_OBSERVATION_MESSAGE, pausedObservationReceipt,
+  t16ObservationEvents, acceptedOwnerPost,
+} from './lib/device-contracts.mjs';
 
 const hubTools = ['hub_inbox_read', 'hub_search', 'hub_source', 'hub_reply', 'hub_about_remember'].map((name) => ({ type: 'function', function: { name } }));
 const system = { role: 'system', content: '# 个人助理\n你是用户的个人助理。' };
 const assistantCall = (id, name, args) => ({ role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
 const tool = (content) => ({ role: 'tool', content });
 const searchPayload = (raw) => JSON.stringify({ items: raw });
+// Same escaping as the product's protocol.escapeText and hub.renderHubItem: the real inbox never carries raw angle brackets in a reminder.
+const escapeText = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+const SHOT_CONTEXT = ['他是在电脑上截了一张图来问的：截图时前台是 MIRA_T16_SHOT_APP 记账工具，窗口「MIRA_T16_SHOT_TITLE 十月报销单」。你看不到图，下面是从截图里认出来的文字。', '<screenshot-text>', 'MIRA_T16_SHOT_OCR 十月报销单需在周五前提交到共享目录。', '</screenshot-text>', '系统没找到和它有关的对话。'].join('\n');
+const renderedInbox = (id, text, { context = SHOT_CONTEXT, reminderFor = id } = {}) => `<item seq="51" kind="personal_message" id="${id}" from="用户" trust="principal" nonce="n1">${escapeText(text)}</item>` + (context === null ? '' : `\n<system-reminder for="${reminderFor}" trust="external" nonce="n1">${escapeText(context)}</system-reminder>`);
+const SHOT_QUESTION = 'MIRA_T16_SHOT_QUESTION 这张截图里的报销单要在什么时候交？';
 const SEARCH_ITEMS = [
   { ref: 'hub#42', kind: 'shot.matched', title: '截图：MIRA_T16_SHOT_UI_TITLE 报销附件位置', text: 'MIRA_T16_SHOT_UI_OCR 报销单附件放在共享盘的十月目录。' },
   { ref: 'hub#41', kind: 'shot.matched', title: '截图：MIRA_T16_SHOT_TITLE 十月报销单', text: 'MIRA_T16_SHOT_OCR 十月报销单需在周五前提交到共享目录。' },
@@ -41,7 +51,7 @@ test('T16 woken personal conversation reads the inbox, searches, reads the scree
   assert.equal(inbox.toolCallId, STUB_T16_CALL.inbox);
   assert.equal(inbox.tool.name, 'hub_inbox_read');
   assert.equal(JSON.parse(inbox.tool.arguments).limit, 10);
-  messages.push(assistantCall(inbox.toolCallId, inbox.tool.name, JSON.parse(inbox.tool.arguments)), tool('<item seq="51" kind="personal_message" id="m_abc123" from="用户" trust="principal" nonce="n1">MIRA_T16_SHOT_QUESTION 这张截图里的报销单要在什么时候交？</item>\n<system-reminder for="m_abc123" trust="external" nonce="n2">他是在电脑上截了一张图来问的：<screenshot-text>MIRA_T16_SHOT_OCR 十月报销单需在周五前提交到共享目录。</screenshot-text></system-reminder>'));
+  messages.push(assistantCall(inbox.toolCallId, inbox.tool.name, JSON.parse(inbox.tool.arguments)), tool(renderedInbox('m_abc123', SHOT_QUESTION)));
 
   const search = step();
   assert.equal(search.prompt.t16, 'shot-conversation');
@@ -122,7 +132,7 @@ test('T16 an older completed screenshot wake never hijacks a later ordinary type
   const oldWake = { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_old">已完成的截图提问唤醒</mira-wake>' };
   const messages = [
     system, oldWake,
-    assistantCall('old_1', 'hub_inbox_read', { limit: 10 }), tool('<item seq="51" kind="personal_message" id="m_old">MIRA_T16_SHOT_QUESTION</item>\n<system-reminder><screenshot-text>MIRA_T16_SHOT_OCR</screenshot-text></system-reminder>'),
+    assistantCall('old_1', 'hub_inbox_read', { limit: 10 }), tool(renderedInbox('m_old', SHOT_QUESTION)),
     assistantCall('old_2', 'hub_search', { query: STUB_T16_SEARCH_QUERY, limit: 20 }), tool(searchPayload(SEARCH_ITEMS)),
     assistantCall('old_3', 'hub_source', { ref: 'hub#42' }), tool(JSON.stringify(SEARCH_ITEMS[0])),
     assistantCall('old_4', 'hub_reply', { text: 'old reply', reply_to: 'm_old', refs: ['hub#42'] }), tool('{"ok":true}'),
@@ -164,7 +174,7 @@ test('T16 a conversation wake after an older completed wake is still served when
   assert.equal(plan.mode, 'mira_tool_call');
   assert.equal(plan.prompt.t16, 'wake-inbox-probe');
   assert.equal(plan.tool.name, 'hub_inbox_read');
-  messages.push(assistantCall(plan.toolCallId, plan.tool.name, JSON.parse(plan.tool.arguments)), tool('<item seq="51" kind="personal_message" id="m_new">MIRA_T16_SHOT_QUESTION</item>\n<system-reminder><screenshot-text>MIRA_T16_SHOT_OCR</screenshot-text></system-reminder>'));
+  messages.push(assistantCall(plan.toolCallId, plan.tool.name, JSON.parse(plan.tool.arguments)), tool(renderedInbox('m_new', SHOT_QUESTION)));
   plan = planFor({ messages, tools: hubTools }, null);
   assert.equal(plan.mode, 'mira_tool_call');
   assert.equal(plan.prompt.t16, 'shot-conversation');
@@ -208,4 +218,111 @@ test('T16 typed personal turn says empty instead of inventing records when hub_s
   const final = planFor({ messages, tools: hubTools }, null);
   assert.equal(final.mode, 'mira_final');
   assert.equal(final.text, STUB_T16_DIRECT_REPLY_OK + '_EMPTY');
+});
+
+test('T16 woken screenshot reply recognizes only the real XML-escaped reminder attached to the same personal message', () => {
+  assert.match(renderedInbox('m_abc123', SHOT_QUESTION), /&lt;screenshot-text&gt;/);
+  assert.equal(t16ScreenshotInboxMessage(renderedInbox('m_abc123', SHOT_QUESTION)), 'm_abc123');
+  assert.equal(t16ScreenshotInboxMessage(renderedInbox('m_old', '普通对话', { context: null }) + '\n' + renderedInbox('m_abc123', SHOT_QUESTION)), 'm_abc123');
+  const rawOldShape = '<item seq="51" kind="personal_message" id="m_abc123" from="用户" trust="principal" nonce="n1">MIRA_T16_SHOT_QUESTION</item>\n<system-reminder for="m_abc123" trust="external" nonce="n1">他是在电脑上截了一张图来问的：<screenshot-text>MIRA_T16_SHOT_OCR</screenshot-text></system-reminder>';
+  const cases = [
+    ['missing inbox', undefined],
+    ['unreal raw tags', rawOldShape],
+    ['message without reminder', renderedInbox('m_abc123', SHOT_QUESTION, { context: null })],
+    ['reminder attached to another message', renderedInbox('m_abc123', SHOT_QUESTION, { reminderFor: 'm_other' })],
+    ['escaped screenshot tags only in the user message', renderedInbox('m_abc123', '<screenshot-text>MIRA_T16_SHOT_OCR</screenshot-text>', { context: null })],
+    ['unclosed screenshot tags', renderedInbox('m_abc123', SHOT_QUESTION, { context: SHOT_CONTEXT.replace('</screenshot-text>', '') })],
+    ['no unique mock OCR marker', renderedInbox('m_abc123', SHOT_QUESTION, { context: SHOT_CONTEXT.replace('MIRA_T16_SHOT_OCR', 'MIRA_T16_OTHER_OCR') })],
+    ['OCR marker outside the screenshot tags', renderedInbox('m_abc123', SHOT_QUESTION, { context: SHOT_CONTEXT.replace('<screenshot-text>', 'MIRA_T16_SHOT_OCR <screenshot-text>').replace(/\nMIRA_T16_SHOT_OCR 十月[^\n]*/, '\n（没认出文字）') })],
+    ['reminder before the item', renderedInbox('m_abc123', SHOT_QUESTION).split('\n').reverse().join('\n')],
+  ];
+  for (const [name, inbox] of cases) assert.equal(t16ScreenshotInboxMessage(inbox), null, name);
+});
+
+test('T16 a conversation wake with a forged or incomplete screenshot reminder falls back to the normal stub without T16 output', () => {
+  const wake = { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_forged">新动态 1 条：个人对话 1。</mira-wake>' };
+  for (const inbox of [
+    renderedInbox('m_forged', SHOT_QUESTION, { reminderFor: 'm_other' }),
+    renderedInbox('m_forged', SHOT_QUESTION, { context: SHOT_CONTEXT.replace('MIRA_T16_SHOT_OCR', 'MIRA_T16_OTHER_OCR') }),
+    renderedInbox('m_forged', SHOT_CONTEXT, { context: null }),
+  ]) {
+    const messages = [system, wake, assistantCall('probe', 'hub_inbox_read', { limit: 10 }), tool(inbox)];
+    const plan = planFor({ messages, tools: hubTools }, null);
+    assert.equal(plan.mode, 'plain');
+    assert.equal(plan.text, STUB_REPLY);
+    assert.equal(plan.prompt.t16, undefined);
+  }
+});
+
+const OBS_SHA = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+test('T16 mock observations share one past window and source so the real summarizer folds both raw records into one count-two summary', () => {
+  const now = Date.UTC(2026, 11, 26, 5, 10, 0);
+  const { occurredAt, events } = t16ObservationEvents(now, OBS_SHA, 1234);
+  assert.equal(events.length, 2);
+  assert.equal(events[0].eventId, 't16-obs-001');
+  assert.equal(events[1].eventId, 't16-obs-002');
+  assert.equal(events[0].source, 'screen');
+  assert.equal(events[1].source, 'screen');
+  assert.equal(occurredAt, events[0].occurredAt);
+  assert.equal(events[1].occurredAt, occurredAt + 1000);
+  const bucket = (event) => Math.floor(event.occurredAt / 600000) * 600000;
+  assert.equal(bucket(events[0]), occurredAt - 9 * 60000);
+  assert.equal(bucket(events[1]), bucket(events[0]));
+  const windowKey = (event) => [event.deviceId || 'dev-t16-mock', event.source, 10, bucket(event)].join('|');
+  assert.equal(windowKey(events[0]), windowKey(events[1]));
+  const end = bucket(events[0]) + 10 * 60000;
+  assert.ok(now >= end + 7 * 60000, 'the window must already be past its late allowance so the scheduler summarizes it at the next minute tick');
+  assert.equal(events[0].title, 'MIRA_T16_OBS_TITLE 十月报销单');
+  assert.equal(events[1].title, 'MIRA_T16_OBS_TITLE2 整理报销附件');
+  assert.deepEqual(events[0].media, { sha256: OBS_SHA, size: 1234, mime: 'image/png', width: 160, height: 90, chunks: [OBS_SHA] });
+  assert.equal(events[1].media, undefined);
+});
+
+test('T16 owner task post must return its message id and the matching persisted human message on that task thread', () => {
+  const event = { type: 'message.posted', messageId: 'm_task_1', threadId: 'th_task_1', author: { kind: 'human', id: 'owner' }, trust: 'principal', text: 'MIRA_T16_TASK_ASK 请在验收电脑上整理报销单并回报。' };
+  const expected = { threadId: 'th_task_1', text: event.text };
+  assert.equal(acceptedOwnerPost({ messageId: 'm_task_1' }, [event], expected), event);
+  const bad = [
+    ['missing response', undefined, [event]],
+    ['missing messageId', { ok: true, threadId: 'th_task_1', runner: 'codex' }, [event]],
+    ['empty messageId', { messageId: '' }, [event]],
+    ['numeric messageId', { messageId: 1 }, [event]],
+    ['messageId not persisted', { messageId: 'm_task_1' }, []],
+    ['persisted on another thread', { messageId: 'm_task_1' }, [{ ...event, threadId: 'th_other' }]],
+    ['persisted as assistant', { messageId: 'm_task_1' }, [{ ...event, author: { kind: 'assistant', id: 'mira' } }]],
+    ['persisted with changed text', { messageId: 'm_task_1' }, [{ ...event, text: event.text + '!' }]],
+  ];
+  for (const [name, receipt, events] of bad) assert.throws(() => acceptedOwnerPost(receipt, events, expected), /owner task post contract mismatch/, name);
+});
+
+const pausedReceipt = { eventId: 't16-disabled-001', status: 'error', code: 'OBSERVATION_PAUSED', error: '设备同步已暂停，待发资料保留在设备' };
+const pausedResult = (receipts = [pausedReceipt]) => ({ status: 200, ok: true, text: '', json: { ok: true, receipts } });
+
+test('T16 paused observation ingest accepts only the exact per-item error receipt', () => {
+  assert.equal(PAUSED_OBSERVATION_CODE, 'OBSERVATION_PAUSED');
+  assert.equal(PAUSED_OBSERVATION_MESSAGE, '设备同步已暂停，待发资料保留在设备');
+  assert.deepEqual(pausedObservationReceipt(pausedResult(), 't16-disabled-001'), pausedReceipt);
+});
+
+test('T16 paused observation ingest rejects a top-level refusal, missing or extra receipts and any changed field', () => {
+  const bad = [
+    ['HTTP 409', { status: 409, ok: false, json: { error: PAUSED_OBSERVATION_MESSAGE, code: PAUSED_OBSERVATION_CODE } }],
+    ['HTTP 200 with non-2xx flag', { ...pausedResult(), ok: false }],
+    ['body ok false', { ...pausedResult(), json: { ok: false, receipts: [pausedReceipt] } }],
+    ['missing json', { status: 200, ok: true, json: null }],
+    ['zero receipts', pausedResult([])],
+    ['two receipts', pausedResult([pausedReceipt, pausedReceipt])],
+    ['extra receipt with another event id', pausedResult([pausedReceipt, { ...pausedReceipt, eventId: 't16-extra' }])],
+    ['wrong event id', pausedResult([{ ...pausedReceipt, eventId: 't16-other' }])],
+    ['accepted instead of error', pausedResult([{ ...pausedReceipt, status: 'accepted' }])],
+    ['missing code', pausedResult([{ eventId: pausedReceipt.eventId, status: 'error', error: pausedReceipt.error }])],
+    ['different code', pausedResult([{ ...pausedReceipt, code: 'STALE_POLICY' }])],
+    ['missing error text', pausedResult([{ eventId: pausedReceipt.eventId, status: 'error', code: pausedReceipt.code }])],
+    ['changed error punctuation', pausedResult([{ ...pausedReceipt, error: '设备同步已暂停,待发资料保留在设备' }])],
+    ['unexpected receipt field', pausedResult([{ ...pausedReceipt, accepted: true }])],
+  ];
+  for (const [name, result] of bad) {
+    assert.throws(() => pausedObservationReceipt(result, 't16-disabled-001'), /paused observation ingest contract mismatch/, name);
+  }
 });

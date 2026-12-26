@@ -10,6 +10,10 @@ import { clickTab } from './owner-scenario.mjs'
 import { openMira } from './background-scenario.mjs'
 import { cleanPng } from './files-scenario.mjs'
 import {
+  PAUSED_OBSERVATION_CODE, PAUSED_OBSERVATION_MESSAGE, pausedObservationReceipt,
+  OBS_APP, OBS_TITLE1, OBS_TEXT1, OBS_TITLE2, OBS_TEXT2, t16ObservationEvents, acceptedOwnerPost,
+} from './device-contracts.mjs'
+import {
   STUB_T16_DIRECT_TRIGGER, STUB_T16_SEARCH_QUERY, STUB_T16_SHOT_QUESTION,
   STUB_T16_REPLY_SENT, STUB_T16_SHOT_REPLY_OK, STUB_T16_DIRECT_REPLY_OK,
 } from '../container/stub-model.mjs'
@@ -27,11 +31,6 @@ const COMPUTER_REPLY = 'MIRA_T16_COMPUTER_REPLY 已在 T16-MOCK 电脑上完成�
 const PROJECT_NAME = 'MIRA_T16_设备验收项目'
 const TASK_TITLE = 'MIRA_T16_MOCK_TASK 在验收电脑上整理报销单'
 const TASK_ASK = 'MIRA_T16_TASK_ASK 请在验收电脑上整理报销单并回报。'
-const OBS_APP = 'MIRA_T16_APP 记账工具'
-const OBS_TITLE1 = 'MIRA_T16_OBS_TITLE 十月报销单'
-const OBS_TEXT1 = 'MIRA_T16_OBS_TEXT 十月报销单需在周五前提交到共享目录，附件已经准备好。'
-const OBS_TITLE2 = 'MIRA_T16_OBS_TITLE2 整理报销附件'
-const OBS_TEXT2 = 'MIRA_T16_OBS_TEXT2 把十月报销单的发票扫描件放进了共享目录。'
 const SHOT_APP = 'MIRA_T16_SHOT_APP 记账工具'
 const SHOT_TITLE1 = 'MIRA_T16_SHOT_TITLE 十月报销单'
 const SHOT_OCR1 = 'MIRA_T16_SHOT_OCR 十月报销单需在周五前提交到共享目录。'
@@ -291,8 +290,11 @@ export async function runDeviceBeforeRestart(page, options) {
     const rev0 = hello0.body.policy && hello0.body.policy.revision
     ev.check('a new mock device starts with sync disabled', Number.isInteger(rev0) && hello0.body.policy.enabled === false && hello0.body.policy.uploadImages === false, { revision: rev0, enabled: hello0.body.policy.enabled, uploadImages: hello0.body.policy.uploadImages }, { enabled: false, uploadImages: false })
     const disabledIngest = httpResult(await mock.rpc('ingest', { revision: rev0, events: [{ eventId: 't16-disabled-001', localSeq: 1, source: 'screen', occurredAt: Date.now(), app: 'MIRA_T16_DISABLED', title: 'MIRA_T16_DISABLED', text: 'MIRA_T16_DISABLED_SHOULD_NOT_STORE' }] }), 'ingest while disabled')
-    ev.check('ingest is refused while the owner has not enabled observation sync', disabledIngest.status === 409, { status: disabledIngest.status, body: disabledIngest.body }, { status: 409 })
-    ev.check('nothing from the refused requests reached the observation journal', !hubEvents(options, 'observation.accepted').some((e) => String(e.eventId || '').startsWith('t16-disabled')), hubEvents(options, 'observation.accepted').length, 0)
+    let pausedReceipt = null, pausedMismatch = null
+    try { pausedReceipt = pausedObservationReceipt(disabledIngest, 't16-disabled-001') } catch (error) { pausedMismatch = error.message }
+    ev.check('ingest while observation sync is paused returns HTTP 200 with only the exact OBSERVATION_PAUSED error receipt', pausedReceipt !== null, { status: disabledIngest.status, ok: disabledIngest.ok, body: disabledIngest.json ?? disabledIngest.text.slice(0, 300), mismatch: pausedMismatch }, { status: 200, ok: true, json: { ok: true, receipts: [{ eventId: 't16-disabled-001', status: 'error', code: PAUSED_OBSERVATION_CODE, error: PAUSED_OBSERVATION_MESSAGE }] } })
+    const refusedStored = hubEvents(options, 'observation.accepted').filter((e) => String(e.eventId || '').startsWith('t16-disabled'))
+    ev.check('nothing from the paused ingest reached the observation journal', refusedStored.length === 0, refusedStored.map((e) => ({ ref: refOf(e), eventId: e.eventId })), [])
 
     // 4. Real UI: assistant settings -> 活动与设备 -> 设备与同步 shows the synced device; owner enables the policy.
     const sid = await openMira(page, ev, options)
@@ -333,9 +335,8 @@ export async function runDeviceBeforeRestart(page, options) {
     ev.check('image chunk with a stale policy revision is refused', staleChunk.status === 409, { status: staleChunk.status, body: staleChunk.body }, { status: 409 })
     const chunk = httpResult(await mock.rpc('chunk', { revision: rev1, data: png.toString('base64') }), 'chunk')
     ev.check('mock device uploads the PNG chunk and gets its sha256/size receipt', chunk.status === 200 && chunk.body && chunk.body.ok === true && chunk.body.sha256 === pngHash && chunk.body.size === png.length, { status: chunk.status, body: chunk.body && { ok: chunk.body.ok, sha256: chunk.body.sha256, size: chunk.body.size } }, { ok: true, sha256: pngHash, size: png.length })
-    const occurredAt = Math.floor((Date.now() - 20 * 60000) / 600000) * 600000 + 9 * 60000
-    const event1 = { eventId: 't16-obs-001', localSeq: 1, source: 'screen', occurredAt, app: OBS_APP, title: OBS_TITLE1, text: OBS_TEXT1, media: { sha256: pngHash, size: png.length, mime: 'image/png', width: 160, height: 90, chunks: [pngHash] } }
-    const event2 = { eventId: 't16-obs-002', localSeq: 2, source: 'activity', occurredAt: occurredAt + 1000, app: OBS_APP, title: OBS_TITLE2, text: OBS_TEXT2 }
+    // One source and one past ten-minute window: the real summarizer must fold BOTH mock records into one summary.
+    const { occurredAt, events: [event1, event2] } = t16ObservationEvents(Date.now(), pngHash, png.length)
     const ingest = httpResult(await mock.rpc('ingest', { revision: rev1, events: [event1, event2] }), 'ingest')
     const receipts = ingest.body && ingest.body.receipts
     ev.check('observation ingest is accepted with journal references', ingest.status === 200 && ingest.body.ok === true && Array.isArray(receipts) && receipts.length === 2 && receipts.every((r) => r.status === 'accepted' && /^hub#[1-9]\d*$/.test(String(r.ref || ''))), ingest.status === 200 ? receipts : ingest, { twoAcceptedWithRefs: true })
@@ -485,7 +486,9 @@ export async function runDeviceBeforeRestart(page, options) {
     const thread0 = ((beforePost.project && beforePost.project.threads) || []).find((t) => t.id === threadId)
     ev.check('project state records the chosen computer and runner on the task', Boolean(thread0) && thread0.computer === computerId && thread0.runner === 'codex', thread0 ? { computer: thread0.computer, runner: thread0.runner, state: thread0.state } : null, { computer: computerId, runner: 'codex' })
     const posted = await act(options, { op: 'post', projectId, threadId, text: TASK_ASK, typed: TASK_ASK })
-    ev.check('owner message is accepted for the placed task', posted.ok !== false && posted.threadId === threadId, { ok: posted.ok, threadId: posted.threadId, runner: posted.runner }, { threadId })
+    let postedEvent = null, postMismatch = null
+    try { postedEvent = acceptedOwnerPost(posted, hubEvents(options, 'message.posted'), { threadId, text: TASK_ASK }) } catch (error) { postMismatch = error.message }
+    ev.check('owner message is accepted for the placed task: response messageId resolves to the persisted human message on that thread with the exact task text', postedEvent !== null, { response: posted, mismatch: postMismatch, event: postedEvent ? { messageId: postedEvent.messageId, threadId: postedEvent.threadId, author: postedEvent.author, trust: postedEvent.trust, text: postedEvent.text } : null }, { messageId: 'non-empty string', threadId, author: { kind: 'human' }, text: TASK_ASK })
     ev.noteInteract('action:post:t16-task:' + threadId)
     let threadDone = null
     const taskDeadline = Date.now() + 120000
