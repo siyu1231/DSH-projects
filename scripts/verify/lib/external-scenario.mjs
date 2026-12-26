@@ -6,8 +6,11 @@
 // Web restart are all proven through the real UI and the state API.
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { settleShell, gotoProjectsIndex, clickTab } from './owner-scenario.mjs';
+import { clickTab } from './owner-scenario.mjs';
+import {
+  callPage, serverSnapshot, writeScript, openProjectByName, enterProjectTasks,
+  createProjectUi as createProjectUiShared, prepareRepo as prepareRepoShared,
+} from './ui-scenario.mjs';
 
 export const EXT = {
   projectName: '外部执行验收项目',
@@ -47,9 +50,7 @@ function readStubLog(logPath) {
   return fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
 }
 
-async function callPage(page, fn, ...args) {
-  return page.evaluate('(' + fn.toString() + ')(' + args.map((a) => JSON.stringify(a)).join(',') + ')');
-}
+
 
 // #7 harness hardening: the right dock may still hold an old, clipped, or covered pane while a click opens the next task.
 // This is the single observer for external-runner panes. It never falls back to the first DOM node: only one actually
@@ -178,12 +179,6 @@ async function waitUntil(check, timeoutMs, description, intervalMs = 150) {
   throw new Error('timed out after ' + timeoutMs + ' ms waiting for ' + description + ' (last: ' + JSON.stringify(last) + dom + ')');
 }
 
-async function serverSnapshot(auth, projectId) {
-  const url = auth.origin + '/api/mira-projects/state' + (projectId ? '?project=' + encodeURIComponent(projectId) : '');
-  const response = await fetch(url, { headers: { accept: 'application/json', cookie: auth.cookie }, signal: AbortSignal.timeout(30000) });
-  if (!response.ok) throw new Error('state API ' + url.split('?')[0] + ' returned HTTP ' + response.status);
-  return response.json();
-}
 
 async function waitPane(page, selector, timeoutMs, description) {
   return waitUntil(async () => {
@@ -194,75 +189,7 @@ async function waitPane(page, selector, timeoutMs, description) {
   }, timeoutMs, description);
 }
 
-async function openProjectByName(page, name) {
-  const point = await callPage(page, (wanted) => {
-    const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
-    const rows = Array.from(document.querySelectorAll('.mp4-index .mp4-prow')).filter(vis);
-    const row = rows.find((r) => { const n = r.querySelector('.mp4-prow-name'); return (n ? String(n.innerText || '').trim() : String(r.innerText || '').trim()) === wanted; });
-    if (!row) return null;
-    row.scrollIntoView({ block: 'center' });
-    const r = row.getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  }, name);
-  if (!point) throw new Error('project row not found: ' + name);
-  await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
-  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', buttons: 1, clickCount: 1 });
-  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', buttons: 0, clickCount: 1 });
-  await page.waitFor("Boolean(document.querySelector('.mp4-tabpane') || document.querySelector('.mp4-frame'))", { timeoutMs: 30000, intervalMs: 200, description: 'project opens after clicking ' + name });
-  await sleep(700);
-}
 
-async function enterProjectTasks(page, actions, name) {
-  await settleShell(page, actions);
-  await gotoProjectsIndex(page, actions);
-  await openProjectByName(page, name);
-  await clickTab(page, '项目任务', actions);
-  await waitPane(page, '.mp4-tgroups', 25000, '项目任务 task list');
-}
-
-async function createProjectUi(page, ev, auth, actions) {
-  await settleShell(page, actions);
-  await gotoProjectsIndex(page, actions);
-  await sleep(700);
-  const hasCreateForm = await callPage(page, () => Boolean(document.querySelector('.mp4-index form.mp-create input[placeholder]')));
-  if (!hasCreateForm) await page.click('.mp4-index-head button');
-  await page.waitFor("document.querySelector('.mp4-index form.mp-create input[placeholder]') ? true : null", { timeoutMs: 10000, description: 'create project form' });
-  await page.fill('.mp4-index form.mp-create input[placeholder]', EXT.projectName);
-  await page.fill('.mp4-index form.mp-create textarea', EXT.instructions);
-  await page.fill('.mp4-index form.mp-create input[placeholder*="~/Projects"]', EXT.containerRepo);
-  const iso = await callPage(page, () => {
-    const label = Array.from(document.querySelectorAll('label')).find((l) => String(l.innerText || '').includes('每个任务用自己的工作副本'));
-    if (!label) return { found: false };
-    const input = label.querySelector('input[type="checkbox"]');
-    return { found: true, checked: Boolean(input && input.checked) };
-  });
-  ev.check('project.isolatedOptionFound', iso.found, iso, { found: true });
-  if (!iso.checked) { await page.clickNamed('每个任务用自己的工作副本', { selector: 'label', contains: true, timeoutMs: 8000 }); await sleep(300); }
-  const existed = await waitUntil(async () => {
-    const snap = await serverSnapshot(auth, null);
-    return ((snap.projects || []).find((p) => p.name === EXT.projectName) || {}).id || null;
-  }, 5000, 'project row in state API before creation').catch(() => null);
-  ev.check('project.didNotExistBeforeCreate', existed === null, existed, null);
-  await page.clickText('创建项目', { timeoutMs: 8000 });
-  await waitUntil(async () => {
-    const r = await callPage(page, () => {
-      const errs = Array.from(document.querySelectorAll('.mp-error')).map((e) => String(e.innerText || '').trim()).filter(Boolean);
-      if (errs.length > 0) return { error: errs.join('; ') };
-      return (document.querySelector('.mp4-tabpane') || document.querySelector('.mp4-frame')) ? { ok: true } : null;
-    });
-    if (r && r.error) throw new Error('createProject: ' + r.error);
-    return r && r.ok;
-  }, 30000, 'project created in UI');
-  await sleep(800);
-  const id = await waitUntil(async () => {
-    const snap = await serverSnapshot(auth, null);
-    const hit = (snap.projects || []).find((p) => p.name === EXT.projectName);
-    return hit ? hit.id : null;
-  }, 20000, 'created project in state API');
-  ev.data.projectId = id;
-  ev.data.interactions.push('ui:create-project:' + EXT.projectName);
-  return id;
-}
 
 async function addWorkerUi(page, ev, actions, worker) {
   await clickTab(page, '项目设置', actions);
@@ -388,17 +315,7 @@ async function openTaskDetail(page, taskId, expectedLabel) {
   throw new Error('could not activate task detail ' + taskId + ' for ' + expectedLabel + ' after ' + clicks + ' real click attempt(s): ' + last);
 }
 
-function prepareRepo(runDir) {
-  const repo = path.join(runDir, 't14-repo');
-  fs.mkdirSync(repo, { recursive: true });
-  fs.writeFileSync(path.join(repo, 'README.md'), '# T14 external runner repository\n\nIsolated git repository for ticket #14.\n');
-  const env = { ...process.env, GIT_AUTHOR_NAME: 'Mira Verify', GIT_AUTHOR_EMAIL: 'mira@local.invalid', GIT_COMMITTER_NAME: 'Mira Verify', GIT_COMMITTER_EMAIL: 'mira@local.invalid' };
-  const git = (args) => { const r = spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' }); if (r.status !== 0) throw new Error('git ' + args.join(' ') + ' failed: ' + (r.stderr || r.stdout)); return r.stdout; };
-  if (!fs.existsSync(path.join(repo, '.git'))) git(['init', '-q']);
-  git(['add', '-A']);
-  git(['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'ticket #14 initial repository']);
-  return repo;
-}
+
 
 class Evidence {
   constructor(options) {
@@ -470,12 +387,7 @@ async function composerState(page, label) {
 // An owner-made task is a record until someone hands it to its executor. The real project chat does that:
 // the coordinator's scripted message_thread relay wakes the external member with reason=relay (not addressed),
 // so the first round is a brief hand-off and its final output is projected as 执行输出, not a reply.
-function writeScript(scriptPath, script) {
-  fs.mkdirSync(path.dirname(scriptPath), { recursive: true });
-  const tmp = scriptPath + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(script, null, 2) + '\n');
-  fs.renameSync(tmp, scriptPath);
-}
+
 
 async function coordinatorComposerText(page) {
   return callPage(page, () => {
@@ -609,9 +521,13 @@ export async function runExternalRunners(page, options) {
 
   try {
     // ---------- 0. isolated repo + real UI: project instructions, two members with external runners ----------
-    prepareRepo(options.runDir);
+    prepareRepoShared(options.runDir, {
+      dirName: 't14-repo',
+      readme: '# T14 external runner repository\n\nIsolated git repository for ticket #14.\n',
+      message: 'ticket #14 initial repository',
+    });
     ev.phase('setup');
-    const projectId = await createProjectUi(page, ev, auth, actions);
+    const projectId = await createProjectUiShared(page, ev, auth, actions, EXT);
     ev.check('stub.notInvokedByPathProbeOrProjectSetup', countOf('claude') === 0 && countOf('codex') === 0, { claude: countOf('claude'), codex: countOf('codex') }, { claude: 0, codex: 0 });
     const snap0 = await serverSnapshot(auth, projectId);
     ev.check('runtimes.detectedBothLocalClis', Boolean(snap0.runtimes) && snap0.runtimes.claude === true && snap0.runtimes.codex === true, { claude: snap0.runtimes && snap0.runtimes.claude, codex: snap0.runtimes && snap0.runtimes.codex }, { claude: true, codex: true });

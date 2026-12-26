@@ -209,10 +209,14 @@ run; delete it explicitly with `cleanup.mjs <run-id>` if you do not want it.
 ## Final acceptance record
 
 The committed final acceptance record is [`docs/verify/ACCEPTANCE.md`](verify/ACCEPTANCE.md).
-It now records the final integrated PASS run `20261226T114419-8110d517` on frozen clean HEAD
-`6c6db9a01fc85c011a9d439a2118ad34e3b2a045`, filled only after that fresh run completed. The
-acceptance evidence is that run, never an earlier pre-merge ticket run or a host-side smoke test; the
-post-PASS docs-only update of the record sits on top of the frozen E2E HEAD.
+It now records the final review-remediation PASS run `20261226T130557-3f97fbdb` on frozen clean HEAD
+`ef14406f54cbf9f319a897db620694e20ff1a817`, filled only after that fresh run completed. That run used
+the single isolated lane on the final clean candidate after review remediation. It supersedes,
+without erasing, the earlier integrated PASS `20261226T114419-8110d517` on frozen E2E HEAD
+`6c6db9a01fc85c011a9d439a2118ad34e3b2a045`, whose record and evidence remain as history in the
+appendix of the acceptance record. The acceptance evidence for the final candidate is the new run,
+never an earlier run or a host-side smoke test; the post-PASS docs-only update sits on top of the
+frozen E2E HEAD `ef14406`.
 
 The record for the final fresh run contains, at minimum:
 

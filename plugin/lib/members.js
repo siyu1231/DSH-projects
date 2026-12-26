@@ -28,7 +28,7 @@ export function normalizeMembers(input, previous) {
       if (typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['provider', 'model', 'reasoningEffort'].includes(k))) throw new Error('模型配置只接受 provider、model 和推理等级')
       if (value.reasoningEffort !== undefined && (typeof value.reasoningEffort !== 'string' || !/^[a-z]{1,16}$/.test(value.reasoningEffort))) throw new Error('推理等级无效')
       for (const key of ['provider', 'model']) if (typeof value[key] !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_./:@+-]{0,159}$/.test(value[key])) throw new Error('模型配置需要有效的 provider 和 model')
-      modelSelection = { provider: value.provider, model: value.model, ...(value.reasoningEffort ? { reasoningEffort: value.reasoningEffort } : {}) }
+      modelSelection = selectionOf(value)
     }
     let runtimeSelection = null
     if (raw.runtimeSelection !== null && raw.runtimeSelection !== undefined) {
@@ -57,6 +57,21 @@ export function findAssistant(project, ref) {
   return found
 }
 
+/** Normalized model selection: provider (or null), model, and an optional non-empty reasoning level. */
+export function selectionOf(value) {
+  if (!value) return null
+  return {
+    provider: typeof value.provider === 'string' ? value.provider : null,
+    model: value.model,
+    ...(typeof value.reasoningEffort === 'string' && value.reasoningEffort ? { reasoningEffort: value.reasoningEffort } : {}),
+  }
+}
+
+/** Same provider, model and reasoning level; an absent level means the model's default. */
+export function sameSelection(a, b) {
+  return (a?.provider ?? null) === (b?.provider ?? null) && (a?.model ?? null) === (b?.model ?? null) && (a?.reasoningEffort ?? null) === (b?.reasoningEffort ?? null)
+}
+
 /**
  * A model DSH offers, from its model catalog: `default` (or nothing) follows DSH's default; otherwise a model id,
  * with the provider when more than one provider offers that id. Anything else is refused, never guessed.
@@ -68,7 +83,7 @@ export function pickModel(catalog, { provider, model, reasoningEffort }) {
   if (groups.length === 0) throw new Error(`模型不可用：${provider ? provider + '/' : ''}${wanted}；只能从 DSH 已接入的模型里选`)
   if (groups.length > 1) throw new Error(`${wanted} 在多个服务商下都有，请写明 provider：${groups.map(g => g.id).join('、')}`)
   const effort = reasoningEffortOf(groups[0].models.find(m => m.id === wanted), reasoningEffort)
-  return { provider: groups[0].id, model: wanted, ...(effort ? { reasoningEffort: effort } : {}) }
+  return selectionOf({ provider: groups[0].id, model: wanted, reasoningEffort: effort })
 }
 
 /** A reasoning level DSH offers for this model; '' / nothing means no explicit level. Refuses unknown levels. */

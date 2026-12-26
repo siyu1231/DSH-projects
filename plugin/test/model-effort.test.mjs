@@ -20,6 +20,8 @@ const CATALOG = { default: { provider: 'stub', model: 'base' }, groups: [
   ] },
 ] }
 const DEFAULT = { provider: 'stub', model: 'base', reasoningEffort: 'low' }
+/** Driver ctx carrying DSH's default selection and the test's live agents. */
+const driverCtx = agents => ({ logger: { warn() {} }, agents: { get: id => agents.get(id) }, get: key => key === 'agentDefaultModel' ? { currentSelection: () => ({ ...DEFAULT }) } : undefined })
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'mira-effort-'))
@@ -87,7 +89,7 @@ test('a live session keeps the model and level it already holds, notes a resolve
   const agent = { id: 's-1', ctx: { on: (name, fn) => { (handlers[name] ??= []).push(fn); return () => {} }, systemPrompt: { section() {} } }, session: { requestHeader: () => ({ config: { provider: 'stub', model: 'base' } }) },
     model: { current: () => ({ provider: 'stub', model: 'think', reasoningEffort: 'high' }), select: value => { selections.push(value); agent.model.current = () => ({ ...value }) } } }
   agents.set('s-1', agent)
-  const ctx = { logger: { warn() {} }, agents: { get: id => agents.get(id) }, get: key => key === 'agentDefaultModel' ? { currentSelection: () => ({ ...DEFAULT }) } : undefined }
+  const ctx = driverCtx(agents)
   const driver = new Driver(ctx, f.store, c => c, { installModelSelection: () => {} })
   driver.registerScoped(agent)
   assert.deepEqual(selections.at(-1), { provider: 'stub', model: 'think', reasoningEffort: 'high' }, 'the configured level is selected before the first step')
@@ -120,7 +122,7 @@ test('a live session with no remembered model reads its request header and the c
   const agents = new Map(), selections = []
   const agent = { id: 'old-1', ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => ({ config: { provider: 'stub', model: 'base', reasoningEffort: 'low' } }) }, model: { select: value => selections.push(value) } }
   agents.set('old-1', agent)
-  const ctx = { logger: { warn() {} }, agents: { get: id => agents.get(id) }, get: key => key === 'agentDefaultModel' ? { currentSelection: () => ({ ...DEFAULT }) } : undefined }
+  const ctx = driverCtx(agents)
   const driver = new Driver(ctx, f.store, c => c, { installModelSelection: () => {} })
   driver.registerScoped(agent)
   assert.deepEqual({ ...driver.modelOf('old-1') }, { provider: 'stub', model: 'base', reasoningEffort: 'low', source: 'session' })
@@ -139,7 +141,7 @@ test('saving project settings pushes each changed member model into live session
   f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId: 's-live', assignee: who })
   const agents = new Map(), selections = []
   agents.set('s-live', { id: 's-live', ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => undefined }, model: { select: value => selections.push(value) } })
-  const ctx = { logger: { warn() {} }, agents: { get: id => agents.get(id) }, get: key => key === 'agentDefaultModel' ? { currentSelection: () => ({ ...DEFAULT }) } : undefined }
+  const ctx = driverCtx(agents)
   const driver = new Driver(ctx, f.store, c => c, { installModelSelection: () => {} })
   // The actions keep their recording stub for delivery; their model catalog and live-session sync are the real driver's.
   const stub = f.actions.driver

@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { settleShell, gotoProjectsIndex, clickTab } from './owner-scenario.mjs';
+import { callPage, waitUntil as waitUntilShared } from './ui-scenario.mjs';
 
 export const GITLAB_MOCK_TOKEN = 'gitlab-local-mock-not-a-secret';
 const GITLAB_BASE = 'http://127.0.0.1:4020';
@@ -16,19 +17,8 @@ const ISSUE_TITLE = '票据13：本地 mock GitLab 集成';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function callPage(page, fn, ...args) {
-  return page.evaluate('(' + fn.toString() + ')(' + args.map((a) => JSON.stringify(a)).join(',') + ')');
-}
-
-async function waitUntil(check, timeoutMs, description, intervalMs = 200) {
-  const deadline = Date.now() + timeoutMs;
-  let last = null;
-  while (Date.now() < deadline) {
-    try { last = await check(); if (last) return last; } catch (error) { last = String(error && error.message ? error.message : error); }
-    await sleep(intervalMs);
-  }
-  throw new Error('timed out after ' + timeoutMs + ' ms waiting for ' + description + ' (last: ' + JSON.stringify(last) + ')');
-}
+// GitLab waits keep their longer 200 ms poll default; the shared loop is identical.
+const waitUntil = (check, timeoutMs, description, intervalMs = 200) => waitUntilShared(check, timeoutMs, description, intervalMs);
 
 function readJsonLines(file) {
   if (!fs.existsSync(file)) return [];

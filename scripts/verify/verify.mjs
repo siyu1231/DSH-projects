@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { STUB_MODEL_ID, STUB_MEMORY_TOOL_NAME, STUB_PROVIDER_ID, STUB_REPLY, STUB_TOOL_ARGS, STUB_TOOL_NAME, STUB_TOOL_REPLY } from './container/stub-model.mjs';
 import { findBrowserExecutable, launchBrowser } from './lib/browser-driver.mjs';
 import { dismissPreviewNotice } from './lib/preview-notice.mjs';
+import { createBrowserStep } from './lib/browser-step.mjs';
 import { OWNER, runOwnerBeforeRestart, runOwnerAfterRestart } from './lib/owner-scenario.mjs';
 import { CHAT, runChatAfterRestart, runChatBeforeRestart } from './lib/chat-scenario.mjs';
 import { runExecution } from './lib/execution-scenario.mjs';
@@ -915,116 +916,75 @@ async function main() {
     let filesShared = null;
     let deviceShared = null;
 
-    await step('owner-flow', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('owner-flow', 'Web origin, launch URL or session cookie is missing before owner flow');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-owner'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runOwnerBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'owner' });
+    const browserStep = createBrowserStep({
+      step, launchBrowser, executablePath: record.browser.executable, runDir,
+      getLaunchUrl: () => launchUrl,
+      readSaved: (file) => readJsonFile(path.join(runDirs.evidence, file)),
+      record, log, LaneError, truncate,
+    });
+
+    await browserStep({
+      name: 'owner-flow',
+      dir: 'owner',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('owner-flow', 'Web origin, launch URL or session cookie is missing before owner flow');
+      },
+      run: (page) => runOwnerBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'owner' }),
+      passed(result) {
         previousOwnerView = result.view;
-        record.evidence.ownerFlow = { status: 'passed', projectId: result.projectId, taskId: result.taskId, workerIds: result.workerIds, checksPassed: result.checksPassed, evidence: 'evidence/' + result.evidence, screenshots: result.screenshots };
-        log(`owner-flow: real UI created and edited project ${result.projectId} (worker ids ${JSON.stringify(result.workerIds)}), created/edited task ${result.taskId}, board/list consistent, page reload persisted; ${result.checksPassed} checks passed; evidence evidence/${result.evidence}`);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'owner-flow.json')); } catch {}
-        record.evidence.ownerFlow = { status: 'failed', evidence: 'evidence/owner-flow.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 1500), screenshots: saved?.screenshots ?? {}, probes: saved?.probes ? Object.keys(saved.probes) : [] };
-        throw new LaneError('owner-flow', `real UI project/task/board flow failed: ${truncate(String(error?.message ?? error), 900)} (evidence/owner-flow.json, evidence/owner-failure.png)`);
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+        return { status: 'passed', projectId: result.projectId, taskId: result.taskId, workerIds: result.workerIds, checksPassed: result.checksPassed, evidence: 'evidence/' + result.evidence, screenshots: result.screenshots };
+      },
+      success: (result) => 'owner-flow: real UI created and edited project ' + result.projectId + ' (worker ids ' + JSON.stringify(result.workerIds) + '), created/edited task ' + result.taskId + ', board/list consistent, page reload persisted; ' + result.checksPassed + ' checks passed; evidence evidence/' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/owner-flow.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 1500), screenshots: saved?.screenshots ?? {}, probes: saved?.probes ? Object.keys(saved.probes) : [] }),
+      errorMessage: (error) => 'real UI project/task/board flow failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/owner-flow.json, evidence/owner-failure.png)',
     });
 
-    await step('project-chat', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('project-chat', 'Web origin, launch URL or session cookie is missing before project chat');
-      if (!ownerShared.projectId) throw new LaneError('project-chat', 'owner flow did not produce a project id');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-chat'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runChatBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'chat', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome });
-        record.evidence.projectChat = { status: 'passed', projectId: result.projectId, sessionId: result.sessionId, checksPassed: result.checksPassed, checksTotal: result.checksTotal, evidence: 'evidence/' + result.evidence, screenshots: result.screenshots, streaming: result.streaming, toolCard: result.toolCard, stubTraffic: result.stubTraffic, events: result.events, sessionStore: result.sessionStore ?? null };
-        log(`project-chat: real UI sent a project conversation message; coordinator session ${result.sessionId} streamed assistant text, executed plugin tool ${STUB_TOOL_NAME} with result, persisted project messages, stayed consistent after page reload; ${result.checksPassed}/${result.checksTotal} checks passed; evidence evidence/${result.evidence}`);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'project-chat.json')); } catch {}
-        record.evidence.projectChat = { status: 'failed', evidence: 'evidence/project-chat.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 400) })) ?? [] };
-        throw new LaneError('project-chat', `real UI project conversation flow failed: ${truncate(String(error?.message ?? error), 900)} (evidence/project-chat.json, evidence/chat-failure.png)`);
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'project-chat',
+      dir: 'chat',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('project-chat', 'Web origin, launch URL or session cookie is missing before project chat');
+        if (!ownerShared.projectId) throw new LaneError('project-chat', 'owner flow did not produce a project id');
+      },
+      run: (page) => runChatBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'chat', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome }),
+      passed: (result) => ({ status: 'passed', projectId: result.projectId, sessionId: result.sessionId, checksPassed: result.checksPassed, checksTotal: result.checksTotal, evidence: 'evidence/' + result.evidence, screenshots: result.screenshots, streaming: result.streaming, toolCard: result.toolCard, stubTraffic: result.stubTraffic, events: result.events, sessionStore: result.sessionStore ?? null }),
+      success: (result) => 'project-chat: real UI sent a project conversation message; coordinator session ' + result.sessionId + ' streamed assistant text, executed plugin tool ' + STUB_TOOL_NAME + ' with result, persisted project messages, stayed consistent after page reload; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/project-chat.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 400) })) ?? [] }),
+      errorMessage: (error) => 'real UI project conversation flow failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/project-chat.json, evidence/chat-failure.png)',
     });
 
-    await step('mira-assistant', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('mira-assistant', 'Web origin, launch URL or session cookie is missing before Mira flow');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-mira'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runMiraBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'mira', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome });
-        record.evidence.miraAssistant = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('mira-assistant: real UI used native DSH 0.3 hub conversation ' + result.sessionId + '; streaming, scripted ' + STUB_MEMORY_TOOL_NAME + ' call/result, memory visible + read by later turn, model strategy + assistant name settings saved and visible after reload; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'mira-assistant.json')); } catch {}
-        record.evidence.miraAssistant = { status: 'failed', evidence: 'evidence/mira-assistant.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('mira-assistant', 'real UI Mira personal assistant flow failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/mira-assistant.json, evidence/mira-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'mira-assistant',
+      dir: 'mira',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('mira-assistant', 'Web origin, launch URL or session cookie is missing before Mira flow');
+      },
+      run: (page) => runMiraBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'mira', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome }),
+      success: (result) => 'mira-assistant: real UI used native DSH 0.3 hub conversation ' + result.sessionId + '; streaming, scripted ' + STUB_MEMORY_TOOL_NAME + ' call/result, memory visible + read by later turn, model strategy + assistant name settings saved and visible after reload; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence,
+      errorMessage: (error) => 'real UI Mira personal assistant flow failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/mira-assistant.json, evidence/mira-*.png)',
     });
 
-    await step('background-jobs', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('background-jobs', 'Web origin, launch URL or session cookie is missing before background flow');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-background'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runBackgroundBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'background', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome, controlPath: path.join(runDir, 'control', 'stub-scenario.json'), launchUrl });
-        record.evidence.backgroundJobs = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('background-jobs: all eight background workers ran through the DSH 0.3 side-call contract against the stub; ' + result.jobs + ' jobs (' + result.checksPassed + '/' + result.checksTotal + ' checks) incl failure, cancel and retrigger; outputs visible in 待你决定 / 记忆 / 项目任务 / 项目设置 / workers / today views');
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'background-jobs.json')); } catch {}
-        record.evidence.backgroundJobs = { status: 'failed', evidence: 'evidence/background-jobs.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((c) => !c.ok)?.map((c) => ({ name: c.name, actual: truncate(JSON.stringify(c.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('background-jobs', 'background workers verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/background-jobs.json, evidence/background-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'background-jobs',
+      dir: 'background',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('background-jobs', 'Web origin, launch URL or session cookie is missing before background flow');
+      },
+      run: (page) => runBackgroundBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'background', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome, controlPath: path.join(runDir, 'control', 'stub-scenario.json'), launchUrl }),
+      success: (result) => 'background-jobs: all eight background workers ran through the DSH 0.3 side-call contract against the stub; ' + result.jobs + ' jobs (' + result.checksPassed + '/' + result.checksTotal + ' checks) incl failure, cancel and retrigger; outputs visible in 待你决定 / 记忆 / 项目任务 / 项目设置 / workers / today views',
+      errorMessage: (error) => 'background workers verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/background-jobs.json, evidence/background-*.png)',
     });
 
-    await step('automations', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('automations', 'Web origin, launch URL or session cookie is missing before automation flow');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-automation'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runAutomationBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'automation', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), scriptPath: path.join(runDirs.config, 'stub-script.json'), dshHome: runDirs.dshHome, launchUrl });
-        record.evidence.automations = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('automations: real UI created an every-minute project automation on the native DSH 0.3 schedule service; real due deliveries woke the coordinator through the project inbox and mirrored replies; pause was a native deletion with a silent would-be due window; UI re-enable registered generation 2 (' + result.checksPassed + '/' + result.checksTotal + ' checks); evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'automation.json')); } catch {}
-        record.evidence.automations = { status: 'failed', evidence: 'evidence/automation.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((c) => !c.ok)?.map((c) => ({ name: c.name, actual: truncate(JSON.stringify(c.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('automations', 'project automations verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/automation.json, evidence/automation-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'automations',
+      dir: 'automation',
+      evidenceFile: 'automation.json',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('automations', 'Web origin, launch URL or session cookie is missing before automation flow');
+      },
+      run: (page) => runAutomationBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'automation', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), scriptPath: path.join(runDirs.config, 'stub-script.json'), dshHome: runDirs.dshHome, launchUrl }),
+      success: (result) => 'automations: real UI created an every-minute project automation on the native DSH 0.3 schedule service; real due deliveries woke the coordinator through the project inbox and mirrored replies; pause was a native deletion with a silent would-be due window; UI re-enable registered generation 2 (' + result.checksPassed + '/' + result.checksTotal + ' checks); evidence evidence/' + result.evidence,
+      errorMessage: (error) => 'project automations verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/automation.json, evidence/automation-*.png)',
     });
 
     async function restartWeb(generation, evidenceName = 'web-restart.json', envOverrides = null) {
@@ -1181,232 +1141,154 @@ async function main() {
       record.evidence.restart = { ...evidence, evidence: 'evidence/web-restart.json' };
     });
 
-    await step('automation-after-restart', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('automation-after-restart', 'restarted Web launch URL, origin or session cookie is missing');
-      if (!ownerShared.automation?.a?.id) throw new LaneError('automation-after-restart', 'automation flow did not record its persisted plans');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-automation-restart'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runAutomationAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'automation-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), scriptPath: path.join(runDirs.config, 'stub-script.json'), dshHome: runDirs.dshHome, launchUrl });
-        record.evidence.automationAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('automation-after-restart: fresh browser on restarted DSH Web showed active A, completed B and paused C reconciled; A fired its persisted generation-2 due and woke the coordinator; UI re-enable of paused C registered a fresh after plan that delivered and completed; final pause stopped A for remaining checks (' + result.checksPassed + '/' + result.checksTotal + ' checks); evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'automation-after-restart.json')); } catch {}
-        record.evidence.automationAfterRestart = { status: 'failed', evidence: 'evidence/automation-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((c) => !c.ok)?.map((c) => ({ name: c.name, actual: truncate(JSON.stringify(c.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('automation-after-restart', 'project automations verification after full DSH Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/automation-after-restart.json, evidence/automation-restart-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'automation-after-restart',
+      dir: 'automation-restart',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('automation-after-restart', 'restarted Web launch URL, origin or session cookie is missing');
+        if (!ownerShared.automation?.a?.id) throw new LaneError('automation-after-restart', 'automation flow did not record its persisted plans');
+      },
+      run: (page) => runAutomationAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'automation-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), scriptPath: path.join(runDirs.config, 'stub-script.json'), dshHome: runDirs.dshHome, launchUrl }),
+      success: (result) => 'automation-after-restart: fresh browser on restarted DSH Web showed active A, completed B and paused C reconciled; A fired its persisted generation-2 due and woke the coordinator; UI re-enable of paused C registered a fresh after plan that delivered and completed; final pause stopped A for remaining checks (' + result.checksPassed + '/' + result.checksTotal + ' checks); evidence evidence/' + result.evidence,
+      errorMessage: (error) => 'project automations verification after full DSH Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/automation-after-restart.json, evidence/automation-restart-*.png)',
     });
 
-    await step('owner-flow-after-restart', async () => {
-      if (!launchUrl || !sessionCookieHeader) throw new LaneError('owner-flow-after-restart', 'restarted Web launch URL or session cookie is missing');
-      if (!ownerShared.projectId || !ownerShared.taskId) throw new LaneError('owner-flow-after-restart', 'owner flow did not produce project/task ids');
-      let previousView = previousOwnerView;
-      try { previousView = readJsonFile(path.join(runDirs.evidence, 'state-before-restart.json')); } catch {}
-      if (!previousView) throw new LaneError('owner-flow-after-restart', 'evidence/state-before-restart.json is missing');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-restart'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runOwnerAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'owner-restart', previousView });
-        record.evidence.ownerFlowAfterRestart = { status: 'passed', projectId: result.projectId, taskId: result.taskId, workerIds: result.workerIds, checksPassed: result.checksPassed, evidence: 'evidence/' + result.evidence, screenshots: result.screenshots, stateFiles: ['evidence/state-before-restart.json', 'evidence/state-after-restart.json', 'evidence/state-final.json'] };
-        log(`owner-flow-after-restart: fresh browser on the restarted DSH Web verified project ${result.projectId} + task ${result.taskId} unchanged, then edited the task again; ${result.checksPassed} checks passed; evidence evidence/${result.evidence}`);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'owner-flow-after-restart.json')); } catch {}
-        record.evidence.ownerFlowAfterRestart = { status: 'failed', evidence: 'evidence/owner-flow-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 1500), screenshots: saved?.screenshots ?? {}, probes: saved?.probes ? Object.keys(saved.probes) : [] };
-        throw new LaneError('owner-flow-after-restart', `real UI verification after full DSH Web restart failed: ${truncate(String(error?.message ?? error), 900)} (evidence/owner-flow-after-restart.json, evidence/owner-restart-failure.png)`);
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    let previousView = previousOwnerView;
+    await browserStep({
+      name: 'owner-flow-after-restart',
+      dir: 'restart',
+      before() {
+        if (!launchUrl || !sessionCookieHeader) throw new LaneError('owner-flow-after-restart', 'restarted Web launch URL or session cookie is missing');
+        if (!ownerShared.projectId || !ownerShared.taskId) throw new LaneError('owner-flow-after-restart', 'owner flow did not produce project/task ids');
+        try { previousView = readJsonFile(path.join(runDirs.evidence, 'state-before-restart.json')); } catch {}
+        if (!previousView) throw new LaneError('owner-flow-after-restart', 'evidence/state-before-restart.json is missing');
+      },
+      run: (page) => runOwnerAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'owner-restart', previousView }),
+      passed: (result) => ({ status: 'passed', projectId: result.projectId, taskId: result.taskId, workerIds: result.workerIds, checksPassed: result.checksPassed, evidence: 'evidence/' + result.evidence, screenshots: result.screenshots, stateFiles: ['evidence/state-before-restart.json', 'evidence/state-after-restart.json', 'evidence/state-final.json'] }),
+      success: (result) => 'owner-flow-after-restart: fresh browser on the restarted DSH Web verified project ' + result.projectId + ' + task ' + result.taskId + ' unchanged, then edited the task again; ' + result.checksPassed + ' checks passed; evidence evidence/' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/owner-flow-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 1500), screenshots: saved?.screenshots ?? {}, probes: saved?.probes ? Object.keys(saved.probes) : [] }),
+      errorMessage: (error) => 'real UI verification after full DSH Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/owner-flow-after-restart.json, evidence/owner-restart-failure.png)',
     });
 
-    await step('project-chat-after-restart', async () => {
-      if (!launchUrl || !sessionCookieHeader) throw new LaneError('project-chat-after-restart', 'restarted Web launch URL or session cookie is missing');
-      if (!ownerShared.projectId || !ownerShared.chatSessionId) throw new LaneError('project-chat-after-restart', 'project chat flow did not record project/session ids');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-chat-restart'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runChatAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'chat-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome });
-        record.evidence.projectChatAfterRestart = { status: 'passed', projectId: result.projectId, sessionId: result.sessionId, checksPassed: result.checksPassed, checksTotal: result.checksTotal, evidence: 'evidence/' + result.evidence, screenshots: result.screenshots, streaming: result.streaming, toolCard: result.toolCard, stubTraffic: result.stubTraffic, events: result.events, sessionStore: result.sessionStore ?? null };
-        log(`project-chat-after-restart: fresh browser on the restarted DSH Web continued coordinator session ${result.sessionId} (same id), history intact, streamed a second tool-backed reply with plugin tool ${STUB_TOOL_NAME}; ${result.checksPassed}/${result.checksTotal} checks passed; evidence evidence/${result.evidence}`);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'project-chat-after-restart.json')); } catch {}
-        record.evidence.projectChatAfterRestart = { status: 'failed', evidence: 'evidence/project-chat-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 400) })) ?? [] };
-        throw new LaneError('project-chat-after-restart', `real UI project conversation verification after full DSH Web restart failed: ${truncate(String(error?.message ?? error), 900)} (evidence/project-chat-after-restart.json, evidence/chat-restart-failure.png)`);
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'project-chat-after-restart',
+      dir: 'chat-restart',
+      before() {
+        if (!launchUrl || !sessionCookieHeader) throw new LaneError('project-chat-after-restart', 'restarted Web launch URL or session cookie is missing');
+        if (!ownerShared.projectId || !ownerShared.chatSessionId) throw new LaneError('project-chat-after-restart', 'project chat flow did not record project/session ids');
+      },
+      run: (page) => runChatAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'chat-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome }),
+      passed: (result) => ({ status: 'passed', projectId: result.projectId, sessionId: result.sessionId, checksPassed: result.checksPassed, checksTotal: result.checksTotal, evidence: 'evidence/' + result.evidence, screenshots: result.screenshots, streaming: result.streaming, toolCard: result.toolCard, stubTraffic: result.stubTraffic, events: result.events, sessionStore: result.sessionStore ?? null }),
+      success: (result) => 'project-chat-after-restart: fresh browser on the restarted DSH Web continued coordinator session ' + result.sessionId + ' (same id), history intact, streamed a second tool-backed reply with plugin tool ' + STUB_TOOL_NAME + '; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/project-chat-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 400) })) ?? [] }),
+      errorMessage: (error) => 'real UI project conversation verification after full DSH Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/project-chat-after-restart.json, evidence/chat-restart-failure.png)',
     });
 
-    await step('mira-assistant-after-restart', async () => {
-      if (!launchUrl || !sessionCookieHeader) throw new LaneError('mira-assistant-after-restart', 'restarted Web launch URL or session cookie is missing');
-      if (!ownerShared.mira?.sessionId) throw new LaneError('mira-assistant-after-restart', 'mira-assistant flow did not record a hub session id');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-mira-restart'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runMiraAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'mira-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome });
-        record.evidence.miraAssistantAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('mira-assistant-after-restart: fresh browser on restarted DSH Web reopened hub session ' + result.sessionId + ' with identical history and persisted memory/settings, then streamed a memory+look-dependent reply in the same session (' + result.finalMessageCount + ' messages); ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'mira-assistant-after-restart.json')); } catch {}
-        record.evidence.miraAssistantAfterRestart = { status: 'failed', evidence: 'evidence/mira-assistant-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('mira-assistant-after-restart', 'real UI Mira verification after full DSH Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/mira-assistant-after-restart.json, evidence/mira-restart-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'mira-assistant-after-restart',
+      dir: 'mira-restart',
+      before() {
+        if (!launchUrl || !sessionCookieHeader) throw new LaneError('mira-assistant-after-restart', 'restarted Web launch URL or session cookie is missing');
+        if (!ownerShared.mira?.sessionId) throw new LaneError('mira-assistant-after-restart', 'mira-assistant flow did not record a hub session id');
+      },
+      run: (page) => runMiraAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'mira-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome }),
+      success: (result) => 'mira-assistant-after-restart: fresh browser on restarted DSH Web reopened hub session ' + result.sessionId + ' with identical history and persisted memory/settings, then streamed a memory+look-dependent reply in the same session (' + result.finalMessageCount + ' messages); ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence,
+      errorMessage: (error) => 'real UI Mira verification after full DSH Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/mira-assistant-after-restart.json, evidence/mira-restart-*.png)',
     });
 
-    await step('background-jobs-after-restart', async () => {
-      if (!launchUrl || !sessionCookieHeader) throw new LaneError('background-jobs-after-restart', 'restarted Web launch URL or session cookie is missing');
-      if (!ownerShared.background?.jobs?.length) throw new LaneError('background-jobs-after-restart', 'background-jobs flow did not record its job ledger');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-background-restart'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runBackgroundAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'background-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome, controlPath: path.join(runDir, 'control', 'stub-scenario.json'), launchUrl });
-        record.evidence.backgroundJobsAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('background-jobs-after-restart: fresh browser on restarted DSH Web still shows all ' + result.persistedJobs + ' job records and every persisted output (' + result.checksPassed + '/' + result.checksTotal + ' checks); foreground assistant replied in the same session');
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'background-jobs-after-restart.json')); } catch {}
-        record.evidence.backgroundJobsAfterRestart = { status: 'failed', evidence: 'evidence/background-jobs-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((c) => !c.ok)?.map((c) => ({ name: c.name, actual: truncate(JSON.stringify(c.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('background-jobs-after-restart', 'background jobs verification after full DSH Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/background-jobs-after-restart.json, evidence/background-restart-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'background-jobs-after-restart',
+      dir: 'background-restart',
+      before() {
+        if (!launchUrl || !sessionCookieHeader) throw new LaneError('background-jobs-after-restart', 'restarted Web launch URL or session cookie is missing');
+        if (!ownerShared.background?.jobs?.length) throw new LaneError('background-jobs-after-restart', 'background-jobs flow did not record its job ledger');
+      },
+      run: (page) => runBackgroundAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'background-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome, controlPath: path.join(runDir, 'control', 'stub-scenario.json'), launchUrl }),
+      success: (result) => 'background-jobs-after-restart: fresh browser on restarted DSH Web still shows all ' + result.persistedJobs + ' job records and every persisted output (' + result.checksPassed + '/' + result.checksTotal + ' checks); foreground assistant replied in the same session',
+      errorMessage: (error) => 'background jobs verification after full DSH Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/background-jobs-after-restart.json, evidence/background-restart-*.png)',
     });
 
-    await step('gitlab-integration', async () => {
-      if (!launchUrl || !sessionCookieHeader) throw new LaneError('gitlab-integration', 'restarted Web launch URL or session cookie is missing');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-gitlab'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runGitlabScenario(page, {
-          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'gitlab',
-          stubLogPath: path.join(runDirs.logs, 'model-stub.log'),
-          scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
-        });
-        record.evidence.gitlabIntegration = { status: 'passed', ...result };
-        log(`gitlab-integration: local mock GitLab configured through the real project form; Issue/MR read-back, task comment, external comment/status sync with coordinator summaries, offline error and retry recovery; ${result.checksPassed}/${result.checksTotal} checks passed; evidence ${result.evidence}`);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'gitlab-integration.json')); } catch {}
+    await browserStep({
+      name: 'gitlab-integration',
+      dir: 'gitlab',
+      before() {
+        if (!launchUrl || !sessionCookieHeader) throw new LaneError('gitlab-integration', 'restarted Web launch URL or session cookie is missing');
+      },
+      run: (page) => runGitlabScenario(page, {
+        evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'gitlab',
+        stubLogPath: path.join(runDirs.logs, 'model-stub.log'),
+        scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
+      }),
+      passed: (result) => ({ status: 'passed', ...result }),
+      success: (result) => 'gitlab-integration: local mock GitLab configured through the real project form; Issue/MR read-back, task comment, external comment/status sync with coordinator summaries, offline error and retry recovery; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence ' + result.evidence,
+      failed(error, saved) {
         const failure = typeof saved?.failure === 'string' ? saved.failure : saved?.failure?.message ?? String(error?.message ?? error);
-        record.evidence.gitlabIntegration = { status: 'failed', evidence: 'evidence/gitlab-integration.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(failure, 2500), screenshots: saved?.screenshots ?? [], failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('gitlab-integration', 'GitLab integration verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/gitlab-integration.json, evidence/gitlab-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+        return { status: 'failed', evidence: 'evidence/gitlab-integration.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(failure, 2500), screenshots: saved?.screenshots ?? [], failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+      },
+      errorMessage: (error) => 'GitLab integration verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/gitlab-integration.json, evidence/gitlab-*.png)',
     });
 
-    await step('task-execution', async () => {
-      if (!launchUrl || !sessionCookieHeader) throw new LaneError('task-execution', 'restarted Web launch URL or session cookie is missing');
-      let browser = null;
-      let page = null;
-      const restarts = [];
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-exec'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runExecution(page, {
-          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'exec',
-          stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome,
-          scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
-          restart: async (name) => {
-            const evidence = await restartWeb(undefined, 'exec-restart-' + name + '.json');
-            restarts.push({ name, file: 'evidence/exec-restart-' + name + '.json', generation: evidence.generation, oldPid: evidence.oldPid, newPid: evidence.newPid, oldExit: evidence.oldExit, sameContainer: evidence.sameContainer });
-            return { launchUrl, cookie: sessionCookieHeader };
-          },
-        });
-        record.evidence.taskExecution = { status: 'passed', ...result, restarts };
-        log(`task-execution: real worker session arrived, serial rounds delivered in its own worktree, pending-restart digest replayed once, running restart resumed and completed queued round; ${result.checksPassed}/${result.checksTotal} checks passed; evidence ${result.evidence}`);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'task-execution.json')); } catch {}
-        record.evidence.taskExecution = { status: 'failed', evidence: 'evidence/task-execution.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, restarts, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 500) })) ?? [] };
-        throw new LaneError('task-execution', `real DSH Web task execution verification failed: ${truncate(String(error?.message ?? error), 900)} (evidence/task-execution.json, evidence/exec-failure.png)`);
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    const executionRestarts = [];
+    await browserStep({
+      name: 'task-execution',
+      dir: 'exec',
+      before() {
+        if (!launchUrl || !sessionCookieHeader) throw new LaneError('task-execution', 'restarted Web launch URL or session cookie is missing');
+      },
+      run: (page) => runExecution(page, {
+        evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'exec',
+        stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome,
+        scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
+        restart: async (name) => {
+          const evidence = await restartWeb(undefined, 'exec-restart-' + name + '.json');
+          executionRestarts.push({ name, file: 'evidence/exec-restart-' + name + '.json', generation: evidence.generation, oldPid: evidence.oldPid, newPid: evidence.newPid, oldExit: evidence.oldExit, sameContainer: evidence.sameContainer });
+          return { launchUrl, cookie: sessionCookieHeader };
+        },
+      }),
+      passed: (result) => ({ status: 'passed', ...result, restarts: executionRestarts }),
+      success: (result) => 'task-execution: real worker session arrived, serial rounds delivered in its own worktree, pending-restart digest replayed once, running restart resumed and completed queued round; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence ' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/task-execution.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, restarts: executionRestarts, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 500) })) ?? [] }),
+      errorMessage: (error) => 'real DSH Web task execution verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/task-execution.json, evidence/exec-failure.png)',
     });
 
-    await step('files-attachments', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('files-attachments', 'Web origin, launch URL or session cookie is missing');
-      const execution = record.evidence.taskExecution;
-      if (!execution || execution.status !== 'passed' || !execution.projectId || !execution.threadId) throw new LaneError('files-attachments', 'task-execution did not record a project and task id for deliverable verification');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-files'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runFilesBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'files', dshHome: runDirs.dshHome, runDir, projectId: execution.projectId, taskId: execution.threadId });
+    await browserStep({
+      name: 'files-attachments',
+      dir: 'files',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('files-attachments', 'Web origin, launch URL or session cookie is missing');
+        const execution = record.evidence.taskExecution;
+        if (!execution || execution.status !== 'passed' || !execution.projectId || !execution.threadId) throw new LaneError('files-attachments', 'task-execution did not record a project and task id for deliverable verification');
+      },
+      run(page) {
+        const execution = record.evidence.taskExecution;
+        return runFilesBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'files', dshHome: runDirs.dshHome, runDir, projectId: execution.projectId, taskId: execution.threadId });
+      },
+      passed(result) {
         filesShared = result;
-        record.evidence.filesAttachments = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('files-attachments: native composer image+Markdown upload imported and registered, message card shows name/type/size with loaded thumbnail, shared files + task deliverables preview/download from real storage; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'files-attachments.json')); } catch {}
-        record.evidence.filesAttachments = { status: 'failed', evidence: 'evidence/files-attachments.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('files-attachments', 'real Web native attachments / files / deliverables verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/files-attachments.json, evidence/files-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+        return { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+      },
+      success: (result) => 'files-attachments: native composer image+Markdown upload imported and registered, message card shows name/type/size with loaded thumbnail, shared files + task deliverables preview/download from real storage; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence,
+      errorMessage: (error) => 'real Web native attachments / files / deliverables verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/files-attachments.json, evidence/files-*.png)',
     });
 
-    await step('device-observation-computers', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('device-observation-computers', 'Web origin, launch URL or session cookie is missing');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-device'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runDeviceBeforeRestart(page, {
-          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'device',
-          stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome, runDir,
-        });
+    await browserStep({
+      name: 'device-observation-computers',
+      dir: 'device',
+      evidenceFile: 'device.json',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('device-observation-computers', 'Web origin, launch URL or session cookie is missing');
+      },
+      run: (page) => runDeviceBeforeRestart(page, {
+        evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'device',
+        stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome, runDir,
+      }),
+      passed(result) {
         deviceShared = result.shared || { ...result };
-        record.evidence.deviceObservationComputers = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence, shared: undefined };
-        log('device-observation-computers: mock device enabled in UI, observations+PNG stored, window summary scheduled, retention saved, mock computer listed and ran a routed task, device screenshot question answered from searchable records, 截图来问 pasted a mock screenshot into the native composer; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'device.json')); } catch {}
-        record.evidence.deviceObservationComputers = { status: 'failed', evidence: 'evidence/device.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, phases: saved?.phases ?? [], failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('device-observation-computers', 'real Web device observation / computer / screenshot verification failed: ' + truncate(String(error?.message ?? error), 1200) + ' (evidence/device.json, evidence/device-*.png, logs/mock-device-t16.log)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+        return { status: 'passed', ...result, evidence: 'evidence/' + result.evidence, shared: undefined };
+      },
+      success: (result) => 'device-observation-computers: mock device enabled in UI, observations+PNG stored, window summary scheduled, retention saved, mock computer listed and ran a routed task, device screenshot question answered from searchable records, 截图来问 pasted a mock screenshot into the native composer; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/device.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, phases: saved?.phases ?? [], failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] }),
+      errorMessage: (error) => 'real Web device observation / computer / screenshot verification failed: ' + truncate(String(error?.message ?? error), 1200) + ' (evidence/device.json, evidence/device-*.png, logs/mock-device-t16.log)',
     });
 
     await step('files-web-restart', async () => {
@@ -1423,129 +1305,80 @@ async function main() {
       }
     });
 
-    await step('files-attachments-after-restart', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('files-attachments-after-restart', 'restarted Web launch URL or session cookie is missing');
-      if (!filesShared) throw new LaneError('files-attachments-after-restart', 'files flow did not complete before the full Web restart');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-files-after-restart'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runFilesAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'files-restart', dshHome: runDirs.dshHome, runDir, shared: filesShared });
-        record.evidence.filesAttachmentsAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('files-attachments-after-restart: new browser on the restarted Web shows the native attachments, shared files list, task deliverables, previews and downloads; after page refresh the same bytes are still served from the profile; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'files-attachments-after-restart.json')); } catch {}
-        record.evidence.filesAttachmentsAfterRestart = { status: 'failed', evidence: 'evidence/files-attachments-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('files-attachments-after-restart', 'real Web files/deliverables persistence after full Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/files-attachments-after-restart.json, evidence/files-restart-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
-    });
-    await step('device-observation-computers-after-restart', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('device-observation-computers-after-restart', 'restarted Web launch URL or session cookie is missing');
-      if (!deviceShared) throw new LaneError('device-observation-computers-after-restart', 'device flow did not complete before the full Web restart');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-device-after-restart'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runDeviceAfterRestart(page, {
-          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'device',
-          stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome, runDir, shared: deviceShared,
-        });
-        record.evidence.deviceObservationComputersAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('device-observation-computers-after-restart: refreshed Web still shows mock observations+image, scheduled summary, saved retention dialog, searchable screenshot/observation contents in assistant history, and the online mock computer and its routed task reply; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'device-after-restart.json')); } catch {}
-        record.evidence.deviceObservationComputersAfterRestart = { status: 'failed', evidence: 'evidence/device-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, phases: saved?.phases ?? [], failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('device-observation-computers-after-restart', 'real Web device observation / computer / screenshot persistence after full Web restart failed: ' + truncate(String(error?.message ?? error), 1200) + ' (evidence/device-after-restart.json, evidence/device-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'files-attachments-after-restart',
+      dir: 'files-after-restart',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('files-attachments-after-restart', 'restarted Web launch URL or session cookie is missing');
+        if (!filesShared) throw new LaneError('files-attachments-after-restart', 'files flow did not complete before the full Web restart');
+      },
+      run: (page) => runFilesAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'files-restart', dshHome: runDirs.dshHome, runDir, shared: filesShared }),
+      success: (result) => 'files-attachments-after-restart: new browser on the restarted Web shows the native attachments, shared files list, task deliverables, previews and downloads; after page refresh the same bytes are still served from the profile; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence,
+      errorMessage: (error) => 'real Web files/deliverables persistence after full Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/files-attachments-after-restart.json, evidence/files-restart-*.png)',
     });
 
-    await step('collab', async () => {
-      if (!launchUrl || !sessionCookieHeader) throw new LaneError('collab', 'restarted Web launch URL or session cookie is missing');
-      let browser = null;
-      let page = null;
-      const restarts = [];
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-collab'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runCollab(page, {
-          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'collab',
-          stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome,
-          scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
-          restart: async (name) => {
-            const evidence = await restartWeb(undefined, 'collab-restart-' + name + '.json', { MIRA_DIGEST_QUIET_MS: '1500', MIRA_DIGEST_MAX_MS: '6000' });
-            restarts.push({ name, file: 'evidence/collab-restart-' + name + '.json', generation: evidence.generation, oldPid: evidence.oldPid, newPid: evidence.newPid, oldExit: evidence.oldExit, sameContainer: evidence.sameContainer, envOverrides: evidence.envOverrides });
-            return { launchUrl, cookie: sessionCookieHeader };
-          },
-        });
-        record.evidence.collab = { status: 'passed', ...result, restarts };
-        log('collab: real DSH 0.3 worker session accepted a mid-round Web steer (delivered/processed receipts), a real subagent showed running then persisted after restart, and the quiet task digest woke the coordinator who wrote a follow-up back into the same task conversation; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence ' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'collab.json')); } catch {}
-        record.evidence.collab = { status: 'failed', evidence: 'evidence/collab.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, restarts, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 500) })) ?? [] };
-        throw new LaneError('collab', 'real DSH Web collaboration verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/collab.json, evidence/collab-failure.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'device-observation-computers-after-restart',
+      dir: 'device-after-restart',
+      evidenceFile: 'device-after-restart.json',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('device-observation-computers-after-restart', 'restarted Web launch URL or session cookie is missing');
+        if (!deviceShared) throw new LaneError('device-observation-computers-after-restart', 'device flow did not complete before the full Web restart');
+      },
+      run: (page) => runDeviceAfterRestart(page, {
+        evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'device',
+        stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome, runDir, shared: deviceShared,
+      }),
+      success: (result) => 'device-observation-computers-after-restart: refreshed Web still shows mock observations+image, scheduled summary, saved retention dialog, searchable screenshot/observation contents in assistant history, and the online mock computer and its routed task reply; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/device-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, phases: saved?.phases ?? [], failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] }),
+      errorMessage: (error) => 'real Web device observation / computer / screenshot persistence after full Web restart failed: ' + truncate(String(error?.message ?? error), 1200) + ' (evidence/device-after-restart.json, evidence/device-*.png)',
     });
 
-    await step('role-isolation', async () => {
-      if (!launchUrl || !sessionCookieHeader) throw new LaneError('role-isolation', 'restarted Web launch URL or session cookie is missing');
-      if (!ownerShared.projectId || !ownerShared.taskId) throw new LaneError('role-isolation', 'owner flow did not produce project/task ids');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-role'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runRoleIsolation(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'role', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome });
-        record.evidence.roleIsolation = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('role-isolation: real coordinator/member/Mira model requests observed (' + JSON.stringify(result.roles) + '); coordinator/member offered no hub_* tools, Mira offered hub tools (including hub_about_remember) and no project role tools; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'role-isolation.json')); } catch {}
-        record.evidence.roleIsolation = { status: 'failed', evidence: 'evidence/role-isolation.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('role-isolation', 'real UI hub/project tool role isolation failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/role-isolation.json, evidence/role-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    const collabRestarts = [];
+    await browserStep({
+      name: 'collab',
+      dir: 'collab',
+      before() {
+        if (!launchUrl || !sessionCookieHeader) throw new LaneError('collab', 'restarted Web launch URL or session cookie is missing');
+      },
+      run: (page) => runCollab(page, {
+        evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'collab',
+        stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome,
+        scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
+        restart: async (name) => {
+          const evidence = await restartWeb(undefined, 'collab-restart-' + name + '.json', { MIRA_DIGEST_QUIET_MS: '1500', MIRA_DIGEST_MAX_MS: '6000' });
+          collabRestarts.push({ name, file: 'evidence/collab-restart-' + name + '.json', generation: evidence.generation, oldPid: evidence.oldPid, newPid: evidence.newPid, oldExit: evidence.oldExit, sameContainer: evidence.sameContainer, envOverrides: evidence.envOverrides });
+          return { launchUrl, cookie: sessionCookieHeader };
+        },
+      }),
+      passed: (result) => ({ status: 'passed', ...result, restarts: collabRestarts }),
+      success: (result) => 'collab: real DSH 0.3 worker session accepted a mid-round Web steer (delivered/processed receipts), a real subagent showed running then persisted after restart, and the quiet task digest woke the coordinator who wrote a follow-up back into the same task conversation; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence ' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/collab.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, restarts: collabRestarts, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 500) })) ?? [] }),
+      errorMessage: (error) => 'real DSH Web collaboration verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/collab.json, evidence/collab-failure.png)',
     });
 
-    await step('connectors', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('connectors', 'Web origin, launch URL or session cookie is missing before connector flow');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-connectors'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runConnectorsBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'connectors', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), mockLogPath: path.join(runDirs.logs, 'connector-mock.log'), dshHome: runDirs.dshHome, controlPath: path.join(runDir, 'control', 'connector-scenario.json'), launchUrl });
-        record.evidence.connectors = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('connectors: real UI enabled read-only Feishu and mail mocks; Feishu first/incremental polls, mail timeout isolated with retry and recovery, dedupe + mail tombstone retention, read-only source panel, Mira hub_search and next_step card in 待你决定/today, Feishu HTTP 500 isolation, UI pause/re-enable; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'connectors.json')); } catch {}
-        record.evidence.connectors = { status: 'failed', evidence: 'evidence/connectors.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('connectors', 'real UI read-only connector verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/connectors.json, evidence/connectors-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'role-isolation',
+      dir: 'role',
+      before() {
+        if (!launchUrl || !sessionCookieHeader) throw new LaneError('role-isolation', 'restarted Web launch URL or session cookie is missing');
+        if (!ownerShared.projectId || !ownerShared.taskId) throw new LaneError('role-isolation', 'owner flow did not produce project/task ids');
+      },
+      run: (page) => runRoleIsolation(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'role', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome }),
+      success: (result) => 'role-isolation: real coordinator/member/Mira model requests observed (' + JSON.stringify(result.roles) + '); coordinator/member offered no hub_* tools, Mira offered hub tools (including hub_about_remember) and no project role tools; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence,
+      errorMessage: (error) => 'real UI hub/project tool role isolation failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/role-isolation.json, evidence/role-*.png)',
+    });
+
+    await browserStep({
+      name: 'connectors',
+      dir: 'connectors',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('connectors', 'Web origin, launch URL or session cookie is missing before connector flow');
+      },
+      run: (page) => runConnectorsBeforeRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'connectors', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), mockLogPath: path.join(runDirs.logs, 'connector-mock.log'), dshHome: runDirs.dshHome, controlPath: path.join(runDir, 'control', 'connector-scenario.json'), launchUrl }),
+      success: (result) => 'connectors: real UI enabled read-only Feishu and mail mocks; Feishu first/incremental polls, mail timeout isolated with retry and recovery, dedupe + mail tombstone retention, read-only source panel, Mira hub_search and next_step card in 待你决定/today, Feishu HTTP 500 isolation, UI pause/re-enable; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/connectors.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] }),
+      errorMessage: (error) => 'real UI read-only connector verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/connectors.json, evidence/connectors-*.png)',
     });
 
     await step('connectors-restart', async () => {
@@ -1562,29 +1395,20 @@ async function main() {
       log('connectors-restart: restarted DSH Web generation ' + evidence.generation + ' (old pid ' + evidence.oldPid + ' -> new pid ' + evidence.newPid + '); local connector mocks and /verify kept running; evidence evidence/connectors-restart.json');
     });
 
-    await step('connectors-after-restart', async () => {
-      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('connectors-after-restart', 'restarted Web origin, launch URL or session cookie is missing');
-      if (!ownerShared.connectors) throw new LaneError('connectors-after-restart', 'connector flow did not save its expected state before restart');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-connectors-restart'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runConnectorsAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'connectors-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), mockLogPath: path.join(runDirs.logs, 'connector-mock.log'), dshHome: runDirs.dshHome, controlPath: path.join(runDir, 'control', 'connector-scenario.json'), launchUrl });
-        record.evidence.connectorsAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('connectors-after-restart: after a full DSH Web process restart, Feishu remained enabled/ready and mail paused with the same records, policies and source text; Mira search still saw pulled material; UI re-enabling mail synced without duplicates and Feishu resumed polling; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'connectors-after-restart.json')); } catch {}
-        record.evidence.connectorsAfterRestart = { status: 'failed', evidence: 'evidence/connectors-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('connectors-after-restart', 'read-only connector verification after full Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/connectors-after-restart.json, evidence/connectors-restart-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'connectors-after-restart',
+      dir: 'connectors-restart',
+      before() {
+        if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('connectors-after-restart', 'restarted Web origin, launch URL or session cookie is missing');
+        if (!ownerShared.connectors) throw new LaneError('connectors-after-restart', 'connector flow did not save its expected state before restart');
+      },
+      run: (page) => runConnectorsAfterRestart(page, { evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, shared: ownerShared, prefix: 'connectors-restart', stubLogPath: path.join(runDirs.logs, 'model-stub.log'), mockLogPath: path.join(runDirs.logs, 'connector-mock.log'), dshHome: runDirs.dshHome, controlPath: path.join(runDir, 'control', 'connector-scenario.json'), launchUrl }),
+      success: (result) => 'connectors-after-restart: after a full DSH Web process restart, Feishu remained enabled/ready and mail paused with the same records, policies and source text; Mira search still saw pulled material; UI re-enabling mail synced without duplicates and Feishu resumed polling; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/connectors-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] }),
+      errorMessage: (error) => 'read-only connector verification after full Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/connectors-after-restart.json, evidence/connectors-restart-*.png)',
     });
 
+    const externalRestarts = [];
     await step('startup-log-check', async () => {
       const logPath = path.join(runDir, WEB_LOG_PATH);
       if (!fs.existsSync(logPath)) throw new LaneError('startup-log', 'DSH Web log is missing: ' + WEB_LOG_PATH);
@@ -1626,36 +1450,26 @@ async function main() {
       log(`DSH Web log clean: ${lines.length} line(s), 0 error/plugin-load/dependency/registration matches, process running, listening line present`);
     });
 
-    await step('external-runners', async () => {
-      if (!launchUrl || !sessionCookieHeader) throw new LaneError('external-runners', 'restarted Web launch URL or session cookie is missing');
-      let browser = null;
-      let page = null;
-      const restarts = [];
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-external'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runExternalRunners(page, {
-          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'external',
-          controlPath: path.join(runDir, 'control'), externalStubLogPath: path.join(runDirs.logs, 'external-cli-stub.jsonl'),
-          scriptPath: path.join(runDirs.config, 'stub-script.json'), stubLogPath: path.join(runDirs.logs, 'model-stub.log'), runDir,
-          restart: async (name) => {
-            const evidence = await restartWeb(undefined, 'external-restart-' + name + '.json');
-            restarts.push({ name, file: 'evidence/external-restart-' + name + '.json', generation: evidence.generation, oldPid: evidence.oldPid, newPid: evidence.newPid, oldExit: evidence.oldExit, sameContainer: evidence.sameContainer });
-            return { launchUrl, cookie: sessionCookieHeader };
-          },
-        });
-        record.evidence.externalRunners = { status: 'passed', ...result, restarts };
-        log(`external-runners: Claude Code and Codex members configured through 「由谁执行」 with local /verify/bin stubs; handoff (instructions/role/workspace), sign-in and failed-exit notices with retry, queued message delivered to the resumed session, result written back to tasks and persisted across full Web restarts; ${result.checksPassed}/${result.checksTotal} checks passed; evidence ${result.evidence}`);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'external-runners.json')); } catch {}
-        record.evidence.externalRunners = { status: 'failed', evidence: 'evidence/external-runners.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, restarts, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
-        throw new LaneError('external-runners', `real DSH Web external runner (Claude Code / Codex) verification failed: ${truncate(String(error?.message ?? error), 900)} (evidence/external-runners.json, evidence/external-*.png)`);
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'external-runners',
+      dir: 'external',
+      before() {
+        if (!launchUrl || !sessionCookieHeader) throw new LaneError('external-runners', 'restarted Web launch URL or session cookie is missing');
+      },
+      run: (page) => runExternalRunners(page, {
+        evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'external',
+        controlPath: path.join(runDir, 'control'), externalStubLogPath: path.join(runDirs.logs, 'external-cli-stub.jsonl'),
+        scriptPath: path.join(runDirs.config, 'stub-script.json'), stubLogPath: path.join(runDirs.logs, 'model-stub.log'), runDir,
+        restart: async (name) => {
+          const evidence = await restartWeb(undefined, 'external-restart-' + name + '.json');
+          externalRestarts.push({ name, file: 'evidence/external-restart-' + name + '.json', generation: evidence.generation, oldPid: evidence.oldPid, newPid: evidence.newPid, oldExit: evidence.oldExit, sameContainer: evidence.sameContainer });
+          return { launchUrl, cookie: sessionCookieHeader };
+        },
+      }),
+      passed: (result) => ({ status: 'passed', ...result, restarts: externalRestarts }),
+      success: (result) => 'external-runners: Claude Code and Codex members configured through 「由谁执行」 with local /verify/bin stubs; handoff (instructions/role/workspace), sign-in and failed-exit notices with retry, queued message delivered to the resumed session, result written back to tasks and persisted across full Web restarts; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence ' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/external-runners.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, restarts: externalRestarts, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] }),
+      errorMessage: (error) => 'real DSH Web external runner (Claude Code / Codex) verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/external-runners.json, evidence/external-*.png)',
     });
 
     await step('isolation-evidence', async () => {
@@ -1700,30 +1514,20 @@ async function main() {
       log('isolation evidence validated: docker inspect (initial + final) and in-container env/mountinfo both pass');
     });
 
-    await step('model-selection', async () => {
-      if (!launchUrl || !sessionCookieHeader) throw new LaneError('model-selection', 'restarted Web launch URL or session cookie is missing');
-      let browser = null;
-      let page = null;
-      try {
-        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-model'), headless: true });
-        page = await browser.newPage();
-        await page.goto(launchUrl, { timeoutMs: 60000 });
-        const result = await runModelSelection(page, {
-          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'model',
-          stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome,
-          scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
-        });
-        record.evidence.modelSelection = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
-        log('model-selection: real 0.3 catalog listed and member effort saved; native session menu switched model mid-stream (next step used alt model) then model+effort high mid-stream (next step used think/high); avatars/tags/task controls matched actual requests and choices survived reload; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence);
-      } catch (error) {
-        let saved = null;
-        try { saved = readJsonFile(path.join(runDirs.evidence, 'model-selection.json')); } catch {}
-        record.evidence.modelSelection = { status: 'failed', evidence: 'evidence/model-selection.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600), expected: truncate(JSON.stringify(check.expected ?? null), 300) })) ?? [] };
-        throw new LaneError('model-selection', 'real UI model catalog / reasoning effort verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/model-selection.json, evidence/model-*.png)');
-      } finally {
-        try { if (page) await page.close(); } catch {}
-        try { if (browser) await browser.close(); } catch {}
-      }
+    await browserStep({
+      name: 'model-selection',
+      dir: 'model',
+      before() {
+        if (!launchUrl || !sessionCookieHeader) throw new LaneError('model-selection', 'restarted Web launch URL or session cookie is missing');
+      },
+      run: (page) => runModelSelection(page, {
+        evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'model',
+        stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome,
+        scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
+      }),
+      success: (result) => 'model-selection: real 0.3 catalog listed and member effort saved; native session menu switched model mid-stream (next step used alt model) then model+effort high mid-stream (next step used think/high); avatars/tags/task controls matched actual requests and choices survived reload; ' + result.checksPassed + '/' + result.checksTotal + ' checks passed; evidence evidence/' + result.evidence,
+      failed: (error, saved) => ({ status: 'failed', evidence: 'evidence/model-selection.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600), expected: truncate(JSON.stringify(check.expected ?? null), 300) })) ?? [] }),
+      errorMessage: (error) => 'real UI model catalog / reasoning effort verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/model-selection.json, evidence/model-*.png)',
     });
   } catch (error) {
     record.failure ??= { step: record.currentStep ?? 'unknown', kind: error?.kind ?? 'error', message: String(error?.message ?? error) };

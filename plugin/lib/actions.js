@@ -14,7 +14,7 @@ import { ownerIcon } from './project-icons.js'
 import { EXTERNAL_PROVIDERS, RUNTIME_LABELS, runnerSlot } from './external-runtime.js'
 import { COMPUTER_PLATFORMS, HOST, placeOf } from './computers.js'
 import { normalizeGitlab } from './gitlab.js'
-import { normalizeMembers, reasoningEffortOf } from './members.js'
+import { normalizeMembers, reasoningEffortOf, sameSelection, selectionOf } from './members.js'
 
 const MAX_TEXT = 20_000
 const NOTIFY_COORDINATOR = new Set(['review_ready', 'failed', 'done', 'blocked'])
@@ -294,10 +294,10 @@ export class Actions {
       const offered = catalog.groups?.find(g => g.id === provider)?.models.find(m => m.id === model)
       if (!offered) throw new Error(`模型不可用：${provider}/${model}；请从当前模型列表选择`)
       const effort = reasoningEffortOf(offered, reasoningEffort)
-      selection = { provider, model, ...(effort ? { reasoningEffort: effort } : {}) }
+      selection = selectionOf({ provider, model, reasoningEffort: effort })
     }
     const before = thread.modelSelection ?? null
-    if (before?.provider === selection?.provider && before?.model === selection?.model && (before?.reasoningEffort ?? null) === (selection?.reasoningEffort ?? null)) return { ok: true, unchanged: true, modelSelection: before }
+    if (sameSelection(before, selection)) return { ok: true, unchanged: true, modelSelection: before }
     this.store.append(projectId, { type: 'thread.model', threadId, modelSelection: selection, by: { kind: 'human', id: 'owner' } })
     this.driver.syncModel?.(projectId, workerKey(threadId))
     return { ok: true, modelSelection: selection }

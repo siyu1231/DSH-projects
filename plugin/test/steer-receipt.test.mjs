@@ -26,6 +26,18 @@ function world(t) {
   return { root, store, projectId, driver, agent, got, say, message }
 }
 
+/** A world with unread work and a coordinator slot waiting for its next wake. */
+function midRound(t) {
+  const w = world(t)
+  w.say('先做这个')
+  const slot = { timer: null, running: true, again: false, wokenThrough: 0 }
+  w.driver.slots.set(`${w.projectId}|coordinator`, slot)
+  w.driver.ensureAgent = async () => ({ agent: w.agent, continuity: false })
+  w.driver.registerScoped = () => {}
+  w.agent.status = 'idle'
+  return { w, slot }
+}
+
 test('a steer is handed in with a delivered receipt, and only DSH claiming it marks it processed', t => {
   const w = world(t)
   w.driver.turns.set('session-c', { projectId: w.projectId, key: 'coordinator', platform: false, replied: false, readThrough: 0 })
@@ -50,13 +62,7 @@ test('a steer is handed in with a delivered receipt, and only DSH claiming it ma
 })
 
 test('a steer arriving as the round closes is given back even when that round answered: DSH never claimed it', async t => {
-  const w = world(t)
-  w.say('先做这个')
-  const slot = { timer: null, running: true, again: false, wokenThrough: 0 }
-  w.driver.slots.set(`${w.projectId}|coordinator`, slot)
-  w.driver.ensureAgent = async () => ({ agent: w.agent, continuity: false })
-  w.driver.registerScoped = () => {}
-  w.agent.status = 'idle'
+  const { w, slot } = midRound(t)
   let rounds = 0, said, steerId; const states = []
   w.agent.whenIdle = async () => {
     w.agent.status = 'running'
@@ -84,13 +90,7 @@ test('a steer arriving as the round closes is given back even when that round an
 })
 
 test('a steer DSH discards is marked discarded and given back to the wake loop', async t => {
-  const w = world(t)
-  w.say('先做这个')
-  const slot = { timer: null, running: true, again: false, wokenThrough: 0 }
-  w.driver.slots.set(`${w.projectId}|coordinator`, slot)
-  w.driver.ensureAgent = async () => ({ agent: w.agent, continuity: false })
-  w.driver.registerScoped = () => {}
-  w.agent.status = 'idle'
+  const { w, slot } = midRound(t)
   let rounds = 0, said, steerId; const states = []
   w.agent.whenIdle = async () => {
     w.agent.status = 'running'
@@ -146,4 +146,3 @@ test('words typed into a task\'s own DSH Session mid-round get a receipt from DS
   const idle = { id: 'session-x', session: { id: 'session-x' }, status: 'idle' }
   assert.equal(w.driver.trackTypedSteer(idle, { ...typed, id: 'dsh-typed-2' }, { ...receipt, messageId: 'm_other' }), false)
 })
-

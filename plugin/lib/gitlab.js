@@ -39,6 +39,10 @@ export class GitLabWorkflow {
     this.stopped = false
     this.publishReadbackDelays = options.publishReadbackDelays ?? [200, 600, 1600, 3000]
     this.pollIntervalMs = options.pollIntervalMs ?? 15_000
+    this.pollMaxIntervalMs = options.pollMaxIntervalMs ?? null
+    this.timers = options.timers ?? { setTimeout, clearTimeout }
+    this.pollFailures = 0
+    this.pollTimer = null
     this.polling = false
   }
 
@@ -121,7 +125,7 @@ export class GitLabWorkflow {
     if (!expected.length || !destinations.length || destinations.some(url => !url || !expected.includes(url))) throw new Error('Git remote 的推送地址与 GitLab 项目仓库不符，请检查 remote 和 pushurl')
   }
 
-  async request(config, endpoint, method = 'GET', body) {
+  async requestPage(config, endpoint, method = 'GET', body) {
     const token = this.env[config.tokenEnv]
     if (!token) throw new Error(`DSH 环境缺少 ${config.tokenEnv}，未发送 GitLab 请求`)
     let response
@@ -137,7 +141,27 @@ export class GitLabWorkflow {
     }
     const data = await response.json().catch(() => ({}))
     if (!response.ok) throw new Error(`GitLab HTTP ${response.status}：${JSON.stringify(data.message ?? data.error ?? data).slice(0, 300)}`)
-    return data
+    return { data, nextPage: response.headers?.get?.('x-next-page')?.trim() || null }
+  }
+
+  async request(config, endpoint, method = 'GET', body) {
+    return (await this.requestPage(config, endpoint, method, body)).data
+  }
+
+  // ponytail: follows GitLab's x-next-page link; switch to keyset pagination only if the API stops offering it.
+  async allNotes(config, path, iid) {
+    const items = []
+    let page = 1
+    while (page) {
+      const { data, nextPage } = await this.requestPage(config, `/${path}/${iid}/notes?per_page=100&order_by=created_at&sort=asc&page=${page}`)
+      if (!Array.isArray(data)) throw new Error('GitLab 返回的评论列表无效')
+      items.push(...data)
+      if (!nextPage) break
+      const next = Number(nextPage)
+      if (!Number.isInteger(next) || next <= page) throw new Error('GitLab 返回的分页信息无效')
+      page = next
+    }
+    return items
   }
 
   async publish(projectId, threadId) {
@@ -275,8 +299,7 @@ export class GitLabWorkflow {
     return this.serial(project.id, thread.id, async () => {
       try {
         const issue = this.issueFields(config, await this.request(config, `/issues/${iid}`), iid)
-        const notes = await this.request(config, `/issues/${iid}/notes?per_page=100&order_by=created_at&sort=asc`)
-        if (!Array.isArray(notes)) throw new Error('GitLab 返回的评论列表无效')
+        const notes = await this.allNotes(config, 'issues', iid)
         const cursor = notes.reduce((max, note) => Number.isInteger(Number(note?.id)) ? Math.max(max, Number(note.id)) : max, 0)
         this.record(project, thread, 'gitlab.issue.linked', { issue, cursor })
         return { ok: true, issue }
@@ -350,15 +373,15 @@ export class GitLabWorkflow {
       return { ok: true, ...(mr ? { remote: mr } : {}), ...(issue ? { issue } : {}) }
     } catch (error) {
       const message = this.clean(error, config)
-      this.record(project, thread, 'gitlab.sync.failed', { error: message })
+      // One failure event per distinct error until a success clears the outage; manual retries still throw the fresh error.
+      if (thread.gitlab?.sync?.error !== message) this.record(project, thread, 'gitlab.sync.failed', { error: message })
       throw new Error(message)
     }
   }
 
   async syncNotes(config, project, thread, target, iid) {
     const path = target === 'issue' ? 'issues' : 'merge_requests'
-    const notes = await this.request(config, `/${path}/${iid}/notes?per_page=100&order_by=created_at&sort=asc`)
-    if (!Array.isArray(notes)) throw new Error('GitLab 返回的评论列表无效')
+    const notes = await this.allNotes(config, path, iid)
     const key = `${target}:${iid}`
     let cursor = Number(this.store.get(project.id).threads.get(thread.id)?.gitlab?.notes?.[key] ?? 0)
     for (const item of notes) {
@@ -423,12 +446,32 @@ export class GitLabWorkflow {
       task?.catch(error => this.logger.warn('mira-projects: GitLab workflow', error.message))
     })
     this.recover().catch(error => this.logger.warn('mira-projects: GitLab recovery', error.message))
-    const timer = setInterval(() => {
+    const base = Math.max(50, this.pollIntervalMs)
+    const cap = Math.max(base, this.pollMaxIntervalMs ?? base * 16)
+    const schedule = () => {
+      if (this.stopped) return
+      const wait = Math.min(cap, base * 2 ** Math.min(this.pollFailures, 30))
+      this.pollTimer = this.timers.setTimeout(run, wait)
+      this.pollTimer?.unref?.()
+    }
+    const run = async () => {
+      this.pollTimer = null
       if (this.stopped || this.polling) return
       this.polling = true
-      this.syncAll().catch(error => this.logger.warn('mira-projects: GitLab sync', error.message)).finally(() => { this.polling = false })
-    }, Math.max(50, this.pollIntervalMs))
-    timer.unref?.()
-    return () => { this.stopped = true; off(); clearInterval(timer); this.abort.abort() }
+      let failed = false
+      try {
+        const results = await this.syncAll()
+        failed = results.some(result => result.status === 'rejected')
+      } catch (error) {
+        failed = true
+        this.logger.warn('mira-projects: GitLab sync', error.message)
+      } finally {
+        this.polling = false
+      }
+      this.pollFailures = failed ? this.pollFailures + 1 : 0
+      schedule()
+    }
+    schedule()
+    return () => { this.stopped = true; off(); if (this.pollTimer != null) this.timers.clearTimeout(this.pollTimer); this.pollTimer = null; this.abort.abort() }
   }
 }
