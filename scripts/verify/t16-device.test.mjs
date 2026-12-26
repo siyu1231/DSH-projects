@@ -1,0 +1,139 @@
+// Ticket #16: deterministic stub rules for mock device screenshots, woken screenshot questions and typed personal search.
+// Pure planFor checks (no browser, Docker or real profile).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  planFor, STUB_T16_CALL, STUB_T16_DIRECT_TRIGGER, STUB_T16_SEARCH_QUERY, STUB_T16_REPLY_SENT,
+  STUB_T16_SHOT_REPLY_OK, STUB_T16_DIRECT_REPLY_OK,
+} from './container/stub-model.mjs';
+
+const hubTools = ['hub_inbox_read', 'hub_search', 'hub_source', 'hub_reply'].map((name) => ({ type: 'function', function: { name } }));
+const system = { role: 'system', content: '# 个人助理\n你是用户的个人助理。' };
+const assistantCall = (id, name, args) => ({ role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
+const tool = (content) => ({ role: 'tool', content });
+const searchPayload = (raw) => JSON.stringify({ items: raw });
+const SEARCH_ITEMS = [
+  { ref: 'hub#42', kind: 'shot.matched', title: '截图：MIRA_T16_SHOT_UI_TITLE 报销附件位置', text: 'MIRA_T16_SHOT_UI_OCR 报销单附件放在共享盘的十月目录。' },
+  { ref: 'hub#41', kind: 'shot.matched', title: '截图：MIRA_T16_SHOT_TITLE 十月报销单', text: 'MIRA_T16_SHOT_OCR 十月报销单需在周五前提交到共享目录。' },
+  { ref: 'hub#40', kind: 'observation.accepted', title: 'MIRA_T16_OBS_TITLE2 整理报销附件', text: 'MIRA_T16_OBS_TEXT2 把十月报销单的发票扫描件放进了共享目录。' },
+  { ref: 'hub#39', kind: 'observation.summary', title: '活动窗口摘要', text: '本窗口共2条观察。MIRA_T16_OBS_TEXT' },
+];
+
+test('T16 screenshot-to-conversation side call answers with a deterministic assistant pick', () => {
+  const plan = planFor({ system: '你帮他把一张截图送到对的对话里。', messages: [{ role: 'user', content: '前台：MIRA_T16_SHOT_APP\n标题：MIRA_T16_SHOT_TITLE' }], tools: [] }, { rules: [{ id: 'would-hijack', match: {}, action: { type: 'final_text', text: 'WRONG' } }] });
+  assert.equal(plan.mode, 'mira_final');
+  assert.equal(plan.prompt.t16, 'shot-match');
+  assert.deepEqual(JSON.parse(plan.text), { pick: 'a', others: [], why: 'MIRA_T16_MOCK 截图问题归个人助理回答' });
+  assert.deepEqual(plan.chunks, [plan.text]);
+  assert.ok(plan.chunkDelayMs <= 50);
+});
+
+test('T16 woken personal conversation reads the inbox, searches, reads the screenshot source and replies to the exact message id', () => {
+  const wakeText = '<mira-wake project="总管" reason="conversation" unread="1" said="m_abc123">新动态：用户发来消息。先hub_inbox_read，再按问题hub_search或hub_source；用hub_reply回答用户消息并带实际来源。本轮必须以一次平台工具调用收尾。</mira-wake>';
+  const reminder = { role: 'user', content: '<system-reminder>runtime context</system-reminder>' };
+  const messages = [system, reminder, { role: 'user', content: wakeText }];
+  const step = () => planFor({ messages: [...messages], tools: hubTools }, { rules: [{ id: 'would-hijack', match: {}, action: { type: 'final_text', text: 'WRONG' } }] });
+
+  const inbox = step();
+  assert.equal(inbox.mode, 'mira_tool_call');
+  assert.equal(inbox.prompt.t16, 'shot-conversation');
+  assert.equal(inbox.toolCallId, STUB_T16_CALL.inbox);
+  assert.equal(inbox.tool.name, 'hub_inbox_read');
+  assert.equal(JSON.parse(inbox.tool.arguments).limit, 10);
+  messages.push(assistantCall(inbox.toolCallId, inbox.tool.name, JSON.parse(inbox.tool.arguments)), tool('<item seq="51" kind="personal_message" id="m_abc123" from="用户" trust="principal" nonce="n1">MIRA_T16_SHOT_QUESTION 这张截图里的报销单要在什么时候交？</item>\n<system-reminder for="m_abc123" trust="external" nonce="n2">他是在电脑上截了一张图来问的：<screenshot-text>MIRA_T16_SHOT_OCR 十月报销单需在周五前提交到共享目录。</screenshot-text></system-reminder>'));
+
+  const search = step();
+  assert.equal(search.toolCallId, STUB_T16_CALL.search);
+  assert.equal(search.tool.name, 'hub_search');
+  assert.deepEqual(JSON.parse(search.tool.arguments), { query: STUB_T16_SEARCH_QUERY, limit: 20 });
+  messages.push(assistantCall(search.toolCallId, search.tool.name, JSON.parse(search.tool.arguments)), tool(searchPayload(SEARCH_ITEMS)));
+
+  const source = step();
+  assert.equal(source.toolCallId, STUB_T16_CALL.source);
+  assert.equal(source.tool.name, 'hub_source');
+  assert.deepEqual(JSON.parse(source.tool.arguments), { ref: 'hub#42' });
+  messages.push(assistantCall(source.toolCallId, source.tool.name, JSON.parse(source.tool.arguments)), tool(JSON.stringify({ ref: 'hub#42', kind: 'shot.matched', text: 'MIRA_T16_SHOT_UI_OCR 报销单附件放在共享盘的十月目录。' })));
+
+  const reply = step();
+  assert.equal(reply.toolCallId, STUB_T16_CALL.reply);
+  assert.equal(reply.tool.name, 'hub_reply');
+  const replyArgs = JSON.parse(reply.tool.arguments);
+  assert.equal(replyArgs.reply_to, 'm_abc123');
+  assert.ok(replyArgs.text.startsWith(STUB_T16_SHOT_REPLY_OK));
+  assert.ok(replyArgs.text.includes('MIRA_T16_SHOT_UI_OCR'));
+  assert.ok(replyArgs.text.includes('MIRA_T16_SHOT_TITLE'));
+  assert.ok(replyArgs.text.includes('MIRA_T16_OBS_TEXT2'));
+  assert.deepEqual(replyArgs.refs, ['hub#42', 'hub#41', 'hub#40', 'hub#39']);
+  assert.equal(/\bhub#[1-9]/.test(replyArgs.text), false, 'reply body must never carry raw refs');
+  messages.push(assistantCall(reply.toolCallId, reply.tool.name, replyArgs), tool(JSON.stringify({ ok: true, messageId: 'm_reply_1' })));
+
+  const final = step();
+  assert.equal(final.mode, 'mira_final');
+  assert.equal(final.text, STUB_T16_REPLY_SENT);
+  assert.deepEqual(final.chunks, [STUB_T16_REPLY_SENT]);
+});
+
+test('T16 woken conversation only considers tool calls after the newest conversation wake', () => {
+  const oldWake = { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_old">old</mira-wake>' };
+  const newWake = { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="1" said="m_new">new</mira-wake>' };
+  const messages = [
+    system, oldWake,
+    assistantCall('old_1', 'hub_inbox_read', { limit: 10 }), tool('<item seq="1" kind="personal_message" id="m_old">old</item>'),
+    assistantCall('old_2', 'hub_search', { query: 'old' }), tool(searchPayload([{ ref: 'hub#2', kind: 'observation.accepted', title: 'OLD', text: 'OLD' }])),
+    assistantCall('old_3', 'hub_source', { ref: 'hub#2' }), tool('{}'),
+    assistantCall('old_4', 'hub_reply', { text: 'old reply', reply_to: 'm_old', refs: ['hub#2'] }), tool('{"ok":true}'),
+    { role: 'assistant', content: 'old answer' },
+    newWake,
+  ];
+  const plan = planFor({ messages, tools: hubTools }, null);
+  assert.equal(plan.mode, 'mira_tool_call');
+  assert.equal(plan.tool.name, 'hub_inbox_read');
+  assert.equal(plan.toolCallId, STUB_T16_CALL.inbox);
+  assert.equal(plan.prompt.t16, 'shot-conversation');
+  assert.deepEqual(plan.prompt.t16Calls, []);
+});
+
+test('T16 woken conversation finalizes without replying when the inbox has no personal message', () => {
+  const plan = planFor({ messages: [system, { role: 'user', content: '<mira-wake project="总管" reason="conversation" unread="0" said="">wake</mira-wake>' }, assistantCall('c1', 'hub_inbox_read', { limit: 10 }), tool('没有未读消息。')], tools: hubTools }, null);
+  assert.equal(plan.mode, 'mira_final');
+  assert.equal(plan.prompt.t16, 'shot-conversation');
+  assert.equal(plan.text, 'MIRA_T16_NO_INBOX_MESSAGE');
+});
+
+test('T16 typed personal turn searches observations and screenshots, reads a source and answers from real result content only', () => {
+  const userParts = { role: 'user', content: [{ type: 'text', text: STUB_T16_DIRECT_TRIGGER }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] };
+  const reminder = { role: 'user', content: '<system-reminder>time context</system-reminder>' };
+  const messages = [system, userParts, reminder];
+  const step = () => planFor({ messages: [...messages], tools: hubTools }, { rules: [{ id: 'would-hijack', match: {}, action: { type: 'final_text', text: 'WRONG' } }] });
+
+  const search = step();
+  assert.equal(search.mode, 'mira_tool_call');
+  assert.equal(search.prompt.t16, 'personal-search');
+  assert.equal(search.toolCallId, STUB_T16_CALL.directSearch);
+  assert.equal(search.tool.name, 'hub_search');
+  assert.deepEqual(JSON.parse(search.tool.arguments), { query: STUB_T16_SEARCH_QUERY, limit: 20 });
+  messages.push(assistantCall(search.toolCallId, search.tool.name, JSON.parse(search.tool.arguments)), tool(searchPayload(SEARCH_ITEMS)));
+
+  const source = step();
+  assert.equal(source.toolCallId, STUB_T16_CALL.directSource);
+  assert.equal(source.tool.name, 'hub_source');
+  assert.deepEqual(JSON.parse(source.tool.arguments), { ref: 'hub#42' });
+  messages.push(assistantCall(source.toolCallId, source.tool.name, JSON.parse(source.tool.arguments)), tool(JSON.stringify({ ref: 'hub#42', kind: 'shot.matched', text: 'MIRA_T16_SHOT_UI_OCR' })));
+
+  const final = step();
+  assert.equal(final.mode, 'mira_final');
+  assert.equal(final.prompt.t16, 'personal-search');
+  assert.ok(final.text.startsWith(STUB_T16_DIRECT_REPLY_OK));
+  assert.ok(final.text.includes('MIRA_T16_SHOT_UI_OCR'));
+  assert.ok(final.text.includes('MIRA_T16_OBS_TEXT2'));
+  assert.ok(final.text.includes('MIRA_T16_OBS_TEXT'));
+  assert.equal(/\bhub#[1-9]/.test(final.text), false, 'direct reply must not print raw refs');
+  assert.deepEqual(final.chunks, [final.text]);
+});
+
+test('T16 typed personal turn says empty instead of inventing records when hub_search returns nothing', () => {
+  const messages = [system, { role: 'user', content: STUB_T16_DIRECT_TRIGGER }, assistantCall('c1', 'hub_search', { query: STUB_T16_SEARCH_QUERY, limit: 20 }), tool(searchPayload([]))];
+  const final = planFor({ messages, tools: hubTools }, null);
+  assert.equal(final.mode, 'mira_final');
+  assert.equal(final.text, STUB_T16_DIRECT_REPLY_OK + '_EMPTY');
+});

@@ -22,6 +22,7 @@ import { runBackgroundAfterRestart, runBackgroundBeforeRestart } from './lib/bac
 import { GITLAB_MOCK_TOKEN, runGitlabScenario } from './lib/gitlab-scenario.mjs';
 import { runAutomationAfterRestart, runAutomationBeforeRestart } from './lib/automation-scenario.mjs';
 import { runConnectorsAfterRestart, runConnectorsBeforeRestart } from './lib/connector-scenario.mjs';
+import { runDeviceAfterRestart, runDeviceBeforeRestart } from './lib/device-scenario.mjs';
 import {
   REQUIRED_CONTAINER_ENV,
   VERIFY_DIR,
@@ -60,7 +61,7 @@ const WEB_LOG_PATH = 'logs/dsh-web.log';
 const USAGE = [
   'Usage: node scripts/verify/verify.mjs',
   '',
-  'Runs the ticket #5/#6/#8/#10/#11/#12/#13/#14/#15 isolated Web verification lane in a fresh unprivileged Docker container:',
+  'Runs the ticket #5/#6/#8/#10/#11/#12/#13/#14/#15/#16 isolated Web verification lane in a fresh unprivileged Docker container:',
   'installs the local plugin into a fresh DSH 0.3 profile, checks startup, renders the real Web UI, round-trips one plugin route, uses real UI input to create/edit a project and its tasks, then chats with the coordinator in the project conversation: the deterministic model stub scripts a real plugin tool call, streaming text and tool cards must render and persist into project messages, survive a page reload, and continue in the same coordinator session after a full DSH Web process restart.',
   'Ticket #13 also configures a ticket-linked project in the real UI against a deterministic local mock GitLab inside the container, then checks linked Issue/MR readback, task comments observed by the mock, external comment/status sync with untrusted summaries in the project chat, and sync failure/recovery without leaving the task mid-flight or bypassing acceptance.',
   'It also opens Mira personal assistant in the native 0.3 hub conversation: streams replies, runs a scripted hub_about_remember tool call with its result, shows the saved memory and a renamed assistant look in personal settings, proves later turns read the memory/look, persists history/memory/settings across reload and full Web restart, and checks role visibility (Mira sees hub tools but not project tools; coordinator/member never see hub tools).',
@@ -68,6 +69,7 @@ const USAGE = [
   'It also creates project automations from the real Web UI/action API on the genuine DSH 0.3 schedule service: real due occurrences wake the project coordinator (inbox read + mirrored reply), pause deletes the native plan and stays silent past its would-be due time, re-enable registers a fresh generation, and a full Web restart reconciles active/completed/paused plans so the pending periodic plan and a re-enabled one-shot still fire.',
   'For ticket #12 it enables two read-only connectors (Feishu chat and Graph mail) from the real 邮件与飞书来源 dialog against isolated loopback mocks: observes the first and incremental Feishu poll, a mail timeout that leaves Feishu and Mira working, retry after recovery, mail tombstone/dedupe/retention, Mira hub_search over pulled records, a next_step card on the 待你决定 board and today view, an isolated Feishu HTTP 500 with retained records and mail still syncing, UI pause/re-enable, and a full DSH Web process restart that keeps configuration, policies and pulled observations.',
   'Ticket #9 adds files and deliverables: uploads an image and a Markdown file through the real native composer file input, checks the native message card name/type/size and loaded thumbnail, project-file registration, the shared files list, inline previews, real browser downloads matching stored bytes, task deliverables collected from the worker workspace, and the same after a page refresh and a full Web process restart; storage is inside this profile data directory under /verify.',
+  'Ticket #16 exercises the regular device paths only through local loopback in the isolated container: a mock synced device enables observation sync in the real 活动与设备 dialog, submits observations and a PNG through the device entrance, the owner saves observation/screenshot retention, the real activity UI shows raw records, key image and scheduled window summary, personal assistant hub_search/hub_source finds the mock observation and screenshot records, a paired mock computer appears in 电脑 and runs a task as its execution place, a mock screenshot asks a question through the woken conversation, and 截图来问 pastes a mock screenshot into the native composer so the assistant answers from the records; the same data is verified after the full Web restart. The optional device bridge (ProjectDeviceBridge / DeviceDockerHost) is not enabled or tested.',
   'Every run creates .verify/runs/<runId>/ (kept by default) and prints PASS/FAIL plus the run record path.',
   'Docker is required; there is no host fallback. Exit codes: 0 pass, 1 run failed, 2 usage/Node version error.',
   '',
@@ -169,12 +171,12 @@ async function main() {
   }
   const containerName = expectedContainerName(runId);
   const imageTag = expectedImageTag(runId);
-  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '9' };
+  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '16' };
   const dockerfile = [
     'FROM ' + NODE_IMAGE_DIGEST_REF,
     'LABEL mira.verify.owned="true"',
     `LABEL mira.verify.run-id="${runId}"`,
-    'LABEL mira.verify.ticket="9"',
+    'LABEL mira.verify.ticket="16"',
     "RUN sed -i 's|http://deb.debian.org|http://mirrors.aliyun.com|g; s|http://security.debian.org|http://mirrors.aliyun.com|g; s|https://mirrors.aliyun.com|http://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/* && git config --system --add safe.directory '*' && git --version",
     '',
   ].join('\n');
@@ -184,8 +186,8 @@ async function main() {
   const startedMs = Date.now();
   const record = {
     schema: 'mira.verify.run/v1',
-    ticket: 9,
-    title: 'ticket #9: real DSH 0.3 Web files, native composer attachments, project file registration/list/preview/download, worker task deliverables, and persisted profile storage across page refresh and full Web restart, on top of owner flow, project chat, Mira personal assistant, background jobs, task execution, collaboration, connectors and role isolation; preserving #5/#6/#8/#10/#11/#12/#13/#14/#15 regression flows',
+    ticket: 16,
+    title: 'ticket #16: real DSH 0.3 isolated Web regular device paths: mock device sync entrance observations and PNG, owner-enabled sync policy, observation summaries and retention, searchable personal observations and screenshot records, computer list and task routing to a mock computer, screenshot-to-ask with OCR reply, and 截图来问 pasting a mock screenshot into the native composer with file/record reading; persisted across page reload and full Web restart, on top of owner flow, project chat, Mira personal assistant, background jobs, task execution, files, collaboration, connectors and role isolation; preserving #5/#6/#8/#9/#10/#11/#12/#13/#14/#15 regression flows',
     runId,
     status: 'running',
     startedAt: nowIso(),
@@ -248,6 +250,12 @@ async function main() {
       gitlabMockRequests: 'mock-gitlab/requests.jsonl',
       taskExecution: 'evidence/task-execution.json',
       taskExecutionScreenshots: 'evidence/exec-*.png',
+      deviceObservations: 'evidence/device.json',
+      deviceObservationsAfterRestart: 'evidence/device-after-restart.json',
+      deviceScreenshots: 'evidence/device-*.png',
+      deviceTokenFile: 'logs/device-token-file.json',
+      mockDeviceLog: 'logs/mock-device-t16.log',
+      deviceInContainerState: 'mock-t16',
       filesAttachments: 'evidence/files-attachments.json',
       filesAttachmentsAfterRestart: 'evidence/files-attachments-after-restart.json',
       filesScreenshots: 'evidence/files-*.png',
@@ -387,7 +395,7 @@ async function main() {
       imageAttempted = true;
       const buildArgs = ['build', '-f', path.join(runDirs.harness, 'Dockerfile'), '-t', imageTag,
         '--network', 'host',
-        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=9',
+        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=16',
         runDirs.harness];
       const build = runDocker(buildArgs, { timeoutMs: 180000 });
       fs.writeFileSync(path.join(runDirs.logs, 'docker-build.log'), build.stdout + build.stderr);
@@ -407,7 +415,7 @@ async function main() {
       containerAttempted = true;
       const createArgs = [
         'run', '-d', '--name', containerName,
-        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=9',
+        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=16',
         '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--read-only',
         '--publish', `127.0.0.1::${WEB_CONTAINER_PORT}/tcp`,
         '--mount', `type=bind,source=${runDir},target=${VERIFY_DIR}`,
@@ -898,6 +906,7 @@ async function main() {
     const ownerShared = { projectId: null, taskId: null, workerIds: {} };
     let previousOwnerView = null;
     let filesShared = null;
+    let deviceShared = null;
 
     await step('owner-flow', async () => {
       if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('owner-flow', 'Web origin, launch URL or session cookie is missing before owner flow');
@@ -1366,6 +1375,32 @@ async function main() {
       }
     });
 
+    await step('device-observation-computers', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('device-observation-computers', 'Web origin, launch URL or session cookie is missing');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-device'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runDeviceBeforeRestart(page, {
+          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'device',
+          stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome, runDir,
+        });
+        deviceShared = result.shared || { ...result };
+        record.evidence.deviceObservationComputers = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence, shared: undefined };
+        log('device-observation-computers: mock device enabled in UI, observations+PNG stored, window summary scheduled, retention saved, mock computer listed and ran a routed task, device screenshot question answered from searchable records, 截图来问 pasted a mock screenshot into the native composer; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'device.json')); } catch {}
+        record.evidence.deviceObservationComputers = { status: 'failed', evidence: 'evidence/device.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, phases: saved?.phases ?? [], failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('device-observation-computers', 'real Web device observation / computer / screenshot verification failed: ' + truncate(String(error?.message ?? error), 1200) + ' (evidence/device.json, evidence/device-*.png, logs/mock-device-t16.log)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
+
     await step('files-web-restart', async () => {
       if (!filesShared) throw new LaneError('files-web-restart', 'files flow did not complete before the full Web restart');
       try {
@@ -1402,6 +1437,32 @@ async function main() {
         try { if (browser) await browser.close(); } catch {}
       }
     });
+    await step('device-observation-computers-after-restart', async () => {
+      if (!launchUrl || !launchOrigin || !sessionCookieHeader) throw new LaneError('device-observation-computers-after-restart', 'restarted Web launch URL or session cookie is missing');
+      if (!deviceShared) throw new LaneError('device-observation-computers-after-restart', 'device flow did not complete before the full Web restart');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-device-after-restart'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runDeviceAfterRestart(page, {
+          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'device',
+          stubLogPath: path.join(runDirs.logs, 'model-stub.log'), dshHome: runDirs.dshHome, runDir, shared: deviceShared,
+        });
+        record.evidence.deviceObservationComputersAfterRestart = { status: 'passed', ...result, evidence: 'evidence/' + result.evidence };
+        log('device-observation-computers-after-restart: refreshed Web still shows mock observations+image, scheduled summary, saved retention dialog, searchable screenshot/observation contents in assistant history, and the online mock computer and its routed task reply; ' + result.checksPassed + '/' + result.checksTotal + ' checks; evidence evidence/' + result.evidence);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'device-after-restart.json')); } catch {}
+        record.evidence.deviceObservationComputersAfterRestart = { status: 'failed', evidence: 'evidence/device-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, phases: saved?.phases ?? [], failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('device-observation-computers-after-restart', 'real Web device observation / computer / screenshot persistence after full Web restart failed: ' + truncate(String(error?.message ?? error), 1200) + ' (evidence/device-after-restart.json, evidence/device-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
+
     await step('collab', async () => {
       if (!launchUrl || !sessionCookieHeader) throw new LaneError('collab', 'restarted Web launch URL or session cookie is missing');
       let browser = null;

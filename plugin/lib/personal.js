@@ -26,9 +26,9 @@ const time = value => {
 }
 
 export class PersonalMira {
-  constructor(hubStore, driver, projects, projectActions, { observations, connectors, retention, gitlab } = {}) {
+  constructor(hubStore, driver, projects, projectActions, { observations, connectors, retention, gitlab, shots } = {}) {
     this.hubStore = hubStore;this.driver = driver;this.projects = projects;this.projectActions = projectActions;this.gitlab = gitlab
-    this.observations = observations;this.connectors = connectors
+    this.observations = observations;this.connectors = connectors;this.shots = shots
     if (this.hub.personalVersion !== 2) hubStore.append(HUB_ID, { type: 'personal.protocol', version: 2 })
     this.index = new PersonalSearchIndex(this)
     this.retention = retention;retention?.attach(this)
@@ -96,6 +96,12 @@ export class PersonalMira {
         text = event.text;trust = event.trust;title = event.title || event.app || '设备观察';break
       case 'observation.summary':
         text = event.text;trust = event.trust;title = event.title;break
+      case 'shot.matched': {
+        // The text read from a screenshot lives beside the picture, is searchable only while kept, and clears with it.
+        // The match record itself stays as history in the log (app and time, no screen text).
+        const read = this.shots?.read(event.shotId) ?? {}
+        text = read.text || '';trust = 'external';title = `截图：${read.title || event.app || event.shotId}`;break
+      }
       case 'message.posted':
         if (project.hub && event.author?.kind !== 'human') return null
         text = event.text;trust = event.trust ?? 'relay';title = event.author?.kind === 'human' ? '用户消息' : '项目回复';break
@@ -127,6 +133,7 @@ export class PersonalMira {
     const newer = event.type === 'observation.summary' ? this.observations?.summaries.get(event.windowId) : null
     const retention = project.hub ? this.retention?.sourceStatus(event) : null
     return { ref: `${project.id}#${event.seq}`, kind: event.type, source: event.source ?? null, title, text: (text || '').slice(0, 20000), truncated: (text || '').length > 20000, trust,
+      ...(event.type === 'shot.matched' && this.shots?.read(event.shotId) ? { media: { url: `/api/mira-projects/shot/image?id=${event.shotId}`, mime: event.mime } } : {}),
       ...(observation ? { media: observation.media, mediaState: observation.mediaState, mediaExpiresAt: observation.mediaExpiresAt, source: observation.source, clockSkewMs: observation.clockSkewMs, localSeq: observation.localSeq, sourceRefs: event.refs ?? [], summaryVersion: event.version ?? null } : {}),
       ...(event.type === 'pc.activity' ? { sourceRefs: [...new Set(event.activities.flatMap(a => a.refs))], summaryVersion: event.version } : {}),
       ...(event.type === 'connector.record' && this.connectors ? { sourceState: this.connectors.isCurrent(event) ? 'current' : this.connectors.records.get(event.connectorId + '|' + event.externalId)?.deleted ? 'deleted' : 'historical' } : {}),

@@ -3,6 +3,7 @@
 // facts), then launches the real DSH Web server on the container's bridge IP.
 // Everything it writes lives under /verify; the root filesystem is read-only.
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -72,7 +73,11 @@ try {
   // Ticket #12: connector settings/credentials are private files owned by this container uid (0700/0600).
   // The Feishu and mail mocks are local loopback services kept alive across DSH Web restarts.
   let connectorMock = null;
+  // Ticket #16: the in-container mock device / mock computer. It is a child of PID 1 so it
+  // survives DSH Web restarts exactly like a real device would, and never touches a host device.
+  let mockT16 = null;
   const closeServices = async () => {
+    try { mockT16?.kill('SIGTERM'); } catch {}
     try { await connectorMock?.close(); } catch {}
     try { await mockGitlab.close(); } catch {}
     try { await stub.close(); } catch {}
@@ -85,6 +90,28 @@ try {
     await closeServices();
     process.exit(fail(`connector mock startup failed: ${error.stack ?? error}`));
   }
+  // Ticket #16: local mock device credentials live only inside this run's /verify (0600, uid 1000).
+  // The device gateway uses the regular product entrance; optional device bridges stay unconfigured.
+  const t16DeviceId = process.env.MIRA_T16_DEVICE_ID || 'dev-t16-mock';
+  const t16DeviceName = process.env.MIRA_T16_DEVICE_NAME || 'T16-MOCK 同步设备';
+  const t16DeviceToken = 'mira-t16-mock-device-token-0001';
+  const t16DevicePort = String(process.env.MIRA_DEVICE_PORT || '18199');
+  const t16TokenFile = path.join(VERIFY_DIR, 'config', 'device-tokens.json');
+  fs.mkdirSync(path.dirname(t16TokenFile), { recursive: true });
+  fs.writeFileSync(t16TokenFile, JSON.stringify({ devices: [{ deviceId: t16DeviceId, name: t16DeviceName, tokenSha256: createHash('sha256').update(t16DeviceToken).digest('hex') }] }, null, 2) + '\n', { mode: 0o600 });
+  fs.chmodSync(t16TokenFile, 0o600);
+  process.env.MIRA_DEVICE_TOKEN_FILE = t16TokenFile;
+  process.env.MIRA_DEVICE_PORT = t16DevicePort;
+  fs.writeFileSync(path.join(logsDir, 'device-token-file.json'), JSON.stringify({ path: t16TokenFile, mode: '0600', uid: process.getuid?.(), devices: [{ deviceId: t16DeviceId, name: t16DeviceName, tokenSha256: createHash('sha256').update(t16DeviceToken).digest('hex') }], optionalDeviceBridge: 'not-configured' }, null, 2) + '\n');
+  const t16LogFd = fs.openSync(path.join(logsDir, 'mock-device-t16.log'), 'a');
+  mockT16 = spawn(process.execPath, [path.join(VERIFY_DIR, 'harness', 'container', 'mock-device-t16.mjs')], {
+    cwd: VERIFY_DIR,
+    env: { ...process.env, MIRA_T16_GATEWAY: `http://127.0.0.1:${t16DevicePort}`, MIRA_T16_DEVICE_ID: t16DeviceId, MIRA_T16_DEVICE_NAME: t16DeviceName, MIRA_T16_DEVICE_TOKEN: t16DeviceToken, MIRA_T16_CONTROL_DIR: controlDir, MIRA_T16_MOCK_ROOT: path.join(VERIFY_DIR, 'mock-t16') },
+    stdio: ['ignore', t16LogFd, t16LogFd],
+  });
+  mockT16.on('error', (error) => log(`mock-t16 spawn failed: ${error.stack ?? error}`));
+  mockT16.on('exit', (code, signal) => log(`mock-t16 exited code=${code} signal=${signal}`));
+  log(`mock device/computer supervisor child pid=${mockT16.pid}; device entrance port=${t16DevicePort}; token file=${t16TokenFile}`);
 
   // The host writes runtime.json only after it has inspected the container,
   // finished npm install and dumped the composed config.
@@ -139,7 +166,7 @@ try {
   const webEnv = {};
   const ENV_ALLOW = { MIRA_DIGEST_QUIET_MS: /^\d+$/, MIRA_DIGEST_MAX_MS: /^\d+$/ };
   const spawnWeb = (gen) => {
-    log(`starting DSH Web generation=${gen}: node ${args.join(' ')}`);
+    log(`starting DSH Web generation=${gen}: node ${args.join(' ')} deviceEntrance=127.0.0.1:${t16DevicePort}`);
     // Ticket #14: the Web process (and every generation after a restart) sees /verify/bin first on PATH,
     // so Runtime.available() and the external runtime find the local CLI stubs.
     const child = spawn(process.execPath, args, { cwd: VERIFY_DIR, env: { ...process.env, ...webEnv, PATH: `${binDir}${process.env.PATH ? ':' + process.env.PATH : ''}` }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -212,6 +239,7 @@ try {
     stopping = true;
     log(`received ${signal}; stopping DSH, model stub and mock GitLab`);
     try { current?.kill('SIGTERM'); } catch {}
+    try { mockT16?.kill('SIGTERM'); } catch {}
     try { mockGitlab.close(); } catch {}
     setTimeout(() => { try { current?.kill('SIGKILL'); } catch {} process.exit(0); }, 8000).unref();
   };

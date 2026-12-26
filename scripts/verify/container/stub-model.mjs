@@ -65,6 +65,22 @@ export const STUB_CONNECTOR_CARD_CALL_ID = 'call_mira_stub_connector_card';
 export const STUB_CONNECTOR_SUMMARY_OK = 'MIRA_CONNECTOR_SUMMARY_OK';
 export const STUB_CONNECTOR_ASK_OK = 'MIRA_CONNECTOR_ASK_OK';
 export const STUB_CONNECTOR_RESTART_OK = 'MIRA_CONNECTOR_RESTART_OK';
+// Ticket #16: mock device observations/screenshots. The stub never invents synced data:
+// it answers from the real hub_search / hub_source results of the personal assistant.
+export const STUB_T16_DIRECT_TRIGGER = '翻一下刚才设备同步来的观察和截图记录。';
+export const STUB_T16_SEARCH_QUERY = 'MIRA_T16';
+export const STUB_T16_SHOT_QUESTION = 'MIRA_T16_SHOT_QUESTION 这张截图里的报销单要在什么时候交？';
+export const STUB_T16_REPLY_SENT = 'MIRA_T16_REPLY_SENT';
+export const STUB_T16_SHOT_REPLY_OK = 'MIRA_T16_SHOT_REPLY_OK';
+export const STUB_T16_DIRECT_REPLY_OK = 'MIRA_T16_DIRECT_REPLY_OK';
+export const STUB_T16_CALL = {
+  inbox: 'call_mira_stub_t16_inbox',
+  search: 'call_mira_stub_t16_search',
+  source: 'call_mira_stub_t16_source',
+  reply: 'call_mira_stub_t16_reply',
+  directSearch: 'call_mira_stub_t16_direct_search',
+  directSource: 'call_mira_stub_t16_direct_source',
+};
 export const BACKGROUND_MARKERS = [
   ['autoMemory', '你在给一位用户的个人助理整理长期记忆'],
   ['autoMemoryTidy', '你在整理一位用户的个人助理的长期记忆'],
@@ -128,6 +144,42 @@ function messageText(message) {
   if (Array.isArray(content)) return content.map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '')).join('\n');
   if (typeof message?.text === 'string') return message.text;
   return '';
+}
+
+// Ticket #16 evidence: count image content parts (the native composer pastes the mock screenshot as an image).
+function imagePartCount(messages) {
+  let count = 0;
+  for (const message of messages) {
+    const content = message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      const type = typeof part?.type === 'string' ? part.type : '';
+      if (type.startsWith('image') || part?.image_url) count += 1;
+    }
+  }
+  return count;
+}
+
+// Tool results reach the model as strings; hub tools JSON.stringify their payload, and DSH may wrap them again.
+function parseT16ToolResult(raw) {
+  if (typeof raw !== 'string') return raw ?? null;
+  const candidates = [raw];
+  const start = raw.indexOf('{'), end = raw.lastIndexOf('}');
+  if (start >= 0 && end > start) candidates.push(raw.slice(start, end + 1));
+  for (const candidate of candidates) { try { return JSON.parse(candidate); } catch {} }
+  return null;
+}
+
+function t16SearchItems(raw) {
+  const parsed = parseT16ToolResult(raw);
+  return parsed && Array.isArray(parsed.items) ? parsed.items : [];
+}
+
+// Prefer the screenshot record and synced observations over ordinary chat messages that happen to contain the marker.
+function t16Headlines(items) {
+  const rank = (item) => item?.kind === 'shot.matched' ? 3 : String(item?.kind ?? '').startsWith('observation.') ? 2 : 1;
+  const chosen = [...items].map((item, index) => ({ item, index })).sort((a, b) => rank(b.item) - rank(a.item) || a.index - b.index).map((entry) => entry.item);
+  return chosen.slice(0, 3).map((item) => `${item?.title ?? ''}：${String(item?.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 80)}`);
 }
 
 // Which background worker (if any) is asking. Only the system prompt carries these markers.
@@ -294,6 +346,66 @@ export function planFor(body, script) {
     lastUserTail: lastUser.slice(-300),
     personalAssistant, executorRole, aboutMemorySeen, memoryInUserMessage, lookNameSeen, trigger,
   };
+  // Ticket #16: screenshot routing side call (shots.ask) picks the personal assistant deterministically.
+  if (joined.includes('你帮他把一张截图送到对的对话里')) {
+    const text = JSON.stringify({ pick: 'a', others: [], why: 'MIRA_T16_MOCK 截图问题归个人助理回答' });
+    return { mode: 'mira_final', tools, lastRole, toolResults, prompt: { ...prompt, t16: 'shot-match' }, chunkDelayMs: 5, text, chunks: [text] };
+  }
+  // Ticket #16: woken personal conversation (a device sent a screenshot question through shots.say).
+  // DSH 0.3 replays earlier turns, so anchor on the newest wake notice and the tool calls after it.
+  const wakeIndex = messages.findLastIndex((message) => message?.role === 'user' && textOf(message).includes('<mira-wake') && textOf(message).includes('reason="conversation"'));
+  if (personalAssistant && tools.includes('hub_inbox_read') && wakeIndex >= 0) {
+    const after = messages.slice(wakeIndex + 1);
+    const calls = [];
+    for (const message of after) {
+      if (message?.role !== 'assistant' || !Array.isArray(message.tool_calls)) continue;
+      for (const call of message.tool_calls) calls.push(call?.function?.name ?? call?.name ?? '');
+    }
+    const results = after.filter((message) => message?.role === 'tool').map(textOf);
+    const t16Prompt = { ...prompt, t16: 'shot-conversation', t16Calls: calls };
+    const toolCall = (id, name, args) => ({ mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, toolCallId: id, tool: { name, arguments: JSON.stringify(args) } });
+    if (!calls.includes('hub_inbox_read')) return toolCall(STUB_T16_CALL.inbox, 'hub_inbox_read', { limit: 10 });
+    const inboxRaw = results[calls.indexOf('hub_inbox_read')];
+    const inbox = parseT16ToolResult(inboxRaw);
+    const inboxText = typeof inbox === 'string' ? inbox : String(inboxRaw ?? '');
+    const messageId = /<item[^>]*kind="personal_message"[^>]*\bid="([^"]+)"/.exec(inboxText)?.[1] ?? null;
+    if (!messageId) return { mode: 'mira_final', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, text: 'MIRA_T16_NO_INBOX_MESSAGE', chunks: ['MIRA_T16_NO_INBOX_MESSAGE'] };
+    const searchIndex = calls.indexOf('hub_search');
+    if (searchIndex < 0) return toolCall(STUB_T16_CALL.search, 'hub_search', { query: STUB_T16_SEARCH_QUERY, limit: 20 });
+    const items = t16SearchItems(results[searchIndex]);
+    const refs = [...new Set(items.map((item) => item?.ref).filter((ref) => typeof ref === 'string' && ref.startsWith('hub#')))].slice(0, 6);
+    const shotItem = items.find((item) => item?.kind === 'shot.matched' && typeof item?.ref === 'string');
+    if (shotItem && !calls.includes('hub_source')) return toolCall(STUB_T16_CALL.source, 'hub_source', { ref: shotItem.ref });
+    if (!calls.includes('hub_reply')) {
+      const parts = t16Headlines(items);
+      const text = parts.length > 0 ? `${STUB_T16_SHOT_REPLY_OK}：${parts.join('；')}` : `${STUB_T16_SHOT_REPLY_OK}_EMPTY`;
+      return toolCall(STUB_T16_CALL.reply, 'hub_reply', { text, reply_to: messageId, refs });
+    }
+    return { mode: 'mira_final', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, text: STUB_T16_REPLY_SENT, chunks: [STUB_T16_REPLY_SENT] };
+  }
+  // Ticket #16: owner types into Mira's own conversation (optionally with the pasted mock screenshot):
+  // search the personal history through hub_search, read one source through hub_source, then answer.
+  if (personalAssistant && tools.includes('hub_search') && typeof selectedUserText === 'string' && selectedUserText.includes(STUB_T16_DIRECT_TRIGGER)) {
+    const after = messages.slice(triggerIndex + 1);
+    const calls = [];
+    for (const message of after) {
+      if (message?.role !== 'assistant' || !Array.isArray(message.tool_calls)) continue;
+      for (const call of message.tool_calls) calls.push(call?.function?.name ?? call?.name ?? '');
+    }
+    const results = after.filter((message) => message?.role === 'tool').map(textOf);
+    const t16Prompt = { ...prompt, t16: 'personal-search', t16Calls: calls };
+    const toolCall = (id, name, args) => ({ mode: 'mira_tool_call', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, toolCallId: id, tool: { name, arguments: JSON.stringify(args) } });
+    const searchIndex = calls.indexOf('hub_search');
+    if (searchIndex < 0) return toolCall(STUB_T16_CALL.directSearch, 'hub_search', { query: STUB_T16_SEARCH_QUERY, limit: 20 });
+    const items = t16SearchItems(results[searchIndex]);
+    if (!calls.includes('hub_source') && items.length > 0) {
+      const sourceItem = items.find((item) => item?.kind === 'shot.matched' && typeof item?.ref === 'string') ?? items.find((item) => typeof item?.ref === 'string');
+      if (sourceItem) return toolCall(STUB_T16_CALL.directSource, 'hub_source', { ref: sourceItem.ref });
+    }
+    const parts = t16Headlines(items);
+    const reply = parts.length > 0 ? `${STUB_T16_DIRECT_REPLY_OK}：${parts.join('；')}` : `${STUB_T16_DIRECT_REPLY_OK}_EMPTY`;
+    return { mode: 'mira_final', tools, lastRole, toolResults, prompt: t16Prompt, chunkDelayMs: 5, text: reply, chunks: [reply] };
+  }
   // Ticket #6: host-authored rules for member arrivals, slow turns and pure text replies.
   const scripted = planWithScript(body, script);
   if (scripted) return scripted;
@@ -474,6 +586,7 @@ export async function startStub({ port = 4010, host = '127.0.0.1', logPath, cont
           roles: (Array.isArray(body.messages) ? body.messages : []).map((message) => message?.role ?? null),
           tools: plan.tools, lastRole: plan.lastRole, decision, ruleId: plan.ruleId ?? null, toolCall: plan.tool ?? null, toolResults: plan.toolResults,
           prompt: plan.prompt,
+          images: imagePartCount(Array.isArray(body.messages) ? body.messages : []),
           ...(plan.workerKey !== undefined ? { worker: plan.workerKey, scenario } : {}),
           ...(plan.chunks !== undefined || plan.textChunks !== undefined || plan.mode === 'final_text' ? { textChunks: plan.textChunks ?? plan.chunks ?? STUB_TOOL_REPLY_CHUNKS, chunkDelayMs: plan.chunkDelayMs ?? STUB_CHUNK_DELAY_MS } : {}),
           ...(plan.delayMs ? { delayMs: plan.delayMs } : {}),
