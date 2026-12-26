@@ -212,13 +212,12 @@ async function visibleLabels(page) {
 
 export async function settleShell(page, actions) {
   await page.waitFor("(() => { const root = document.getElementById('root'); return Boolean(root && root.children.length > 0 && (document.querySelector('[data-mira-entry]') || document.querySelector('.mp-workspaces, .mp-workspace-rail') || Array.from(document.querySelectorAll('button')).some((b) => (b.innerText || '').trim() === '继续'))); })()", { timeoutMs: 60000, intervalMs: 250, description: 'Web shell to finish loading' });
-  // The DSH preview notice mounts asynchronously after the shell; poll briefly for it (or for the plugin's
-  // own first-run setup) instead of checking once and leaving the modal to block later real clicks. A click
-  // only acknowledges the notice once DSH confirms the settings write, so wait for the modal to disappear.
+  // DSH may mount its preview notice asynchronously on a cold profile; poll real visible controls rather than sampling once.
   const noticeDeadline = Date.now() + 8000;
   while (Date.now() < noticeDeadline) {
     if (await hasVisibleNamed(page, '继续')) { await dismissPreviewNotice(page, { actions, action: 'ui:click:继续' }); break; }
-    if (await hasVisibleNamed(page, '跳过') || await page.evaluate("Boolean(document.querySelector('.mp4-studio-veil'))")) break;
+    if (await hasVisibleNamed(page, '跳过')) break;
+    if (await page.evaluate("Boolean(document.querySelector('.mp4-studio-veil'))")) break;
     await sleep(200);
   }
   await page.waitFor("Boolean(document.querySelector('[data-mira-entry]') && (document.querySelector('.mp-workspaces') || document.querySelector('.mp-workspace-rail')))", { timeoutMs: 45000, intervalMs: 250, description: 'plugin entry and workspace rail after first-run notice' });

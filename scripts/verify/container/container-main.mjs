@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startStub, STUB_MODEL_ID } from './stub-model.mjs';
+import { startMockGitlab, MOCK_GITLAB_PORT } from './mock-gitlab.mjs';
 import { startConnectorMock, ensureConnectorPrivateFiles } from './connector-mock.mjs';
 import { REQUIRED_CONTAINER_ENV, STUB_PORT, VERIFY_DIR, WEB_CONTAINER_PORT, inContainerProblems } from '../lib/safety.mjs';
 
@@ -65,22 +66,25 @@ try {
   fs.writeFileSync(path.join(logsDir, 'external-cli-wrappers.json'), JSON.stringify({ node: process.execPath, stub: cliStub, wrappers, pathPrefix: binDir }, null, 2) + '\n');
   const stub = await startStub({ port: STUB_PORT, host: '127.0.0.1', logPath: path.join(logsDir, 'model-stub.log'), controlPath: path.join(controlDir, 'stub-scenario.json'), scriptPath: path.join(VERIFY_DIR, 'config', 'stub-script.json') });
   log(`model stub listening on 127.0.0.1:${stub.port} model=${STUB_MODEL_ID}`);
+  // Ticket #13: local deterministic GitLab stub; only loopback inside this run's container.
+  const mockGitlab = await startMockGitlab({ root: path.join(VERIFY_DIR, 'mock-gitlab'), token: process.env.GITLAB_TOKEN });
+  log(`mock GitLab listening on 127.0.0.1:${mockGitlab.port} (expected ${MOCK_GITLAB_PORT}, local deterministic stub)`);
   // Ticket #12: connector settings/credentials are private files owned by this container uid (0700/0600).
   // The Feishu and mail mocks are local loopback services kept alive across DSH Web restarts.
   let connectorMock = null;
+  const closeServices = async () => {
+    try { await connectorMock?.close(); } catch {}
+    try { await mockGitlab.close(); } catch {}
+    try { await stub.close(); } catch {}
+  };
   try {
     ensureConnectorPrivateFiles();
     connectorMock = await startConnectorMock({ controlPath: path.join(controlDir, 'connector-scenario.json'), logPath: path.join(logsDir, 'connector-mock.log') });
     log(`connector mock listening on 127.0.0.1:${connectorMock.ports.feishu} feishu, 127.0.0.1:${connectorMock.ports.mail} mail`);
   } catch (error) {
-    try { await connectorMock?.close(); } catch {}
-    await stub.close();
+    await closeServices();
     process.exit(fail(`connector mock startup failed: ${error.stack ?? error}`));
   }
-  const closeServices = async () => {
-    try { await connectorMock?.close(); } catch {}
-    try { await stub.close(); } catch {}
-  };
 
   // The host writes runtime.json only after it has inspected the container,
   // finished npm install and dumped the composed config.
@@ -206,8 +210,9 @@ try {
   const stop = (signal) => {
     if (stopping) return;
     stopping = true;
-    log(`received ${signal}; stopping DSH and model stub`);
+    log(`received ${signal}; stopping DSH, model stub and mock GitLab`);
     try { current?.kill('SIGTERM'); } catch {}
+    try { mockGitlab.close(); } catch {}
     setTimeout(() => { try { current?.kill('SIGKILL'); } catch {} process.exit(0); }, 8000).unref();
   };
   process.on('SIGTERM', () => stop('SIGTERM'));

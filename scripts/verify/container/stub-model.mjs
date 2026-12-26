@@ -258,31 +258,22 @@ export function planFor(body, script) {
   // previous final assistant reply. A tool-call continuation has no final reply yet, so its trigger
   // is still found; an older turn's trigger can never turn a plain follow-up into a memory reply.
   const isInjectedUserText = (text) => /^\s*</.test(text) || text.includes('# 个人助理') || text.includes('## 关于用户');
-  // DSH 0.3 can append a user-role time-context reminder after the human words when resuming a persisted Web
-  // conversation. Find the newest real user message instead of assuming the last role=user is what was typed;
-  // stop at a final assistant reply so an older trigger never turns an injected-only or ordinary follow-up into it.
-  let chatTrigger = false;
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index];
-    if (message?.role === 'assistant' && !(Array.isArray(message.tool_calls) && message.tool_calls.length > 0)) break;
-    if (message?.role !== 'user') continue;
-    const text = textOf(message);
-    if (isInjectedUserText(text)) continue;
-    chatTrigger = STUB_CHAT_TRIGGERS.some((trigger) => text.includes(trigger));
-    break;
-  }
-  let trigger = null, triggerIndex = -1;
+  let trigger = null, triggerIndex = -1, selectedUserText = null;
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
     if (message?.role === 'assistant' && !(Array.isArray(message.tool_calls) && message.tool_calls.length > 0)) break;
     if (message?.role !== 'user') continue;
     const text = messageText(message);
     if (isInjectedUserText(text)) continue;
+    selectedUserText = text;
     triggerIndex = index;
     trigger = [STUB_MEMORY_TRIGGER, STUB_MEMORY_USE_TRIGGER, STUB_MEMORY_RESTART_TRIGGER].find((candidate) => text.includes(candidate)) ?? null;
     break;
   }
   const toolResultAfterTrigger = triggerIndex >= 0 && messages.slice(triggerIndex + 1).some((message) => message?.role === 'tool');
+  // DSH 0.3 can append user-role context (runtime, skills, time reminder) after the real user message.
+  // The scripted project-chat trigger belongs to the newest real user message, not those injected reminders.
+  const chatTrigger = STUB_CHAT_TRIGGERS.some((candidate) => (selectedUserText ?? lastUser).includes(candidate));
   // Ticket #12: the newest real user message decides whether this is a connector-material turn.
   let connectorKind = null, connectorTriggerIndex = -1;
   for (let index = messages.length - 1; index >= 0; index--) {

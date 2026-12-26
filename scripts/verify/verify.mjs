@@ -19,6 +19,7 @@ import { runExternalRunners } from './lib/external-scenario.mjs';
 import { runCollab } from './lib/collab-scenario.mjs';
 import { runMiraAfterRestart, runMiraBeforeRestart, runRoleIsolation } from './lib/mira-scenario.mjs';
 import { runBackgroundAfterRestart, runBackgroundBeforeRestart } from './lib/background-scenario.mjs';
+import { GITLAB_MOCK_TOKEN, runGitlabScenario } from './lib/gitlab-scenario.mjs';
 import { runAutomationAfterRestart, runAutomationBeforeRestart } from './lib/automation-scenario.mjs';
 import { runConnectorsAfterRestart, runConnectorsBeforeRestart } from './lib/connector-scenario.mjs';
 import {
@@ -59,8 +60,9 @@ const WEB_LOG_PATH = 'logs/dsh-web.log';
 const USAGE = [
   'Usage: node scripts/verify/verify.mjs',
   '',
-  'Runs the ticket #15 isolated Web verification lane in a fresh unprivileged Docker container (includes the tickets #5/#6/#8/#10/#11/#12/#14 regression flows: coordinator project conversation, Mira personal assistant, background jobs, task execution, real-time collaboration, read-only connectors, native automations and external Claude Code/Codex executors):',
+  'Runs the ticket #5/#6/#8/#10/#11/#12/#13/#14/#15 isolated Web verification lane in a fresh unprivileged Docker container:',
   'installs the local plugin into a fresh DSH 0.3 profile, checks startup, renders the real Web UI, round-trips one plugin route, uses real UI input to create/edit a project and its tasks, then chats with the coordinator in the project conversation: the deterministic model stub scripts a real plugin tool call, streaming text and tool cards must render and persist into project messages, survive a page reload, and continue in the same coordinator session after a full DSH Web process restart.',
+  'Ticket #13 also configures a ticket-linked project in the real UI against a deterministic local mock GitLab inside the container, then checks linked Issue/MR readback, task comments observed by the mock, external comment/status sync with untrusted summaries in the project chat, and sync failure/recovery without leaving the task mid-flight or bypassing acceptance.',
   'It also opens Mira personal assistant in the native 0.3 hub conversation: streams replies, runs a scripted hub_about_remember tool call with its result, shows the saved memory and a renamed assistant look in personal settings, proves later turns read the memory/look, persists history/memory/settings across reload and full Web restart, and checks role visibility (Mira sees hub tools but not project tools; coordinator/member never see hub tools).',
   'Ticket #14 adds external executors: Claude Code and Codex are picked through the existing 「由谁执行」 member setting with only local CLI stubs on /verify/bin in the container PATH; tasks are handed over with the project instructions, member role, task brief and workspace, the task UI shows the run log/output, sign-in and failed-exit notices are shown and retryable, a message sent while the runner is working is queued and delivered to the resumed session, and replies are written back and survive a full Web restart.',
   'It also creates project automations from the real Web UI/action API on the genuine DSH 0.3 schedule service: real due occurrences wake the project coordinator (inbox read + mirrored reply), pause deletes the native plan and stays silent past its would-be due time, re-enable registers a fresh generation, and a full Web restart reconciles active/completed/paused plans so the pending periodic plan and a re-enabled one-shot still fire.',
@@ -166,12 +168,12 @@ async function main() {
   }
   const containerName = expectedContainerName(runId);
   const imageTag = expectedImageTag(runId);
-  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '15' };
+  const labels = { 'mira.verify.owned': 'true', 'mira.verify.run-id': runId, 'mira.verify.ticket': '13' };
   const dockerfile = [
     'FROM ' + NODE_IMAGE_DIGEST_REF,
     'LABEL mira.verify.owned="true"',
     `LABEL mira.verify.run-id="${runId}"`,
-    `LABEL mira.verify.ticket="${labels['mira.verify.ticket']}"`,
+    'LABEL mira.verify.ticket="13"',
     "RUN sed -i 's|http://deb.debian.org|http://mirrors.aliyun.com|g; s|http://security.debian.org|http://mirrors.aliyun.com|g; s|https://mirrors.aliyun.com|http://mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/* && git config --system --add safe.directory '*' && git --version",
     '',
   ].join('\n');
@@ -181,8 +183,8 @@ async function main() {
   const startedMs = Date.now();
   const record = {
     schema: 'mira.verify.run/v1',
-    ticket: 15,
-    title: 'ticket #15: real DSH 0.3 project automations from the Web UI (native schedule service registration, real due delivery waking the coordinator through the project inbox, pause/resume generations, persisted plans reconciled across a full Web restart), plus the ticket #14 external Claude Code and Codex executors and the existing coordinator conversation, Mira assistant, background jobs, task execution, real-time collaboration and read-only connector checks',
+    ticket: 13,
+    title: 'ticket #13: real DSH 0.3 Web GitLab ticket integration against an isolated local deterministic mock: UI credential/project setup, linked Issue/MR readback, task comments, external note/status sync to task timeline and coordinator summary, untrusted handling, error/recovery/retry without bypassing acceptance; alongside the existing #5/#10/#6/#11 regression lane',
     runId,
     status: 'running',
     startedAt: nowIso(),
@@ -240,6 +242,9 @@ async function main() {
       projectChatAfterRestart: 'evidence/project-chat-after-restart.json',
       chatScreenshots: 'evidence/chat-*.png',
       chatScreenshotsAfterRestart: 'evidence/chat-restart-*.png',
+      gitlabIntegration: 'evidence/gitlab-integration.json',
+      gitlabScreenshots: 'evidence/gitlab-*.png',
+      gitlabMockRequests: 'mock-gitlab/requests.jsonl',
       taskExecution: 'evidence/task-execution.json',
       taskExecutionScreenshots: 'evidence/exec-*.png',
       externalRunners: 'evidence/external-runners.json',
@@ -375,7 +380,7 @@ async function main() {
       imageAttempted = true;
       const buildArgs = ['build', '-f', path.join(runDirs.harness, 'Dockerfile'), '-t', imageTag,
         '--network', 'host',
-        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', `mira.verify.ticket=${labels['mira.verify.ticket']}`,
+        '--label', `mira.verify.owned=true`, '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=13',
         runDirs.harness];
       const build = runDocker(buildArgs, { timeoutMs: 180000 });
       fs.writeFileSync(path.join(runDirs.logs, 'docker-build.log'), build.stdout + build.stderr);
@@ -395,13 +400,14 @@ async function main() {
       containerAttempted = true;
       const createArgs = [
         'run', '-d', '--name', containerName,
-        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', `mira.verify.ticket=${labels['mira.verify.ticket']}`,
+        '--label', 'mira.verify.owned=true', '--label', `mira.verify.run-id=${runId}`, '--label', 'mira.verify.ticket=13',
         '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', '--read-only',
         '--publish', `127.0.0.1::${WEB_CONTAINER_PORT}/tcp`,
         '--mount', `type=bind,source=${runDir},target=${VERIFY_DIR}`,
         '--workdir', VERIFY_DIR,
         ...Object.entries(REQUIRED_CONTAINER_ENV).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
         '--env', `MIRA_STUB_API_KEY=${STUB_API_KEY}`,
+        '--env', `GITLAB_TOKEN=${GITLAB_MOCK_TOKEN}`,
         '--env', `npm_config_registry=${NPM_REGISTRY}`,
         '--env', 'npm_config_update_notifier=false', '--env', 'npm_config_fund=false', '--env', 'npm_config_audit=false',
         '--env', 'CI=true', '--env', 'NO_COLOR=1',
@@ -562,8 +568,7 @@ async function main() {
       const webLogPath = path.join(runDir, WEB_LOG_PATH);
       const launchPattern = /https?:\/\/[^\s"'<>]+token=[A-Za-z0-9_~.%-]+/;
       const started = Date.now();
-      // Cold first boot initializes the fresh DSH profile (and its Web bundle) on a shared CI host; the
-      // observed time has exceeded 5 minutes under load, so keep polling the launch URL without weakening checks.
+      // Cold first start under shared CI load can take much longer than a warm start; wait longer, without relaxing the URL/cookie checks below.
       const deadline = started + 480000;
       let lastAliveCheck = 0;
       while (Date.now() < deadline) {
@@ -776,9 +781,8 @@ async function main() {
         try {
           // Wait for the real app to mount the plugin's sidebar entry and workspace navigation.
           await page.waitFor("(() => { const root = document.getElementById('root'); if (!root || root.children.length === 0) return false; const entry = document.querySelector('[data-mira-entry]'); const nav = document.querySelector('.mp-workspaces, .mp-workspace-rail'); const dialog = Array.from(document.querySelectorAll('button')).some((b) => String(b.innerText || '').trim() === '继续'); return Boolean((entry && nav) || dialog); })()", { timeoutMs: 60000, description: 'DSH shell with Mira navigation entry, workspace nav or first-run dialog' });
-          // A fresh profile shows DSH's preview notice asynchronously after mount (and can be slow on a cold
-          // container); wait for real visible controls instead of sampling once. Clicking Continue only starts
-          // an async settings write, so wait for the notice itself to disappear before expecting setup to open.
+          await sleep(800);
+          // A fresh profile shows DSH's preview notice asynchronously after mount; wait for one of the real visible controls instead of sampling once.
           await page.waitFor("(() => { const visible = (b) => b && b.getBoundingClientRect().width > 0 && b.getBoundingClientRect().height > 0; const buttons = Array.from(document.querySelectorAll('button')); return Boolean(buttons.some((b) => visible(b) && String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '继续') || buttons.some((b) => visible(b) && String(b.innerText || '').replace(/\\s+/g, ' ').trim() === '跳过') || document.querySelector('.mp4-studio-veil')); })()", { timeoutMs: 30000, description: 'visible first-run preview/assistant notice to appear' });
           const dialogPresent = await page.evaluate("Array.from(document.querySelectorAll('button')).some((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && String(b.innerText || '').trim() === '继续'; })");
           if (dialogPresent) { noticeAck = await dismissPreviewNotice(page, { actions }); }
@@ -1253,6 +1257,33 @@ async function main() {
         try { saved = readJsonFile(path.join(runDirs.evidence, 'background-jobs-after-restart.json')); } catch {}
         record.evidence.backgroundJobsAfterRestart = { status: 'failed', evidence: 'evidence/background-jobs-after-restart.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(saved?.failure?.message ?? String(error?.message ?? error), 2500), screenshots: saved?.screenshots ?? {}, failedChecks: saved?.checks?.filter((c) => !c.ok)?.map((c) => ({ name: c.name, actual: truncate(JSON.stringify(c.actual ?? null), 600) })) ?? [] };
         throw new LaneError('background-jobs-after-restart', 'background jobs verification after full DSH Web restart failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/background-jobs-after-restart.json, evidence/background-restart-*.png)');
+      } finally {
+        try { if (page) await page.close(); } catch {}
+        try { if (browser) await browser.close(); } catch {}
+      }
+    });
+
+    await step('gitlab-integration', async () => {
+      if (!launchUrl || !sessionCookieHeader) throw new LaneError('gitlab-integration', 'restarted Web launch URL or session cookie is missing');
+      let browser = null;
+      let page = null;
+      try {
+        browser = await launchBrowser({ executablePath: record.browser.executable, userDataDir: path.join(runDir, 'browser-gitlab'), headless: true });
+        page = await browser.newPage();
+        await page.goto(launchUrl, { timeoutMs: 60000 });
+        const result = await runGitlabScenario(page, {
+          evidenceDir: runDirs.evidence, origin: launchOrigin, cookie: sessionCookieHeader, prefix: 'gitlab',
+          stubLogPath: path.join(runDirs.logs, 'model-stub.log'),
+          scriptPath: path.join(runDirs.config, 'stub-script.json'), runDir,
+        });
+        record.evidence.gitlabIntegration = { status: 'passed', ...result };
+        log(`gitlab-integration: local mock GitLab configured through the real project form; Issue/MR read-back, task comment, external comment/status sync with coordinator summaries, offline error and retry recovery; ${result.checksPassed}/${result.checksTotal} checks passed; evidence ${result.evidence}`);
+      } catch (error) {
+        let saved = null;
+        try { saved = readJsonFile(path.join(runDirs.evidence, 'gitlab-integration.json')); } catch {}
+        const failure = typeof saved?.failure === 'string' ? saved.failure : saved?.failure?.message ?? String(error?.message ?? error);
+        record.evidence.gitlabIntegration = { status: 'failed', evidence: 'evidence/gitlab-integration.json', checksPassed: saved?.checksPassed ?? null, checksTotal: saved?.checksTotal ?? null, failure: truncate(failure, 2500), screenshots: saved?.screenshots ?? [], failedChecks: saved?.checks?.filter((check) => !check.ok)?.map((check) => ({ name: check.name, actual: truncate(JSON.stringify(check.actual ?? null), 600) })) ?? [] };
+        throw new LaneError('gitlab-integration', 'GitLab integration verification failed: ' + truncate(String(error?.message ?? error), 900) + ' (evidence/gitlab-integration.json, evidence/gitlab-*.png)');
       } finally {
         try { if (page) await page.close(); } catch {}
         try { if (browser) await browser.close(); } catch {}
