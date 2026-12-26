@@ -464,6 +464,36 @@ async function runFilesBeforeRestart(page, options) {
     await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' });
     await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
     ev.data.interactions.push('ui:key:Enter');
+    // Same as the proven chat sendTurn: after Enter, require the native draft to clear or the user node to appear.
+    // Some native upload drafts keep focus but ignore a synthetic CDP Enter; a real click on the visible enabled
+    // send button is the ordinary user path. Click it at most once, never retry the message or uploads.
+    let submitted = false;
+    let submittedVia = null;
+    let postSubmit = null;
+    const draftGone = (s) => !s.composer.text.includes(UPLOAD_TEXT) || s.nodes.some((n) => n.text.includes(UPLOAD_TEXT));
+    const enterDeadline = Date.now() + 5000;
+    while (Date.now() < enterDeadline) {
+      const s = await chatState(page, sid, 'write');
+      if (draftGone(s)) { submitted = true; submittedVia = 'enter'; postSubmit = s; break; }
+      await sleep(100);
+    }
+    if (!submitted) {
+      const s = await chatState(page, sid, 'write');
+      const sendButton = s.buttons.find((b) => b.label === '发送消息' && !b.disabled);
+      ev.data.submitAttempt = { enterIgnored: true, composer: s.composer, buttons: s.buttons };
+      if (sendButton) {
+        await page.click('button[aria-label="发送消息"]');
+        ev.data.interactions.push('ui:click:send-button');
+        const clickDeadline = Date.now() + 5000;
+        while (Date.now() < clickDeadline) {
+          const t = await chatState(page, sid, 'write');
+          if (draftGone(t)) { submitted = true; submittedVia = 'send-button'; postSubmit = t; break; }
+          await sleep(100);
+        }
+      }
+    }
+    ev.data.submit = { submitted, via: submittedVia, postSubmitComposer: postSubmit ? postSubmit.composer : null };
+    ev.check('composer.submitted', submitted, { via: submittedVia, composer: (postSubmit || await chatState(page, sid, 'write')).composer }, 'draft sent (cleared or user node appears)');
 
     const finished = await waitUntil(async () => {
       const state = (await serverSnapshot(options, options.projectId)).project;
