@@ -2,7 +2,7 @@
 // Pure planFor checks (no browser, Docker or real profile).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -711,6 +711,66 @@ test('T16 openRow marks only the exact row title, clicks its real selector, reco
   };
   const ev = { data: { rowClicks: [] }, noteInteract(value) { this.interactions = [...(this.interactions || []), value]; } };
 
+  await openRow(page, ev, '电脑');
+  assert.equal(clicked.length, 1);
+  assert.equal(clicked[0].selector, '[data-t16-click="t16-current-row-title"]');
+  assert.equal(clicked[0].target, rows[2].titleEl, 'the scoped selector resolves the unique computer row title, never a row description or sibling');
+  assert.deepEqual(document.querySelectorAll('[data-t16-click]'), [rows[2].titleEl]);
+  assert.deepEqual(ev.interactions, ['ui:click:电脑']);
+  assert.equal(ev.data.rowClicks.length, 1);
+  const recorded = ev.data.rowClicks[0];
+  assert.equal(recorded.ok, true);
+  assert.equal(recorded.label, '电脑');
+  assert.equal(recorded.title, '电脑');
+  assert.equal(recorded.description, 'T16-MOCK 验收电脑 在线');
+  assert.deepEqual({ ...recorded.target }, { tag: 'SPAN', className: 'mp4-setrow-title', text: '电脑' });
+  assert.equal(recorded.hitIsRowTitle, true);
+  assert.equal(recorded.hitInsideRow, true);
+  assert.equal(recorded.markerCount, 1);
+  assert.equal(recorded.markerIsRowTitle, true);
+  assert.deepEqual({ ...recorded.point }, { x: 60, y: 40, width: 100, height: 20 });
+
+  document.elementFromPoint = () => rows[1].titleEl;
+  await assert.rejects(() => openRow(page, ev, '活动与设备'), /click target is not the unique row title/);
+  assert.equal(clicked.length, 1, 'a hit on a different row must not dispatch the click');
+  assert.deepEqual(document.querySelectorAll('[data-t16-click]'), [rows[0].titleEl]);
+  assert.equal(ev.data.rowClicks.length, 2);
+  assert.equal(ev.data.rowClicks[1].ok, true);
+  assert.equal(ev.data.rowClicks[1].hitIsRowTitle, false);
+  assert.equal(ev.data.rowClicks[1].hitInsideRow, false);
+});
+
+test('T16 settings row view strictly rejects missing, substring-only, duplicated, hidden, malformed and misidentified rows', () => {
+  const { document, rows } = settingsRowsDom();
+  const noExact = settingsRowsDom([SETTINGS_ROWS[0], SETTINGS_ROWS[3], SETTINGS_ROWS[4]]);
+  assert.throws(() => settingsRowView(noExact.document, '电脑'), /expected exactly one visible \.mp4-setrow.*found 0.*活动与设备.*电脑文件.*电脑名/);
+  assert.throws(() => settingsRowView(document, '电脑端'), /found 0/);
+  assert.throws(() => settingsRowView(settingsRowsDom([{ title: '电脑', visible: false }]).document, '电脑'), /found 0/);
+  assert.throws(() => settingsRowView(settingsRowsDom([...SETTINGS_ROWS, SETTINGS_ROWS[2]]).document, '电脑'), /found 2/);
+  assert.throws(() => settingsRowView(settingsRowsDom([{ title: null, desc: '电脑' }]).document, '电脑'), /found 0/);
+  const missing = settingsRowsDom([{ title: null, desc: '电脑端采集' }]);
+  assert.throws(() => settingsRowView(missing.document, '电脑'), /found 0.*\[\]/);
+  const multipleTitles = settingsRowsDom([{ titles: ['电脑', '电脑'], desc: '两个标题' }]);
+  assert.throws(() => settingsRowView(multipleTitles.document, '电脑'), /found 0.*\[\["电脑","电脑"\]\]/);
+  assert.throws(() => settingsRowView(settingsRowsDom([{ title: '电脑', type: undefined }]).document, '电脑'), /unexpected row identity/);
+  const wrongType = settingsRowsDom([{ title: '电脑' }]); wrongType.rows[0].row.setAttribute('type', 'submit');
+  assert.throws(() => settingsRowView(wrongType.document, '电脑'), /unexpected row identity/);
+  assert.throws(() => settingsRowView(settingsRowsDom([{ title: '电脑', titleTag: 'i' }]).document, '电脑'), /unexpected title identity/);
+  const badRowTag = settingsRowsDom([{ title: '电脑' }]); badRowTag.rows[0].row.tagName = 'DIV';
+  assert.throws(() => settingsRowView(badRowTag.document, '电脑'), /unexpected row identity/);
+  const twoDesc = settingsRowsDom([{ title: '电脑', desc: 'first' }]); twoDesc.rows[0].row.append(new FakeElement('span', { attrs: { class: 'mp4-setrow-desc' }, text: 'second' }));
+  assert.throws(() => settingsRowView(twoDesc.document, '电脑'), /multiple descriptions/);
+  assert.equal(rows.length, 5);
+  for (const label of ['', ' 电脑', '电脑 ', '电脑"', '电脑\\', '电脑\n', null, undefined, 7]) {
+    assert.throws(() => settingsRowView(document, label), /settings row label/, String(label));
+  }
+  for (const key of ['', 'Bad Key', 'bad_key', null, undefined]) assert.throws(() => markSettingsRow(document, '电脑', key), /marker key/, String(key));
+  const untouched = settingsRowsDom();
+  untouched.rows[0].titleEl.setAttribute('data-t16-click', 'stale');
+  assert.throws(() => markSettingsRow(untouched.document, '不存在的行', 't16-current-row-title'), /found 0/);
+  assert.deepEqual(untouched.document.querySelectorAll('[data-t16-click]'), [untouched.rows[0].titleEl]);
+});
+
 const GENERIC_REQ68_WAKE = '<mira-wake project="总管" reason="conversation" unread="3" request="attention" said="m_333560bc00"> 新动态3条 project attention1, mira requested1, personal dialogue1 ...</mira-wake>';
 const T16_GENERIC_WAKE = { role: 'user', content: GENERIC_REQ68_WAKE };
 const completedRestartHistory = [
@@ -853,7 +913,7 @@ test('T16 live stub server arms only on the route call, survives concurrent non-
   const dir = mkdtempSync(path.join(os.tmpdir(), 'mira-t16-stub-'));
   const logPath = path.join(dir, 'stub.log');
   const stub = await startStub({ port: 0, logPath, controlPath: path.join(dir, 'absent-control.json'), scriptPath: path.join(dir, 'absent-script.json') });
-  t.after(async () => { await stub.close(); rmSync(dir, { recursive: true, force: true }); });
+  t.after(async () => { await stub.close(); });
   const post = async (body) => {
     const response = await fetch(`http://127.0.0.1:${stub.port}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
     assert.equal(response.status, 200);
@@ -920,64 +980,4 @@ test('T16 live stub server arms only on the route call, survives concurrent non-
     ['mira_final', 'shot-conversation', true, false, 'shot-reply-complete'],
     ['plain', null, false, false, 'unarmed'],
   ]);
-});
-
-  await openRow(page, ev, '电脑');
-  assert.equal(clicked.length, 1);
-  assert.equal(clicked[0].selector, '[data-t16-click="t16-current-row-title"]');
-  assert.equal(clicked[0].target, rows[2].titleEl, 'the scoped selector resolves the unique computer row title, never a row description or sibling');
-  assert.deepEqual(document.querySelectorAll('[data-t16-click]'), [rows[2].titleEl]);
-  assert.deepEqual(ev.interactions, ['ui:click:电脑']);
-  assert.equal(ev.data.rowClicks.length, 1);
-  const recorded = ev.data.rowClicks[0];
-  assert.equal(recorded.ok, true);
-  assert.equal(recorded.label, '电脑');
-  assert.equal(recorded.title, '电脑');
-  assert.equal(recorded.description, 'T16-MOCK 验收电脑 在线');
-  assert.deepEqual({ ...recorded.target }, { tag: 'SPAN', className: 'mp4-setrow-title', text: '电脑' });
-  assert.equal(recorded.hitIsRowTitle, true);
-  assert.equal(recorded.hitInsideRow, true);
-  assert.equal(recorded.markerCount, 1);
-  assert.equal(recorded.markerIsRowTitle, true);
-  assert.deepEqual({ ...recorded.point }, { x: 60, y: 40, width: 100, height: 20 });
-
-  document.elementFromPoint = () => rows[1].titleEl;
-  await assert.rejects(() => openRow(page, ev, '活动与设备'), /click target is not the unique row title/);
-  assert.equal(clicked.length, 1, 'a hit on a different row must not dispatch the click');
-  assert.deepEqual(document.querySelectorAll('[data-t16-click]'), [rows[0].titleEl]);
-  assert.equal(ev.data.rowClicks.length, 2);
-  assert.equal(ev.data.rowClicks[1].ok, true);
-  assert.equal(ev.data.rowClicks[1].hitIsRowTitle, false);
-  assert.equal(ev.data.rowClicks[1].hitInsideRow, false);
-});
-
-test('T16 settings row view strictly rejects missing, substring-only, duplicated, hidden, malformed and misidentified rows', () => {
-  const { document, rows } = settingsRowsDom();
-  const noExact = settingsRowsDom([SETTINGS_ROWS[0], SETTINGS_ROWS[3], SETTINGS_ROWS[4]]);
-  assert.throws(() => settingsRowView(noExact.document, '电脑'), /expected exactly one visible \.mp4-setrow.*found 0.*活动与设备.*电脑文件.*电脑名/);
-  assert.throws(() => settingsRowView(document, '电脑端'), /found 0/);
-  assert.throws(() => settingsRowView(settingsRowsDom([{ title: '电脑', visible: false }]).document, '电脑'), /found 0/);
-  assert.throws(() => settingsRowView(settingsRowsDom([...SETTINGS_ROWS, SETTINGS_ROWS[2]]).document, '电脑'), /found 2/);
-  assert.throws(() => settingsRowView(settingsRowsDom([{ title: null, desc: '电脑' }]).document, '电脑'), /found 0/);
-  const missing = settingsRowsDom([{ title: null, desc: '电脑端采集' }]);
-  assert.throws(() => settingsRowView(missing.document, '电脑'), /found 0.*\[\]/);
-  const multipleTitles = settingsRowsDom([{ titles: ['电脑', '电脑'], desc: '两个标题' }]);
-  assert.throws(() => settingsRowView(multipleTitles.document, '电脑'), /found 0.*\[\["电脑","电脑"\]\]/);
-  assert.throws(() => settingsRowView(settingsRowsDom([{ title: '电脑', type: undefined }]).document, '电脑'), /unexpected row identity/);
-  const wrongType = settingsRowsDom([{ title: '电脑' }]); wrongType.rows[0].row.setAttribute('type', 'submit');
-  assert.throws(() => settingsRowView(wrongType.document, '电脑'), /unexpected row identity/);
-  assert.throws(() => settingsRowView(settingsRowsDom([{ title: '电脑', titleTag: 'i' }]).document, '电脑'), /unexpected title identity/);
-  const badRowTag = settingsRowsDom([{ title: '电脑' }]); badRowTag.rows[0].row.tagName = 'DIV';
-  assert.throws(() => settingsRowView(badRowTag.document, '电脑'), /unexpected row identity/);
-  const twoDesc = settingsRowsDom([{ title: '电脑', desc: 'first' }]); twoDesc.rows[0].row.append(new FakeElement('span', { attrs: { class: 'mp4-setrow-desc' }, text: 'second' }));
-  assert.throws(() => settingsRowView(twoDesc.document, '电脑'), /multiple descriptions/);
-  assert.equal(rows.length, 5);
-  for (const label of ['', ' 电脑', '电脑 ', '电脑"', '电脑\\', '电脑\n', null, undefined, 7]) {
-    assert.throws(() => settingsRowView(document, label), /settings row label/, String(label));
-  }
-  for (const key of ['', 'Bad Key', 'bad_key', null, undefined]) assert.throws(() => markSettingsRow(document, '电脑', key), /marker key/, String(key));
-  const untouched = settingsRowsDom();
-  untouched.rows[0].titleEl.setAttribute('data-t16-click', 'stale');
-  assert.throws(() => markSettingsRow(untouched.document, '不存在的行', 't16-current-row-title'), /found 0/);
-  assert.deepEqual(untouched.document.querySelectorAll('[data-t16-click]'), [untouched.rows[0].titleEl]);
 });
