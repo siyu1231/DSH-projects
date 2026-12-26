@@ -156,3 +156,33 @@ test('controlled select does not send the next arrow on a transient enabled valu
   assert.ok(presses[1].at >= savedAt, `second key at ${presses[1].at} ms was sent before the first save committed at ${savedAt} ms`);
 });
 
+// Real TaskRunner save sets busy/disabled on the focused select; Chrome then blurs it. The
+// re-enabled select shows the committed intermediate value, but a raw ArrowDown without
+// focusing it again is dispatched to <body>. Every step must re-focus the actual control.
+test('controlled select refocuses after a disabling save before sending the next real key', async () => {
+  let time = 0, value = '', disabled = false, focused = true, pending = null, saveDue = Infinity;
+  const presses = [], dropped = [];
+  let focusCalls = 0;
+  const sleep = async (ms) => {
+    time += ms;
+    if (pending !== null && time >= saveDue) { value = pending; pending = null; disabled = false; }
+  };
+  const read = async () => ({ value, label: optionLabel(value), disabled });
+  const focus = async () => {
+    focusCalls += 1;
+    if (disabled) return { focused: false, disabled: true };
+    focused = true;
+    return { focused: true, disabled: false };
+  };
+  const pressKey = async (name) => {
+    presses.push({ name, at: time, value, focused });
+    if (!focused || disabled || pending !== null) { dropped.push(name); return; }
+    focused = false; // disabling the focused select blurs it; re-enabling does not restore focus
+    pending = arrowStep(value, name); disabled = true; saveDue = time + 140;
+  };
+  const result = await selectNativeOption({ selector: 'effort', wanted: 'medium', options: EFFORT_OPTIONS, pressKey, read, focus, timeoutMs: 5000, intervalMs: 50, now: () => time, sleep });
+  assert.deepEqual(result, { value: 'medium', label: 'Medium' });
+  assert.deepEqual(presses, [{ name: 'ArrowDown', at: 0, value: '', focused: true }, { name: 'ArrowDown', at: 200, value: 'low', focused: true }]);
+  assert.deepEqual(dropped, []);
+  assert.equal(focusCalls, 2, 'the native control is refocused before each arrow');
+});
