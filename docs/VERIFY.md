@@ -1,13 +1,19 @@
-# Isolated Web verification lane (tickets #2–#5)
+# Isolated Web verification lane (dsh-mira-projects on DSH 0.3.x)
 
-This lane boots a fresh, real DeepSeek Harness Web build (`@deepseek-ai/dsh@0.3.0-rc.5`)
+`scripts/verify/verify.mjs` is the available isolated Web verification entry point for the
+DSH 0.3.x upgrade. It boots a fresh, real DeepSeek Harness Web build (`@deepseek-ai/dsh@0.3.0-rc.5`)
 with the locally built `dsh-mira-projects` plugin installed into a disposable profile inside an
 unprivileged Linux container, without touching the developer's real DSH profile, home directory,
 plugins, or Docker resources. It drives the real headless Chromium Web UI with genuine mouse and
-keyboard input to exercise the ticket #4 project/task/board loop and the ticket #5 project
-conversation in a real DSH 0.3 session, including a refresh and a full restart of the independent
-DSH Web process inside the same container and run directory. The model provider is always the
-local deterministic stub; no external model or service is used.
+keyboard input in a real DSH 0.3 session against the local deterministic model stub
+(`mira-stub` / `mira-stub-model`); no external model or service is used.
+
+Coverage follows tickets #2–#16: the owner project/task/board flow, project conversation, Mira
+personal assistant, background jobs, automations, GitLab sync, task execution, files and
+deliverables, collaboration, role isolation, read-only connectors and external runner CLI stubs,
+including page reloads and full restarts of the independent DSH Web process inside the same
+container and run directory. Tickets #7 (model selection) and #16 (computer observation) add their
+own steps to the same lane; the authoritative per-run step list is `steps[]` in that run's `run.json`.
 
 ## Run it
 
@@ -43,6 +49,15 @@ The committed baseline record of the first passing run is in
 [`docs/verify/BASELINE.md`](verify/BASELINE.md). The full run record and raw evidence stay
 in the gitignored `.verify/runs/<run-id>/` directory.
 
+This is the available isolated Web verification entry for the DSH 0.3.x upgrade: acceptance
+evidence must come from a fresh run of this lane against a clean HEAD, never from starting DSH on
+the host. The committed final acceptance record is
+[`docs/verify/ACCEPTANCE.md`](verify/ACCEPTANCE.md); its status line records whether the final
+integrated run has passed. Alongside the lane, the Node 24 scoped unit tests (all existing and
+newly added tests on the final tip, excluding only the genuinely optional old device-bridge tests)
+and the lane self-tests are run in temp directories only; the exact commands, scope and results are
+recorded in the acceptance record.
+
 ## What a run does
 
 | Step | What happens | Evidence |
@@ -62,11 +77,33 @@ in the gitignored `.verify/runs/<run-id>/` directory.
 | `browser-render` | Starts a private headless Chromium profile under the run directory and navigates to the real DSH Web URL. Waits for the DSH shell plus the plugin's navigation entry; dismisses the DSH preview notice with a real click when present, skips the plugin's own first-run assistant setup with a real click when present, and presses the real sidebar entry for the plugin's Projects panel, then waits for its page frame. Checks the plugin style is applied, the plugin route hash is reached and no runtime exceptions or console errors were recorded, and captures a screenshot. | `evidence/browser-render.json`, `evidence/browser-profile.json`, `evidence/web-rendered.png`, retained `browser/` profile |
 | `owner-flow` | Reuses the authenticated launch URL in a fresh headless Chromium profile (`browser-owner/`) and drives the product like its owner, with real clicks and typed input through `scripts/verify/lib/browser-driver.mjs`: creates a project from the visible 新建项目 form; opens 项目设置, edits the project name and instructions, expands 做事说明, adds two workers (评审员, 测试员) with responsibilities and saves; opens 新建任务, enters title/description, picks priority P1 and assignee 评审员; opens the task, presses 编辑任务, edits title, description, status→待验收, priority→P0, assignee→测试员 and saves; switches to the native 看板 tab and verifies the same card sits in the 待验收 column with matching fields; changes status→等你处理 and assignee→评审员 from the board selects; switches back to 项目任务 and verifies the list grouping/row match; reloads the page and re-opens the project to verify list, edit-form prefill, board and settings all persisted. Every interaction is recorded, key screens are screenshotted, and server state is cross-checked over the authenticated `/api/mira-projects/state?project=<id>` route. | `evidence/owner-flow.json`, `evidence/owner-*.png`, `evidence/state-before-restart.json`, retained `browser-owner/` profile |
 | `project-chat` | In a fresh headless Chromium profile (`browser-chat/`) opens the project the owner flow created and reads the coordinator session id DSH bound for it. Types a real message into the native composer and presses Enter. The deterministic stub sees the project coordinator's offered plugin tools (`list_threads` among them) and the `# 项目协作` role prompt in the request, answers with an OpenAI-compatible streaming `tool_calls` delta for `list_threads {"state":"all"}`, and after DSH has really executed the plugin tool and sent the tool result back, streams the final reply `MIRA_CHAT_TOOL_OK` in delayed chunks. The step records DOM samples while the text is still partial / `data-streaming` is present, the `看了任务列表` tool card (state `ok`) and its expanded result (the real thread title returned by the plugin), screenshots, then asserts: the user message and assistant reply are persisted as project messages in order (`native: true`, human→`coordinator`, human seq < assistant seq); the state API still points at the same coordinator session; the stub log shows `tool_call` → `final_text` with the plugin's real result containing the thread title; the project store gained `tool.called list_threads ok` and mirrored messages without a new `session.bound`; the DSH session directory set is unchanged while the coordinator's `session.v4.jsonl.zstd` grew. After `page.reload()` the same session renders the same visible conversation text, flow order and tool cards, and the API chat is unchanged. | `evidence/project-chat.json`, `evidence/chat-*.png`, `logs/model-stub.log`, retained `browser-chat/` profile, DSH data in `dsh-home/` |
+| `mira-assistant` | In a fresh headless Chromium profile (`browser-mira/`) opens Mira's native DSH 0.3 hub conversation: streams a reply, runs the scripted `hub_about_remember` tool call with its result, shows the saved memory and renamed assistant look in personal settings, and proves later turns read the memory/look; history, memory and settings persist across a page reload. | `evidence/mira-assistant.json`, `evidence/mira-*.png`, `logs/model-stub.log`, DSH data in `dsh-home/` |
+| `background-jobs` | Runs all eight background workers through the DSH 0.3 side-call contract against the stub, including failure, cancel and retrigger; their outputs are visible in 待你决定 / 记忆 / 项目任务 / 项目设置 / workers / today views. | `evidence/background-jobs.json`, `evidence/background-*.png`, `logs/model-stub.log` |
+| `automations` | Creates project automations from the real Web UI/action API on the native DSH 0.3 schedule service: due occurrences wake the project coordinator (inbox read + mirrored reply), pause deletes the native plan and stays silent, and re-enable registers a fresh generation. | `evidence/automation.json`, `evidence/automation-*.png`, `logs/model-stub.log` |
 | `web-restart` | Host writes `control/restart-request.json` to the in-container supervisor, which sends SIGTERM to the DSH Web child only (fallback SIGKILL after 8 s), waits for it to exit and spawns a brand-new `dsh --profile web ...` process in the same container with the same `/verify` data, profile and model stub, appending to `logs/dsh-web.log`. The step asserts a different PID, reads only the newly appended log bytes to get the new one-time launch URL, performs a fresh token→`HttpOnly` cookie exchange and checks the authenticated state API again. | `evidence/web-restart.json` (PIDs, exit, redacted URL/cookie flags), `control/restart-request.json`, `control/restart-status.json`, `logs/dsh-web.log`, `logs/container-main.log` |
+| `automation-after-restart` | After the full DSH Web restart, a fresh browser checks that active, completed and paused plans are reconciled; the pending periodic plan and a re-enabled one-shot still fire and wake the coordinator, and a final pause stops them. | `evidence/automation-after-restart.json`, `evidence/automation-restart-*.png` |
 | `owner-flow-after-restart` | Launches another fresh headless Chromium profile (`browser-restart/`) against the new launch URL, authenticates again, and verifies the project name/instructions/workers and task title/description/status/priority/assignee survived the full process restart on both list and board views. It then continues editing: opens the task, changes title, description, status, priority and assignee, saves, and asserts list, board and server views agree on the final values. | `evidence/owner-flow-after-restart.json`, `evidence/owner-restart-*.png`, `evidence/state-after-restart.json`, `evidence/state-final.json`, retained `browser-restart/` profile |
 | `project-chat-after-restart` | After the full DSH Web process restart, a fresh headless Chromium profile (`browser-chat-restart/`) authenticates with the new launch URL and opens the same project. Asserts the state API still binds the same coordinator session id, the project history (user message, reply, tool card) is intact on boot and rendered in the same session, and the session directory set / `session.bound` counts did not change. Types a second message into the composer and presses Enter: the stub again scripts `list_threads`, DSH executes it in the resumed session and returns the real result, and the final reply streams. Asserts exactly one new human message followed by one new assistant message with all prior history unchanged, the coordinator session file grew again, no new session was created, and another reload renders the same conversation text, flow order and cards. | `evidence/project-chat-after-restart.json`, `evidence/chat-restart-*.png`, retained `browser-chat-restart/` profile |
+| `mira-assistant-after-restart` | A fresh browser on the restarted Web reopens the same hub session with identical history and persisted memory/settings, then streams a memory- and look-dependent reply in that same session. | `evidence/mira-assistant-after-restart.json`, `evidence/mira-restart-*.png` |
+| `background-jobs-after-restart` | A fresh browser on the restarted Web still shows every job record and persisted output, and the foreground assistant replies in the same session. | `evidence/background-jobs-after-restart.json`, `evidence/background-restart-*.png` |
+| `gitlab-integration` | Configures a ticket-linked project in the real UI against a local mock GitLab inside the container, then checks linked Issue/MR readback, task comments observed by the mock, external comment/status sync with untrusted summaries in the project chat, and sync failure/recovery without leaving the task mid-flight or bypassing acceptance. | `evidence/gitlab-integration.json`, `evidence/gitlab-*.png`, `mock-gitlab/requests.jsonl` |
+| `task-execution` | Drives a real worker session: serial rounds are delivered in its own worktree, a pending-restart digest is replayed once, and after a Web restart a running task resumes and completes its queued round. | `evidence/task-execution.json`, `evidence/exec-*.png`, `evidence/exec-restart-*.json` |
+| `files-attachments` | Uploads an image and a Markdown file through the real native composer file input; checks the native message card name/type/size and loaded thumbnail, project-file registration, the shared files list, inline previews, real browser downloads matching stored bytes, and task deliverables collected from the worker workspace. Storage is inside the run's profile data directory under `/verify`. | `evidence/files-attachments.json`, `evidence/files-*.png`, `downloads/files`, DSH data in `dsh-home/` |
+| `files-web-restart` | Stops and relaunches the real DSH Web process for the files persistence check (same container and run directory). | `evidence/files-web-restart.json` |
+| `files-attachments-after-restart` | A fresh browser on the restarted Web shows the native attachments, shared files list, task deliverables, previews and downloads; after a page refresh the same bytes are still served from the profile. | `evidence/files-attachments-after-restart.json`, `evidence/files-restart-*.png`, `downloads/files-restart` |
+| `collab` | A real worker session accepts a mid-round Web steer (delivered/processed receipts), a real subagent shows running then persists after a restart, and a quiet task digest wakes the coordinator, which writes a follow-up into the same task conversation; the step performs its own full Web restarts. | `evidence/collab.json`, `evidence/collab-restart-*.json`, `logs/model-stub.log` |
+| `role-isolation` | Observes real coordinator/member/Mira model requests: coordinator and member are offered no `hub_*` tools, Mira is offered hub tools (including `hub_about_remember`) and no project role tools. | `evidence/role-isolation.json`, `evidence/role-*.png`, `logs/model-stub.log` |
+| `connectors` | Enables two read-only connectors (Feishu chat and Graph mail) from the real 邮件与飞书来源 dialog against isolated loopback mocks: first and incremental Feishu polls, a mail timeout that leaves Feishu and Mira working, retry/recovery, mail tombstone/dedupe/retention, Mira `hub_search`, a `next_step` card on the 待你决定 board and today view, an isolated Feishu HTTP 500 with retained records and mail still syncing, UI pause/re-enable. | `evidence/connectors.json`, `evidence/connectors-*.png`, `logs/connector-mock.log`, `logs/model-stub.log` |
+| `connectors-restart` | Restarts only the DSH Web child process; the container, local connector mocks and `/verify` data stay running. Records the mock-request watermark for the post-restart checks. | `evidence/connectors-restart.json` |
+| `connectors-after-restart` | A fresh browser on the restarted Web verifies connector configuration, policies and pulled observations persist; re-enabling mail syncs without duplicates and Feishu resumes polling. | `evidence/connectors-after-restart.json`, `evidence/connectors-restart-*.png` |
 | `startup-log-check` | Scans `logs/dsh-web.log` after render for error-level lines and plugin load, dependency resolution or service/registration/injection failures; also checks the DSH Web process is still running and the listening line is present. Stored lines are token-redacted. | `evidence/startup-log-check.json` |
+| `external-runners` | Configures Claude Code and Codex as members through the existing 「由谁执行」 setting with only local CLI stubs on `/verify/bin` in the container PATH: task handoff (instructions, role, workspace), run log/output in the task UI, retryable sign-in and failed-exit notices, a message queued while the runner works and delivered to the resumed session, replies written back, and persistence across full Web restarts. | `evidence/external-runners.json`, `evidence/external-*.png`, `evidence/external-restart-*.json`, `logs/external-cli-wrappers.json`, `logs/external-cli-stub.jsonl` |
 | `isolation-evidence` | Re-checks in-container env + `/proc/self/mountinfo` self-check and a final `docker inspect` before teardown. | `logs/container-env-isolation.json`, `logs/container-mountinfo.txt`, `logs/container-main.log`, `evidence/docker-inspect-final.json` |
+
+The merged ticket #7 and #16 changes add `model-selection`, `device-observation-computers` and
+`device-observation-computers-after-restart` to this lane; their checks, screenshots and evidence
+paths are listed in `steps[]` and `artifacts` of the final run record and summarized in
+[`docs/verify/ACCEPTANCE.md`](verify/ACCEPTANCE.md).
 
 Finally the lane removes only the container and image it created (after verifying name, labels,
 run id, and image id), and keeps the entire run directory. If any step fails, the same owned
@@ -127,6 +164,10 @@ teardown runs and the run is recorded as failed; the run directory is still kept
   browser-chat/  browser-chat-restart/ # private profiles used for the real project conversation before/after the Web process restart
 ```
 
+Later tickets add their own evidence files and browser profiles under the same run directory;
+`run.json` `artifacts` is the complete index for a given run, and the layout above lists only the
+common core.
+
 `run.json` is written continuously (`status: "running"` until the end), so even a crashed run
 leaves a trail. The project created by `owner-flow` (`官网改版验收（已编辑）`), its task, the project
 conversation messages and the coordinator's real DSH session remain inside the retained run's
@@ -159,6 +200,46 @@ E:\code\tools\node-v24.22.3-win-x64\node.exe scripts/verify/verify.mjs
 
 Remove the environment variable afterwards. The failed run directory is kept like any other
 run; delete it explicitly with `cleanup.mjs <run-id>` if you do not want it.
+
+## Final acceptance record
+
+The committed final acceptance record is [`docs/verify/ACCEPTANCE.md`](verify/ACCEPTANCE.md).
+Until the final integrated run passes it is a clearly marked PENDING template; never fill it from
+an earlier ticket run or from a host-side smoke test.
+
+The record for the final fresh run must contain, at minimum:
+
+- **Run identity and clean candidate**: the real run id (`YYYYMMDDTHHmmss-<8 hex>`), pass status and
+  timestamps, final clean HEAD commit, branch/merge state, and an auditable diff against the
+  `9b64432` baseline (`git diff --name-status 9b64432 <final-head>` and `--stat`).
+- **Versions**: the host Node used to orchestrate; in-container Node, DSH (`0.3.0-rc.5`), npm/pnpm,
+  plugin version and the model stub identity — as observed in `evidence/versions.json` and `run.json`,
+  not just what was planned.
+- **Docker isolation configuration and observed checks**: container/image names and labels; user,
+  capabilities, `no-new-privileges`, read-only rootfs, network mode, published port; the single
+  run-directory bind mount; the exact environment allowlist; and the passed `docker inspect`
+  (initial + final), in-container env and `/proc/self/mountinfo` checks.
+- **Every step, item by item**: the complete `steps[]` list from the final `run.json` in order, each
+  with passed/failed status, duration and the evidence paths (JSON evidence, screenshots, logs, data
+  snapshots) used by that step. The final run must include every pre-existing lane step plus the
+  merged ticket #7 `model-selection` step and ticket #16 `device-observation-computers` /
+  `device-observation-computers-after-restart` steps.
+- **Scoped Node 24 unit tests**: the exact command(s) and test scope used on the final tip (all
+  existing and newly added tests, excluding only the genuinely optional old device-bridge tests),
+  pass/fail/skip counts, duration and saved log.
+- **Retained test data**: the run directory path, confirmation it was kept (only the owned container
+  and per-run image are removed by teardown), and what remains inside (`run.json`, `logs/`,
+  `evidence/`, `downloads/`, `dsh-home/` profile data, `config/verify.patch.yml`, `harness/`, npm
+  install/cache, browser profiles). Note which raw files may hold ephemeral tokens.
+- **Safety confirmations**: the real Desktop and Web profiles were not installed into or modified by
+  the run; the real user `.dsh` / `mira-projects` data was never mounted or touched; optional
+  component sources (`container-node`, `postgres-lab`, device bridge `ProjectDeviceBridge` /
+  `DeviceDockerHost`, remote nodes) were neither changed nor verified as working; existing Docker
+  containers, images, volumes and backups (e.g. hindsight) were not touched; no data migration was
+  run and no real-profile installation was performed. Each confirmation cites the observation that
+  proves it (inspect/mountinfo/teardown evidence, diff scope, or host-write audit), not just a claim.
+- **Residual risk**: the real DSH Desktop shell was not launched; desktop coverage is shared code
+  plus unit tests only.
 
 ## Baseline for later tickets
 
