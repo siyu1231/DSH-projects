@@ -57,10 +57,17 @@ export async function launchBrowser({ executablePath = findBrowserExecutable(), 
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   if (!port || !browserPath) { try { child.kill(); } catch {} throw new Error('browser DevToolsActivePort file was incomplete'); }
-  const ws = new WebSocket(`ws://127.0.0.1:${port}${browserPath}`);
+  let ws;
   try {
-    await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', () => reject(new Error(`browser CDP websocket failed: ${stderr.trim()}`)), { once: true }); });
-  } catch (error) { try { child.kill(); } catch {} throw error; }
+    ws = await openDevToolsSocket(`ws://127.0.0.1:${port}${browserPath}`, {
+      timeoutMs: 12000,
+      retryMs: 100,
+      isAlive: () => child.exitCode === null && child.signalCode === null,
+    });
+  } catch (error) {
+    try { child.kill(); } catch {}
+    throw new Error(`browser CDP websocket failed: ${stderr.trim()} (${error.message})`);
+  }
   let nextId = 0;
   const pending = new Map();
   const listeners = new Map();
@@ -103,6 +110,81 @@ export async function launchBrowser({ executablePath = findBrowserExecutable(), 
     },
   };
   return browser;
+}
+
+// Chrome can print its DevTools URL just before the socket accepts connections (or briefly refuse it under load).
+// Retry the handshake only while the same child is alive, bounded by one total deadline; never on a dead child.
+export async function openDevToolsSocket(webSocketUrl, {
+  timeoutMs = 12000,
+  retryMs = 120,
+  isAlive = () => true,
+  WebSocketImpl = globalThis.WebSocket,
+} = {}) {
+  const Socket = WebSocketImpl;
+  if (typeof Socket !== 'function') throw new Error('WebSocket is not available in this Node runtime');
+  const interval = Math.max(1, retryMs);
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let probe = null;
+    let retryTimer = null;
+    let deadlineTimer = null;
+    let aliveTimer = null;
+    const stopTimers = () => {
+      if (retryTimer) clearTimeout(retryTimer);
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (aliveTimer) clearInterval(aliveTimer);
+      retryTimer = null; deadlineTimer = null; aliveTimer = null;
+    };
+    const closeProbe = () => {
+      if (!probe) return;
+      const current = probe; probe = null;
+      current.detach();
+      try { current.ws.close(); } catch {}
+    };
+    const finish = (error, socket) => {
+      if (settled) return;
+      settled = true;
+      stopTimers();
+      if (error) { closeProbe(); reject(error); return; }
+      if (probe) { probe.detach(); probe = null; }
+      resolve(socket);
+    };
+    const retryOrFail = (reason) => {
+      if (settled) return;
+      if (!isAlive()) { finish(new Error(`browser process exited before CDP WebSocket opened (${reason})`)); return; }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) { finish(new Error(`CDP WebSocket did not open within ${timeoutMs} ms (${reason})`)); return; }
+      retryTimer = setTimeout(attempt, Math.min(interval, remaining));
+    };
+    const attempt = () => {
+      retryTimer = null;
+      if (settled) return;
+      if (!isAlive()) { finish(new Error('browser process exited before CDP WebSocket opened')); return; }
+      let socket;
+      try { socket = new Socket(webSocketUrl); } catch (error) { retryOrFail(String(error?.message ?? error)); return; }
+      let handlers = [];
+      const current = { ws: socket, detach: () => { for (const [type, fn] of handlers) socket.removeEventListener(type, fn); } };
+      probe = current;
+      const onOpen = () => {
+        if (settled || probe !== current) return;
+        current.detach(); probe = null;
+        finish(null, socket);
+      };
+      const onFailure = (reason) => () => {
+        if (settled || probe !== current) return;
+        closeProbe();
+        retryOrFail(reason);
+      };
+      handlers = [['open', onOpen], ['error', onFailure('connection error')], ['close', onFailure('connection closed before open')]];
+      for (const [type, fn] of handlers) socket.addEventListener(type, fn, { once: true });
+    };
+    deadlineTimer = setTimeout(() => finish(new Error(`CDP WebSocket did not open within ${timeoutMs} ms`)), timeoutMs);
+    aliveTimer = setInterval(() => {
+      if (!isAlive()) finish(new Error('browser process exited before CDP WebSocket opened'));
+    }, Math.min(50, interval));
+    attempt();
+  });
 }
 
 function createPage(browser, targetId, sessionId) {

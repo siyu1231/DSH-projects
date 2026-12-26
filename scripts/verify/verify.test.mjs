@@ -25,6 +25,7 @@ import {
   removeRunDir,
   resolveOwnedRunDir,
 } from './lib/safety.mjs';
+import { planFor, STUB_TOOL_NAME, STUB_TOOL_REPLY } from './container/stub-model.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const RUN_ID = '20261225T090000-abcdef12';
@@ -444,4 +445,85 @@ test('scripts forbid the shell home-variable name and cleanup never shells out',
   assert.equal(cleanupText.includes('child_process'), false);
   assert.equal(safetyText.includes('child_process'), false);
   assert.equal(/Remove-Item/.test(cleanupText + safetyText), false);
+});
+
+test('project-chat scripted trigger survives DSH 0.3 content parts and trailing injected user-role context', () => {
+  const messages = [
+    { role: 'system', content: '# 项目协作\n你是项目助理。' },
+    { role: 'user', content: [{ type: 'text', text: '请协调者查看项目线程并回复。' }] },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>runtime context</system-reminder>' }] },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>skill catalog</system-reminder>' }] },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>time context</system-reminder>' }] },
+  ];
+  const tools = [{ type: 'function', function: { name: STUB_TOOL_NAME } }];
+  const plan = planFor({ messages, tools }, null);
+  assert.equal(plan.mode, 'tool_call');
+  assert.equal(plan.tool.name, STUB_TOOL_NAME);
+  assert.equal(plan.prompt.chatTrigger, true);
+
+  const continued = planFor({
+    messages: [
+      ...messages,
+      { role: 'assistant', content: '', tool_calls: [{ id: 'call-1', type: 'function', function: { name: STUB_TOOL_NAME, arguments: '{"state":"all"}' } }] },
+      { role: 'tool', tool_call_id: 'call-1', content: '[]' },
+    ],
+    tools,
+  }, null);
+  assert.equal(continued.mode, 'final_text');
+  assert.equal(continued.text, STUB_TOOL_REPLY);
+  assert.equal(continued.prompt.chatTrigger, true);
+});
+
+test('an older project-chat trigger does not leak into a later injected reminder turn', () => {
+  const body = {
+    messages: [
+      { role: 'system', content: '# 项目协作\n你是项目助理。' },
+      { role: 'user', content: '请协调者查看项目线程并回复。' },
+      { role: 'assistant', content: 'MIRA_CHAT_TOOL_OK' },
+      { role: 'user', content: [{ type: 'text', text: '<system-reminder>time context</system-reminder>' }] },
+    ],
+    tools: [{ type: 'function', function: { name: STUB_TOOL_NAME } }],
+  };
+  const plan = planFor(body, null);
+  assert.equal(plan.mode, 'plain');
+  assert.equal(plan.prompt.chatTrigger, false);
+});
+
+test('a DSH repeat-call guard after the third inbox_read keeps the GitLab MR summary on its wake turn', () => {
+  const coordinator = '# 项目协作\n你是项目「T13 GitLab 本地集成」的项目助理。\n## 你的角色：只协调，不亲自干活\n';
+  const wake = '<mira-wake project=\"T13 GitLab 本地集成\" reason=\"gitlab\" unread=\"1\">收件箱更新：1 条未读。</mira-wake>';
+  const tools = ['inbox_read', 'no_reply', 'post_message'].map((name) => ({ type: 'function', function: { name } }));
+  const coord = { role: 'coordinator', systemIncludes: 'T13 GitLab 本地集成' };
+  const onWake = { ...coord, lastUserIncludes: '<mira-wake' };
+  const script = { rules: [
+    { id: 'gitlab-coord-read', match: { ...onWake, calledToolsExclude: ['inbox_read'] }, action: { type: 'tool_call', tool: 'inbox_read', arguments: {}, chunkDelayMs: 40 } },
+    { id: 'gitlab-coord-note-summary', match: { ...onWake, calledTools: ['inbox_read'], toolResultIncludes: ['WEB13_EXTERNAL_NOTE_13', 'gitlab_note'] }, action: { type: 'final_text', text: 'GitLab 新评论摘要：WEB13_EXTERNAL_NOTE_13' } },
+    { id: 'gitlab-coord-issue-summary', match: { ...onWake, calledTools: ['inbox_read'], toolResultIncludes: ['gitlab_issue', '状态变为 closed'] }, action: { type: 'final_text', text: 'GitLab 状态摘要：Issue #5 已关闭' } },
+    { id: 'gitlab-coord-mr-summary', match: { ...onWake, calledTools: ['inbox_read'], toolResultIncludes: ['gitlab_mr_change', '状态变为 closed'] }, action: { type: 'final_text', text: 'GitLab 状态摘要：MR !1 已关闭' } },
+  ] };
+  const first = planFor({ messages: [
+    { role: 'system', content: coordinator },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>runtime context</system-reminder>' }] },
+    { role: 'user', content: [{ type: 'text', text: wake }] },
+  ], tools }, script);
+  assert.equal(first.mode, 'tool_call');
+  assert.equal(first.tool.name, 'inbox_read');
+
+  const mrResult = '<item seq=\"39\" kind=\"gitlab_mr_change\">GitLab 状态变化：MR !1「票据13：验证 GitLab 双向同步」状态变为 closed。</item>\n未读已全部读完。';
+  const continued = planFor({ messages: [
+    { role: 'system', content: coordinator },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>runtime context</system-reminder>' }] },
+    { role: 'user', content: [{ type: 'text', text: wake }] },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'call_3_inbox_read', type: 'function', function: { name: 'inbox_read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_3_inbox_read', content: mrResult },
+    // Exact DSH 0.3 shape observed on the third identical inbox_read: content parts in an extra user message.
+    { role: 'user', content: [{ type: 'text', text: 'You are repeating the exact same tool call with identical arguments. Carefully analyze the previous result before calling again: if the task is not complete, try a different approach or different arguments instead of repeating the call.' }] },
+  ], tools }, script);
+  assert.equal(continued.mode, 'final_text');
+  assert.equal(continued.ruleId, 'gitlab-coord-mr-summary');
+  assert.equal(continued.text, 'GitLab 状态摘要：MR !1 已关闭');
+  assert.equal(continued.prompt.wakeReason, 'gitlab');
+  assert.deepEqual(continued.prompt.calledToolsAfterUser, ['inbox_read']);
+  assert.match(continued.prompt.toolResultSnippet, /gitlab_mr_change/);
+  assert.match(continued.toolResults.at(-1).content, /状态变为 closed/);
 });

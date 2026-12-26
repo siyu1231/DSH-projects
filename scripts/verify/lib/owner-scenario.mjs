@@ -2,6 +2,7 @@
 // CDP mouse/keyboard input on visible controls plus the same-origin state API for assertions.
 import fs from 'node:fs';
 import path from 'node:path';
+import { dismissPreviewNotice } from './preview-notice.mjs';
 
 export const OWNER = {
   projectName: '官网改版验收',
@@ -211,12 +212,12 @@ async function visibleLabels(page) {
 
 export async function settleShell(page, actions) {
   await page.waitFor("(() => { const root = document.getElementById('root'); return Boolean(root && root.children.length > 0 && (document.querySelector('[data-mira-entry]') || document.querySelector('.mp-workspaces, .mp-workspace-rail') || Array.from(document.querySelectorAll('button')).some((b) => (b.innerText || '').trim() === '继续'))); })()", { timeoutMs: 60000, intervalMs: 250, description: 'Web shell to finish loading' });
-  // The DSH preview notice mounts asynchronously after the shell; poll briefly for it (or for the plugin's
-  // own first-run setup) instead of checking once and leaving the modal to block later real clicks.
+  // DSH may mount its preview notice asynchronously on a cold profile; poll real visible controls rather than sampling once.
   const noticeDeadline = Date.now() + 8000;
   while (Date.now() < noticeDeadline) {
-    if (await hasVisibleNamed(page, '继续')) { await page.clickText('继续', { timeoutMs: 5000 }); if (actions) actions.push('ui:click:继续'); await sleep(700); break; }
-    if (await hasVisibleNamed(page, '跳过') || await page.evaluate("Boolean(document.querySelector('.mp4-studio-veil'))")) break;
+    if (await hasVisibleNamed(page, '继续')) { await dismissPreviewNotice(page, { actions, action: 'ui:click:继续' }); break; }
+    if (await hasVisibleNamed(page, '跳过')) break;
+    if (await page.evaluate("Boolean(document.querySelector('.mp4-studio-veil'))")) break;
     await sleep(200);
   }
   await page.waitFor("Boolean(document.querySelector('[data-mira-entry]') && (document.querySelector('.mp-workspaces') || document.querySelector('.mp-workspace-rail')))", { timeoutMs: 45000, intervalMs: 250, description: 'plugin entry and workspace rail after first-run notice' });
@@ -473,6 +474,37 @@ async function clickButtonInPane(page, label, actions, tag) {
   await sleep(300);
 }
 
+async function hasEnabledNewTaskButton(page) {
+  return Boolean(await callPage(page, () => {
+    const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+    const pane = Array.from(document.querySelectorAll('.mp4-tabpane')).find(vis);
+    return Boolean(pane && Array.from(pane.querySelectorAll('button')).some((b) => vis(b) && !b.disabled && String(b.innerText || '').trim() === '新建任务'));
+  }));
+}
+
+// Opening the task form is local UI state on a freshly shown pane. A real CDP click can land on the
+// button as the dock/pane rerenders, leaving the old button's click unapplied. Retry a fresh visible
+// click only while the button is still there; filling and creating the task remain strictly required.
+export async function retryOpenNewTaskForm({ hasButton, clickButton, waitForm, waitLingeringForm, onAttempt = () => {} }) {
+  let attempts = 0;
+  let opened = false;
+  for (let n = 1; n <= 3; n += 1) {
+    if (!(await hasButton())) break;
+    await clickButton();
+    attempts = n;
+    onAttempt(n);
+    try {
+      await waitForm();
+      opened = true;
+      break;
+    } catch (error) {
+      if (n === 3) throw error;
+    }
+  }
+  if (!opened) await waitLingeringForm();
+  return attempts;
+}
+
 async function readErrors(page, scopeSelector) {
   return callPage(page, (scope) => {
     const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
@@ -583,8 +615,17 @@ export async function runOwnerBeforeRestart(page, options) {
     const W = shared.workerIds;
 
     // Create a task assigned to 评审员 from the visible 新建任务 form.
-    await page.clickText('新建任务', { timeoutMs: 8000 }); actions.push('ui:click:新建任务');
-    await waitPane(page, 'form[aria-label="新建任务"]', 15000, '新建任务 form');
+    await retryOpenNewTaskForm({
+      hasButton: () => hasEnabledNewTaskButton(page),
+      clickButton: () => page.clickText('新建任务', { timeoutMs: 8000 }),
+      waitForm: () => waitPane(page, 'form[aria-label="新建任务"]', 3500, '新建任务 form'),
+      waitLingeringForm: () => waitPane(page, 'form[aria-label="新建任务"]', 15000, '新建任务 form'),
+      onAttempt: (n) => {
+        ev.data.taskCreateOpenAttempts = n;
+        ev.data.taskCreateOpenRetries = n - 1;
+        actions.push(n === 1 ? 'ui:click:新建任务' : 'ui:retry:open-new-task:' + n);
+      },
+    });
     await page.fill('.mp4-tabpane form[aria-label="新建任务"] [aria-label="新任务标题"]', OWNER.taskCreated.title); actions.push('ui:type:new-task-title');
     await page.fill('.mp4-tabpane form[aria-label="新建任务"] [aria-label="新任务说明"]', OWNER.taskCreated.brief); actions.push('ui:type:new-task-brief');
     await page.selectOption('.mp4-tabpane form[aria-label="新建任务"] [aria-label="新任务优先级"]', OWNER.taskCreated.priority); actions.push('ui:select:new-task-priority=' + OWNER.taskCreated.priority);

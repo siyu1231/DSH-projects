@@ -221,15 +221,30 @@ function eventLine(project, thread, event) {
     case 'turn.failed':
       if (event.key !== workerKey(thread.id)) return undefined
       // E2E #17: an outside runner that is installed but not signed in fails with its own raw error; say what to do next.
-      if (thread.runner === 'claude' || thread.runner === 'codex') {
-        const name = thread.runner === 'claude' ? 'Claude Code' : 'Codex'
+      // The task's explicit pick, or the runner its bound session really runs on (a member's own runtimeSelection need not write thread.runner).
+      const runner = thread.runner ?? project.sessions.get(workerKey(thread.id))?.runtime
+      if (runner === 'claude' || runner === 'codex') {
+        const name = runner === 'claude' ? 'Claude Code' : 'Codex'
         // A sign-in failure already says the way out (external-runtime.js signInError); anything else gets one.
         const error = String(event.error ?? '未知错误').replace(/[。.]\s*$/, '')
         return { text: `${name} 这一轮没跑起来：${error}。${/换回/.test(error) ? '' : '可以在「执行」里换回 DeepSeek Harness。'}`, tone: 'error' }
       }
       return { text: `这一轮没跑起来：${event.error ?? '未知错误'}`, tone: 'error' }
     case 'runtime.event': {
-      if (event.key !== workerKey(thread.id) || event.kind !== 'tool') return undefined
+      if (event.key !== workerKey(thread.id)) return undefined
+      // Ticket #14: an outside runner's final words (its last stream-json result / Codex agent message) are a visible row
+      // unless the same words were already posted into the task as the runner's message.
+      if (event.kind === 'result') {
+        const output = String(event.text ?? '').trim()
+        if (!output) return undefined
+        const mirrored = thread.messageIds.some(id => {
+          const m = project.messages.get(id)
+          return m?.author?.kind === 'assistant' && String(m.text ?? '').trim() === output
+        })
+        if (mirrored) return undefined
+        return { text: `执行输出：${output.length > 400 ? `${output.slice(0, 400)}…` : output}`, tone: 'neutral' }
+      }
+      if (event.kind !== 'tool') return undefined
       let label = event.text
       try {
         const value = JSON.parse(event.text)
@@ -237,6 +252,20 @@ function eventLine(project, thread, event) {
       } catch { /* plain tool text */ }
       return { text: `外部执行：${String(label).slice(0, 180)}`, tone: 'neutral' }
     }
+    case 'gitlab.issue.linked':
+      return event.threadId === thread.id ? { text: `关联了 GitLab Issue #${event.issue.iid}「${event.issue.title}」`, tone: 'neutral' } : undefined
+    case 'gitlab.issue.changed':
+      return event.threadId === thread.id ? { text: `GitLab Issue #${event.issue.iid} 状态变为「${({ opened: '打开', closed: '已关闭' })[event.issue.state] ?? event.issue.state}」`, tone: 'neutral' } : undefined
+    case 'gitlab.mr.changed':
+      return event.threadId === thread.id ? { text: `GitLab MR !${event.remote.iid} 状态变为「${({ opened: '打开', closed: '已关闭', merged: '已合并', locked: '已锁定' })[event.remote.state] ?? event.remote.state}」`, tone: 'neutral' } : undefined
+    case 'gitlab.note.received':
+      return event.threadId === thread.id ? { text: `GitLab 评论（${event.note.author?.name ?? 'GitLab 用户'}）：${event.note.body}`, tone: 'neutral' } : undefined
+    case 'gitlab.note.posted':
+      return event.threadId === thread.id ? { text: `你评论了 GitLab ${event.target === 'issue' ? 'Issue' : 'MR'} #${event.iid}：${event.note.body}`, tone: 'neutral' } : undefined
+    case 'gitlab.sync.failed':
+      return event.threadId === thread.id ? { text: `GitLab 同步失败：${event.error}`, tone: 'error' } : undefined
+    case 'gitlab.synced':
+      return event.threadId === thread.id ? { text: 'GitLab 同步已恢复', tone: 'neutral' } : undefined
     case 'wake.scheduled':
       return event.threadId === thread.id ? { text: `定了提醒：${new Date(event.dueAt).toLocaleString('zh-CN', { hour12: false })}，${event.note}`, tone: 'neutral' } : undefined
     case 'wake.fired':
@@ -725,6 +754,18 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'publishThread': {
             if (!gitlab) throw new Error('GitLab 服务尚未就绪')
             return json(await gitlab.publish(body.projectId, body.threadId))
+          }
+          case 'linkIssue': {
+            if (!gitlab) throw new Error('GitLab 服务尚未就绪')
+            return json(await gitlab.linkIssue(body.projectId, body.threadId, body.iid))
+          }
+          case 'commentThread': {
+            if (!gitlab) throw new Error('GitLab 服务尚未就绪')
+            return json(await gitlab.comment(body.projectId, body.threadId, body.text))
+          }
+          case 'syncGitlab': {
+            if (!gitlab) throw new Error('GitLab 服务尚未就绪')
+            return json(await gitlab.syncNow(body.projectId, body.threadId))
           }
           case 'miraRun': return json(actions.miraRun(body))
           case 'cardAction': return json(body.projectId === HUB_ID ? hubOnly().cardAction(body) : actions.cardAction(body))

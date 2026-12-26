@@ -1146,12 +1146,16 @@ window.__ModuleLoader__.load({
 				}));
 		}
 
+		const GITLAB_STATE_LABEL = { opened: "打开", closed: "已关闭", merged: "已合并", locked: "已锁定" };
+
 		/** Task details the product keeps on the task page: status, checklist, handoff, accept. Folded under the original message. */
 		function TaskDetails({ project, thread }) {
 			const [open, setOpen] = useState(() => thread.state === "review_ready");
 			const [actionError, setActionError] = useState(null);
 			const [acting, setActing] = useState(false);
-			const run = async (op, body) => { setActing(true); setActionError(null); try { await act(op, body); } catch (error) { setActionError(error.message); } finally { setActing(false); } };
+			const [commentText, setCommentText] = useState("");
+			const [issueIid, setIssueIid] = useState("");
+			const run = async (op, body) => { setActing(true); setActionError(null); try { await act(op, body); return true; } catch (error) { setActionError(error.message); return false; } finally { setActing(false); } };
 			const turn = thread.lastTurn;
 			const assignee = project.members.find((m) => m.id === thread.assignee) || { kind: "assistant", id: thread.assignee, name: thread.assigneeName };
 			const done = thread.checklist.filter((c) => c.done).length;
@@ -1169,6 +1173,22 @@ window.__ModuleLoader__.load({
 					project.gitlab ? h("div", { className: "mp-notice", style: { overflowWrap: "anywhere" } },
 						h("b", null, ({ publishing: "正在创建或更新 MR", ready: "MR 已就绪", publish_error: "MR 发布失败", merging: "正在合并已验收的提交", merge_error: "MR 合并失败，线程保持待验收", merged: "MR 已合并", closing: "正在关闭 MR", closed: "MR 已关闭", cancelled: "MR 发布已取消", close_error: "MR 关闭失败" })[thread.gitlab?.status] || "交付后自动创建 MR"),
 						thread.gitlab?.url ? h("div", null, h("a", { href: thread.gitlab.url, target: "_blank", rel: "noopener" }, "打开 GitLab MR"), thread.gitlab.sha ? `，${thread.gitlab.sha.slice(0, 8)}` : "") : null,
+						thread.gitlab?.remote ? h("div", { "data-gitlab-remote": thread.gitlab.remote.state || "", }, `GitLab 上 MR：${GITLAB_STATE_LABEL[thread.gitlab.remote.state] || thread.gitlab.remote.state || "未知"}，提交 ${thread.gitlab.remote.sha ? thread.gitlab.remote.sha.slice(0, 8) : "无"}（不等于验收状态）`) : null,
+						thread.gitlab?.issue
+							? h("div", { "data-gitlab-issue": thread.gitlab.issue.iid, "data-gitlab-issue-state": thread.gitlab.issue.state || "" },
+								`Issue #${thread.gitlab.issue.iid}「${thread.gitlab.issue.title}」· ${GITLAB_STATE_LABEL[thread.gitlab.issue.state] || thread.gitlab.issue.state}`,
+								thread.gitlab.issue.labels?.length ? ` · 标签：${thread.gitlab.issue.labels.join("、")}` : "", " ",
+								thread.gitlab.issue.webUrl ? h("a", { href: thread.gitlab.issue.webUrl, target: "_blank", rel: "noopener" }, "打开 Issue") : null)
+							: h("div", { style: { display: "flex", gap: "6px", alignItems: "center" } },
+								h("input", { "data-gitlab-issue-input": "", value: issueIid, onChange: (e) => setIssueIid(e.target.value), placeholder: "关联 Issue，例如 #13", "aria-label": "GitLab Issue 编号" }),
+								h(Btn, { "data-gitlab-issue-link": "", disabled: acting || !issueIid.trim(), onClick: () => run("linkIssue", { projectId: project.id, threadId: thread.id, iid: issueIid }) }, "关联 Issue")),
+						thread.gitlab?.sync?.error ? h("div", { className: "mp-error", "data-gitlab-sync-error": "" }, `GitLab 同步失败：${thread.gitlab.sync.error}`) : null,
+						h("div", { style: { display: "flex", gap: "6px", marginTop: "4px" } },
+							h(Btn, { "data-gitlab-sync": "", disabled: acting, onClick: () => run("syncGitlab", { projectId: project.id, threadId: thread.id }) }, thread.gitlab?.sync?.error ? "重试同步" : "同步 GitLab")),
+						thread.gitlab?.issue || thread.gitlab?.iid ? h("div", { style: { marginTop: "6px" } },
+							h("div", { className: "mp-k" }, "GitLab 评论"),
+							h("textarea", { "data-gitlab-comment-input": "", rows: 2, value: commentText, onChange: (e) => setCommentText(e.target.value), placeholder: "在 GitLab 上评论这个 Issue 或 MR", "aria-label": "GitLab 评论" }),
+							h(Btn, { "data-gitlab-comment-send": "", disabled: acting || !commentText.trim(), onClick: async () => { if (await run("commentThread", { projectId: project.id, threadId: thread.id, text: commentText })) setCommentText(""); } }, "发表 GitLab 评论")) : null,
 						thread.gitlab?.error ? h("div", { className: "mp-error" }, thread.gitlab.error) : null,
 						thread.gitlab?.status === "publish_error" ? h(Btn, { disabled: acting, onClick: () => run("publishThread", { projectId: project.id, threadId: thread.id }) }, "重试发布 MR") : null) : null,
 					h(HandoffCard, { thread }),
@@ -1573,13 +1593,17 @@ window.__ModuleLoader__.load({
 		 * shown as their own message with where it came from; a scheduled recap is a quiet divider; the platform's own
 		 * reminders to the assistant are not shown; anything else is one plain line. The raw prompt stays on the developer page.
 		 */
+		/** CSS for a quiet turn; DSH prefixes a CSS-module hash to markdown (hash_markdown), not just underscores. */
+		function quietTurnRule(turn, { keepTrigger, unlessText } = {}) {
+			// unlessText: only while the turn has no words for the owner (its answer renders as markdown outside the thinking block).
+			const spoke = unlessText ? `:not(:has([data-chat-turn="${turn}"][data-chat-flow-kind="assistant-step"] [class*="_markdown"]:not([data-variant="think"] *))):not(:has([data-chat-turn="${turn}"] .mp4-posted))` : "";
+			return turn ? `[data-chat-flow]:has([data-mp4-quiet="${turn}"])${spoke} [data-chat-turn="${turn}"]${keepTrigger ? ':not([data-chat-flow-kind="turn-trigger"])' : ""}{display:none}` : "";
+		}
 		/** Hides the other rows of the turn it sits in (steps, tool calls, the 「已完成，用时」 line, the tail), in its own conversation only. */
 		function QuietTurn({ keepTrigger, unlessText }) {
 			const [turn, setTurn] = useState("");
 			const ref = useCallback(el => { const t = el && el.closest("[data-chat-turn]")?.getAttribute("data-chat-turn"); if (t && /^\d+$/.test(t)) setTurn(t); }, []);
-			// unlessText: only while the turn has no words for the owner (its answer renders as markdown outside the thinking block).
-			const spoke = unlessText ? `:not(:has([data-chat-turn="${turn}"][data-chat-flow-kind="assistant-step"] [class*="_markdown_"]:not([data-variant="think"] *))):not(:has([data-chat-turn="${turn}"] .mp4-posted))` : "";
-			const rule = turn ? `[data-chat-flow]:has([data-mp4-quiet="${turn}"])${spoke} [data-chat-turn="${turn}"]${keepTrigger ? ':not([data-chat-flow-kind="turn-trigger"])' : ""}{display:none}` : "";
+			const rule = quietTurnRule(turn, { keepTrigger, unlessText });
 			return h("span", { ref, hidden: true, "data-mp4-quiet": turn }, rule ? h("style", null, rule) : null);
 		}
 		/**
@@ -2112,6 +2136,7 @@ window.__ModuleLoader__.load({
 			if (t.state === "review_ready") return ["待验收", "wait"];
 			if (t.state === "blocked") return [t.experience?.reason || "等你", "wait"];
 			if (t.state === "failed") return ["失败", "fail"];
+			if (isOutside(t) && t.lastTurn?.failed) return ["失败", "fail"];
 			if (t.experience?.execution?.phase === "queued") return ["排队中", "run"];
 			return ["进行中", "run"];
 		}
@@ -2131,6 +2156,7 @@ window.__ModuleLoader__.load({
 			if (t.state === "review_ready") return "review";
 			if (t.state === "blocked") return "decision";
 			if (t.state === "failed") return "failed";
+			if (isOutside(t) && t.lastTurn?.failed) return "failed";
 			if (t.experience?.execution?.phase === "queued") return "queued";
 			return "working";
 		}
@@ -2262,12 +2288,32 @@ window.__ModuleLoader__.load({
 		 * Open a project the DSH way: the project conversation is the project assistant's own Session (made on first open),
 		 * with the project's tabs on the right. Falls back to the plugin's project page.
 		 */
+		/** The server can create a Session before its added frame reaches the native browser list; openSession then rejects that id as unknown. Wait for the list (refreshing if needed), never hide a real error for a listed Session. */
+		async function openNativeSession(workspace, sessions, sessionId) {
+			const signal = workspace?.lifetime?.signal;
+			const stopped = () => signal?.reason ?? new Error('opening the native session was cancelled');
+			let unknown;
+			for (let attempt = 0; attempt < 200; attempt++) {
+				if (signal?.aborted) throw unknown ?? stopped();
+				try { workspace.openSession(sessionId); return; }
+				catch (error) {
+					if (error?.message !== `sessions.retain: unknown session ${sessionId}` || sessions?.list?.getSnapshot?.()?.byId?.[sessionId]) throw error;
+					unknown = error;
+					if (signal?.aborted) throw stopped();
+					if (attempt % 4 === 0) await sessions?.refresh?.();
+					if (signal?.aborted) throw stopped();
+					await new Promise(resolve => setTimeout(resolve, 25));
+				}
+			}
+			throw unknown;
+		}
+
 		async function openProject(projectId) {
 			writePref("project", projectId);
 			if (shell.workspace) {
 				try {
 					const { sessionId } = await act("openChat", { projectId });
-					shell.workspace.openSession(sessionId);
+					await openNativeSession(shell.workspace, shell.sessions, sessionId);
 					revealTabs(sessionId, [PROJECT_TASKS_KIND]);
 					return sessionId;
 				} catch (_e) { /* fall through to the project page */ }
@@ -2327,14 +2373,14 @@ window.__ModuleLoader__.load({
 			if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => done("已复制"), select); else select();
 		}
 		/** Open a task the DSH way: its bound Session, with the plugin's tabs on the right. Falls back to the project. */
-		function openTask(projectId, thread) {
+		async function openTask(projectId, thread) {
 			if (projectId) writePref("project", projectId);
 			// E2E #27: a task handed to Claude Code or Codex keeps the DSH conversation it had. Opening the task stays in that
 			// conversation (its panel shows the progress, its composer passes words on) instead of the plugin's older page.
 			const sessionId = thread && (isOutside(thread) ? thread.dshSessionId : thread.sessionId);
 			if (sessionId && shell.workspace) {
 				try {
-					shell.workspace.openSession(sessionId);
+					await openNativeSession(shell.workspace, shell.sessions, sessionId);
 					revealTabs(sessionId, thread.state === "review_ready" ? [TASK_TAB_KIND, CHANGES_TAB_KIND] : [TASK_TAB_KIND]);
 					return;
 				} catch (_e) { /* fall through to the project page */ }
@@ -2872,6 +2918,7 @@ window.__ModuleLoader__.load({
 			// A board of what the owner needs, in the order they read it: where it stands, why it exists, what came out, how it went.
 			return h(React.Fragment, null,
 				h(TaskBanner, { project, thread, action: reviewAction }),
+				turnFailureNotice(thread) ? h("div", { className: "mp-notice mp-warn", role: "alert" }, turnFailureNotice(thread)) : null,
 				acceptError ? h("p", { className: "mp-error", role: "alert" }, acceptError) : null,
 				brief || asked.length || related ? h(CardGroup, { label: "背景" },
 					brief ? h("div", { className: "mp4-says" }, h(Clamp, { text: brief })) : null,
@@ -3006,6 +3053,10 @@ window.__ModuleLoader__.load({
 				action || null);
 		}
 
+		/** An outside runner's failed round, shown where the task is read: its sign-in hint or error, cleared by the next successful round. */
+		function turnFailureNotice(thread) {
+			return isOutside(thread) && thread.lastTurn?.failed ? `唤醒失败：${thread.lastTurn.error || "未知错误"}` : null;
+		}
 		/** The banner's two lines: the state in words, then when it was delivered and how many files, or what is happening now. */
 		function bannerOf(project, thread) {
 			const exp = thread.experience || {}, summary = exp.summary || {}, files = deliveredFiles(project, thread);
@@ -3015,7 +3066,7 @@ window.__ModuleLoader__.load({
 			if (thread.state === "review_ready") return ["已交付，待验收", files.length ? `${when} 交付了 ${files.length} 个文件` : `${when} 交付`];
 			// The head already says it waits on the owner; the detail says what about, not the same words again.
 			if (thread.state === "blocked") return ["待拍板", [exp.reason, summary.progress, summary.next].find(x => x && !/^等你(拍板|回答)/.test(x)) || ""];
-			if (thread.state === "failed") return ["执行失败", summary.next || ""];
+			if (thread.state === "failed" || (isOutside(thread) && thread.lastTurn?.failed)) return ["执行失败", summary.next || ""];
 			return [taskPill(thread)[0], (exp.execution?.active ? exp.execution.label : summary.next) || ""];
 		}
 
@@ -3967,7 +4018,7 @@ window.__ModuleLoader__.load({
 					// While the chat opens the owner may have picked another panel (Projects, say); never steal that choice.
 					const panel = shell.layout?.panelInfo?.getSnapshot?.()?.activePanelId;
 					if ((panel && panel !== HOME_ID) || readRoute() || isIndexRoute()) return sessionId;
-					shell.workspace.openSession(sessionId);
+					await openNativeSession(shell.workspace, shell.sessions, sessionId);
 					if (!(options && options.keep)) revealTabs(sessionId, [MIRA_TABS[0].kind]);
 					miraFellBackAt = 0;
 					// A stale fallback address would bring the page back on reload: drop it (a source link keeps it).
@@ -4478,6 +4529,8 @@ window.__ModuleLoader__.load({
 			return h("div", { className: "mp4-tabpane" },
 				h("h3", { className: "mp4-tab-title" }, thread.title),
 				h(TaskSummary, { project, thread, inTask: owner.t.sessionId === sessionId }),
+				// The right-dock task page is what the current workspace shows; keep the GitLab controls reachable there too.
+				h(TaskDetails, { project, thread }),
 				owner.t.sessionId !== sessionId ? h("button", { type: "button", className: "mp4-link-btn", onClick: () => openTask(project.id, thread) }, "回到这个任务的对话 ›") : null,
 				h("button", { type: "button", className: "mp4-link-btn", onClick: () => openProject(project.id) }, `回到「${project.name}」的对话 ›`));
 		}
@@ -6633,12 +6686,14 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 
 		exports.apply = apply;
 		exports.inject = inject;
+		exports.turnFailureNotice = turnFailureNotice;
 		exports.executionRows = executionRows; exports.threadCardsFromResult = threadCardsFromResult; exports.ListThreadsView = ListThreadsView;
 		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.boardColumn = boardColumn; exports.boardColumns = boardColumns; exports.assigneeChoices = assigneeChoices; exports.TASK_STATE_OPTIONS = TASK_STATE_OPTIONS; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow; exports.taskBrief = taskBrief; exports.waitsOnYou = waitsOnYou;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.resolveProjectFile = resolveProjectFile; exports.fileDisplayName = fileDisplayName; exports.fileDisplayDir = fileDisplayDir; exports.fileKind = fileKind;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
-		exports.agentChildState = agentChildState; exports.agentChildOwner = agentChildOwner; exports.steerReceiptLabel = steerReceiptLabel;
+		exports.quietTurnRule = quietTurnRule; exports.agentChildState = agentChildState; exports.agentChildOwner = agentChildOwner; exports.steerReceiptLabel = steerReceiptLabel;
+		exports.openNativeSession = openNativeSession;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;
