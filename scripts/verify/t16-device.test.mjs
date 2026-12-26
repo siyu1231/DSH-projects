@@ -19,6 +19,7 @@ import {
   waitForMockComputerOnline, readProjectEvents, projectStateId, taskAssistantReplies,
 } from './lib/device-contracts.mjs';
 import { devicePolicyView, settingsRowView, markSettingsRow, openRow } from './lib/device-scenario.mjs';
+import { navigateShotHash } from './lib/device-scenario.mjs';
 
 const hubTools = ['hub_inbox_read', 'hub_search', 'hub_source', 'hub_reply', 'hub_about_remember'].map((name) => ({ type: 'function', function: { name } }));
 const system = { role: 'system', content: '# 个人助理\n你是用户的个人助理。' };
@@ -1248,4 +1249,45 @@ test('T16 inbox pagination is bounded: after the page cap a still-unfinished inb
   assert.equal(stopped.prompt.t16WakeOutcome, 'no-screenshot-reminder');
   assert.equal(JSON.stringify(stopped).includes('MIRA_T16'), false);
   assert.deepEqual(nextT16WakeState(state.armed, stopped), { armed: false, changed: true, reason: 'wake-without-screenshot-marker' });
+});
+
+test('T16 screenshot hash navigation uses one real page evaluate, overwrites stale fragments and never waits for a full load', async () => {
+  const { runInNewContext } = await import('node:vm');
+  for (const initial of [null, '#mira-projects', '#mira-task/t_previous', '#mira-shot/s_000000000000']) {
+    const window = { location: { hash: initial } };
+    const calls = { evaluate: [], goto: [], reload: [] };
+    const page = {
+      evaluate: async (expression) => { calls.evaluate.push(expression); return runInNewContext(expression, { window }); },
+      goto: async () => { calls.goto.push(true); throw new Error('full-page goto must not be used for screenshot fragments'); },
+      reload: async () => { calls.reload.push(true); },
+    };
+    await navigateShotHash(page, 's_0123456789ab');
+    assert.equal(window.location.hash, '#mira-shot/s_0123456789ab', String(initial));
+    assert.equal(calls.evaluate.length, 1, String(initial));
+    assert.deepEqual(calls.goto, [], String(initial));
+    assert.deepEqual(calls.reload, [], String(initial));
+  }
+});
+test('T16 screenshot hash navigation rejects malformed ids and missing page evaluate before touching the page', async () => {
+  const window = { location: { hash: '#stale' } };
+  let evaluated = 0;
+  const page = { evaluate: async () => { evaluated++; window.location.hash = '#mutated'; return true; } };
+  for (const shotId of ['', 's_0123456789AB', 's_0123456789a', 's_0123456789abc', 's_0123456789ag', '#mira-shot/s_0123456789ab', 's_0123456789ab/1', 's_0123456789ab?x=1', 's_0123456789ab"); window.location.href="https://example.invalid', 's_0123456789ab\n', null, undefined, 123, {}]) {
+    await assert.rejects(() => navigateShotHash(page, shotId), /shotId/, String(shotId));
+  }
+  assert.equal(evaluated, 0);
+  assert.equal(window.location.hash, '#stale');
+  for (const badPage of [undefined, null, {}, { evaluate: 'not a function' }]) {
+    await assert.rejects(() => navigateShotHash(badPage, 's_0123456789ab'), /page\.evaluate/);
+  }
+});
+test('T16 screenshot hash navigation surfaces a real evaluate failure once without reload or goto fallback', async () => {
+  const calls = { evaluate: 0, goto: 0, reload: 0 };
+  const page = {
+    evaluate: async () => { calls.evaluate++; throw new Error('CDP evaluate failed'); },
+    goto: async () => { calls.goto++; },
+    reload: async () => { calls.reload++; },
+  };
+  await assert.rejects(() => navigateShotHash(page, 's_0123456789ab'), /CDP evaluate failed/);
+  assert.deepEqual(calls, { evaluate: 1, goto: 0, reload: 0 });
 });

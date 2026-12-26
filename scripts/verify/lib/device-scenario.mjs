@@ -261,6 +261,15 @@ export async function openRow(page, ev, label) {
   await sleep(400)
 }
 
+// The Web app handles #mira-shot/<id> with a same-document hashchange listener. A full-page CDP goto never fires
+// load for that fragment change, so drive the real page hash and let the product claim/open/paste in its own UI.
+const SHOT_ID = /^s_[0-9a-f]{12}$/
+export async function navigateShotHash(page, shotId) {
+  if (typeof shotId !== 'string' || !SHOT_ID.test(shotId)) throw new Error('screenshot hash navigation requires a shotId like s_<12 lowercase hex>')
+  if (!page || typeof page.evaluate !== 'function') throw new Error('screenshot hash navigation requires page.evaluate')
+  return await page.evaluate('window.location.hash = ' + JSON.stringify('#mira-shot/' + shotId))
+}
+
 async function dialogOpen(page, selector) {
   return Boolean(await page.evaluate("(function(){var d=document.querySelector(" + JSON.stringify(selector) + ");if(!d||!d.open)return false;var r=d.getBoundingClientRect();return r.width>0&&r.height>0})()"))
 }
@@ -650,7 +659,7 @@ export async function runDeviceBeforeRestart(page, options) {
     shared.shotId2 = shotId2
     const matched2 = hubEvents(options, 'shot.matched').find((e) => e.shotId === shotId2)
     shared.shotRef2 = matched2 ? refOf(matched2) : null
-    await page.goto(options.origin + '/#mira-shot/' + shotId2, { timeoutMs: 60000 })
+    await navigateShotHash(page, shotId2)
     ev.noteInteract('ui:goto:#mira-shot/' + shotId2)
     const sidAfterShot = await openMira(page, ev, options, sid)
     ev.check('截图来问 opens the same personal assistant conversation', sidAfterShot === sid, sidAfterShot, sid)
