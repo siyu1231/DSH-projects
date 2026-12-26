@@ -13,6 +13,7 @@ import {
   operationComputer, projectTaskCard, projectTaskReplies, personalHistoryReply,
   waitForMockComputerOnline,
 } from './lib/device-contracts.mjs';
+import { devicePolicyView } from './lib/device-scenario.mjs';
 
 const hubTools = ['hub_inbox_read', 'hub_search', 'hub_source', 'hub_reply', 'hub_about_remember'].map((name) => ({ type: 'function', function: { name } }));
 const system = { role: 'system', content: '# 个人助理\n你是用户的个人助理。' };
@@ -466,4 +467,104 @@ test('T16 personal history exposes projected messages by id and the scenario rep
     ['fetch tuple messages', { json: personal }],
     ['messages not an array', { messages: { m_reply_1: projected } }],
   ]) assert.throws(() => personalHistoryReply(wrapped, expected), /personal (history message|snapshot)/, name);
+});
+
+// The scenario runs against one persistent DSH_HOME: the earlier background step leaves a real 验收设备 form in front of
+// the new T16-MOCK form with the same labels. This tiny DOM models those two real <form> cards for a Node-only check.
+class FakeElement {
+  constructor(tagName, { attrs = {}, text = '', visible = true } = {}) {
+    this.tagName = tagName.toUpperCase();
+    this.attrs = { ...attrs };
+    this.ownText = text;
+    this.visible = visible;
+    this.parent = null;
+    this.children = [];
+    const classes = () => String(this.attrs.class ?? '').split(/\s+/).filter(Boolean);
+    this.classList = { contains: (name) => classes().includes(name) };
+  }
+  append(child) { if (child.parent) child.parent.children = child.parent.children.filter((node) => node !== child); child.parent = this; this.children.push(child); return child; }
+  remove() { this.parent.children = this.parent.children.filter((child) => child !== this); this.parent = null; }
+  getAttribute(name) { return Object.hasOwn(this.attrs, name) ? String(this.attrs[name]) : null; }
+  setAttribute(name, value) { this.attrs[name] = String(value); }
+  get innerText() { return [this.ownText, ...this.children.map((child) => child.innerText)].filter(Boolean).join(' '); }
+  getBoundingClientRect() { return this.visible ? { width: 100, height: 20 } : { width: 0, height: 0 }; }
+  contains(node) { for (let cur = node; cur; cur = cur.parent) if (cur === this) return true; return false; }
+  matches(selector) {
+    if (selector === 'label') return this.tagName === 'LABEL';
+    if (selector === 'input[type=checkbox]') return this.tagName === 'INPUT' && this.getAttribute('type') === 'checkbox';
+    if (selector === 'button[type=submit]') return this.tagName === 'BUTTON' && this.getAttribute('type') === 'submit';
+    const form = /^form\.mp-observation-policy\[aria-label="(.*)"\]$/.exec(selector);
+    if (form) return this.tagName === 'FORM' && this.classList.contains('mp-observation-policy') && this.getAttribute('aria-label') === form[1];
+    if (selector === '.mp-observation-policy label') return this.tagName === 'LABEL' && this.ancestors().some((node) => node.classList.contains('mp-observation-policy'));
+    throw new Error('fake DOM does not model selector ' + selector);
+  }
+  ancestors() { const out = []; for (let cur = this.parent; cur; cur = cur.parent) out.push(cur); return out; }
+  descendants() { return this.children.flatMap((child) => [child, ...child.descendants()]); }
+  querySelectorAll(selector) { return this.descendants().filter((node) => node.matches(selector)); }
+}
+
+function devicePolicyDom({ earlier = true, mock = true, mockLabel = '同步此设备的观察资料', duplicateMockForm = false } = {}) {
+  const document = new FakeElement('document');
+  const makeForm = (name, enabled, uploadImages, syncText) => {
+    const form = document.append(new FakeElement('form', { attrs: { class: 'mp-observation-policy', 'aria-label': '同步设置：' + name } }));
+    const syncBox = new FakeElement('input', { attrs: { type: 'checkbox' } }); syncBox.checked = enabled;
+    const uploadBox = new FakeElement('input', { attrs: { type: 'checkbox' } }); uploadBox.checked = uploadImages;
+    const save = new FakeElement('button', { attrs: { type: 'submit' }, text: '保存同步设置' }); save.disabled = false;
+    form.append(new FakeElement('label', { text: syncText }));
+    form.children[0].append(syncBox);
+    form.append(new FakeElement('label', { text: '上传选出的关键图片' }));
+    form.children[1].append(uploadBox);
+    form.append(save);
+    return { form, syncLabel: form.children[0], uploadLabel: form.children[1], syncBox, uploadBox, save };
+  };
+  const old = earlier ? makeForm('验收设备', true, false, '同步此设备的观察资料') : null;
+  const target = mock ? makeForm('T16-MOCK 同步设备', false, false, mockLabel) : null;
+  if (duplicateMockForm) makeForm('T16-MOCK 同步设备', false, false, '同步此设备的观察资料');
+  return { document, old, target };
+}
+
+test('T16 policy view is strictly scoped to the mock device form when an earlier real device has identical labels', async () => {
+  const { document, old, target } = devicePolicyDom();
+  const oldSelector = Array.from(document.querySelectorAll('.mp-observation-policy label'))
+    .find((label) => label.innerText.includes('同步此设备的观察资料'));
+  assert.equal(oldSelector, old.syncLabel, 'the old unscoped label lookup is red: it resolves to 验收设备 first');
+  assert.equal(oldSelector.parent.getAttribute('aria-label'), '同步设置：验收设备');
+  const view = devicePolicyView(document, 'T16-MOCK 同步设备');
+  assert.equal(view.form, target.form);
+  assert.equal(view.syncLabel, target.syncLabel);
+  assert.equal(view.imageLabel, target.uploadLabel);
+  assert.deepEqual(view.checkboxes, [target.syncBox, target.uploadBox]);
+  assert.equal(view.save, target.save);
+  assert.notEqual(view.form, old.form);
+  const { runInNewContext } = await import('node:vm');
+  const pageView = runInNewContext('(' + devicePolicyView.toString() + ')', { document })(document, 'T16-MOCK 同步设备');
+  assert.equal(pageView.form, target.form, 'the serialized browser expression resolves the same scoped form');
+  assert.deepEqual(Array.from(pageView.checkboxes), [target.syncBox, target.uploadBox]);
+  assert.equal(pageView.save, target.save);
+});
+
+test('T16 policy view rejects missing, ambiguous, wrong-device, malformed and unsafe policy forms', () => {
+  assert.throws(() => devicePolicyView(devicePolicyDom().document, 'T16-OTHER 设备'), /expected exactly one matching form, found 0/);
+  assert.throws(() => devicePolicyView(devicePolicyDom({ mock: false }).document, 'T16-MOCK 同步设备'), /expected exactly one matching form, found 0/);
+  assert.throws(() => devicePolicyView(devicePolicyDom({ duplicateMockForm: true }).document, 'T16-MOCK 同步设备'), /expected exactly one matching form, found 2/);
+  for (const name of ['', ' T16-MOCK 同步设备', 'T16-MOCK"同步设备', 'T16-MOCK\\同步设备', 'T16-MOCK\n同步设备', null, undefined]) {
+    assert.throws(() => devicePolicyView(devicePolicyDom().document, name), /device policy name/, String(name));
+  }
+  const missingLabel = devicePolicyDom({ mockLabel: '别的设置' });
+  assert.throws(() => devicePolicyView(missingLabel.document, 'T16-MOCK 同步设备'), /sync label.*found 0/);
+  const duplicatedLabel = devicePolicyDom();
+  duplicatedLabel.target.form.append(new FakeElement('label', { text: '上传选出的关键图片' }));
+  assert.throws(() => devicePolicyView(duplicatedLabel.document, 'T16-MOCK 同步设备'), /image label.*found 2/);
+  const missingBox = devicePolicyDom();
+  missingBox.target.uploadBox.remove();
+  assert.throws(() => devicePolicyView(missingBox.document, 'T16-MOCK 同步设备'), /expected exactly two checkbox controls, found 1/);
+  const swappedBox = devicePolicyDom();
+  swappedBox.target.uploadLabel.append(swappedBox.target.syncBox);
+  assert.throws(() => devicePolicyView(swappedBox.document, 'T16-MOCK 同步设备'), /checkbox controls are not in sync\/upload order/);
+  const noSave = devicePolicyDom();
+  noSave.target.save.remove();
+  assert.throws(() => devicePolicyView(noSave.document, 'T16-MOCK 同步设备'), /expected exactly one submit button, found 0/);
+  const hiddenLabel = devicePolicyDom();
+  hiddenLabel.target.syncLabel.visible = false;
+  assert.throws(() => devicePolicyView(hiddenLabel.document, 'T16-MOCK 同步设备'), /sync label.*found 0/);
 });

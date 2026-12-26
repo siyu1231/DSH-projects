@@ -156,6 +156,33 @@ async function markClick(page, key, finderExpr) {
 }
 const byVisibleText = (selector, text) => "Array.from(document.querySelectorAll(" + JSON.stringify(selector) + ")).find(function(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0&&String(e.innerText||'').includes(" + JSON.stringify(text) + ")})"
 
+// Self-contained so chooseDevicePolicy can run this exact check inside the real Web page.
+// One isolated profile can hold several synced devices: never resolve policy controls by their shared label text alone.
+export function devicePolicyView(document, name) {
+  if (typeof name !== 'string' || !name.trim() || name.trim() !== name) throw new Error('device policy name must be a non-empty trimmed string')
+  if (/[\\"\u0000-\u001f\u007f]/.test(name)) throw new Error('device policy name contains unsafe selector characters')
+  const selector = 'form.mp-observation-policy[aria-label="同步设置：' + name + '"]'
+  const forms = Array.from(document.querySelectorAll(selector))
+  if (forms.length !== 1) throw new Error('device policy form for "' + name + '": expected exactly one matching form, found ' + forms.length)
+  const form = forms[0]
+  if (form.tagName !== 'FORM' || !form.classList.contains('mp-observation-policy') || form.getAttribute('aria-label') !== '同步设置：' + name) throw new Error('device policy form for "' + name + '" has unexpected identity')
+  const visible = function (el) { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 }
+  const labels = Array.from(form.querySelectorAll('label')).filter(visible)
+  const labelFor = function (text, key) {
+    const matches = labels.filter(function (label) { return String(label.innerText || '').includes(text) })
+    if (matches.length !== 1) throw new Error('device policy ' + key + ' label for "' + name + '": expected exactly one visible label containing "' + text + '", found ' + matches.length)
+    return matches[0]
+  }
+  const syncLabel = labelFor('同步此设备的观察资料', 'sync')
+  const imageLabel = labelFor('上传选出的关键图片', 'image')
+  const checkboxes = Array.from(form.querySelectorAll('input[type=checkbox]'))
+  if (checkboxes.length !== 2) throw new Error('device policy checkboxes for "' + name + '": expected exactly two checkbox controls, found ' + checkboxes.length)
+  if (checkboxes[0] === checkboxes[1] || !syncLabel.contains(checkboxes[0]) || !imageLabel.contains(checkboxes[1])) throw new Error('device policy checkboxes for "' + name + '": checkbox controls are not in sync/upload order')
+  const submits = Array.from(form.querySelectorAll('button[type=submit]'))
+  if (submits.length !== 1) throw new Error('device policy save for "' + name + '": expected exactly one submit button, found ' + submits.length)
+  return { form: form, selector: selector, syncLabel: syncLabel, imageLabel: imageLabel, checkboxes: checkboxes, save: submits[0] }
+}
+
 async function openAssistantSettings(page, ev) {
   const deadline = Date.now() + 40000
   let lastError = null
@@ -245,21 +272,20 @@ async function sendMiraTurn(page, ev, options, sid, message, marker, phase) {
 }
 
 async function chooseDevicePolicy(page, ev, options, name) {
-  const deviceExpr = byVisibleText('.mp-observation-policy label', '同步此设备的观察资料')
-  const imageExpr = byVisibleText('.mp-observation-policy label', '上传选出的关键图片')
-  const label1 = byVisibleText('.mp-observation-policy label', '同步此设备的观察资料')
-  const label2 = byVisibleText('.mp-observation-policy label', '上传选出的关键图片')
-  await markClick(page, 't16-enable-device', label1)
-  ev.noteInteract('ui:toggle:sync-device')
-  await sleep(250)
-  await markClick(page, 't16-upload-images', label2)
-  ev.noteInteract('ui:toggle:upload-images')
-  await sleep(250)
-  const checked = await page.evaluate("(function(){var boxes=Array.from(document.querySelectorAll('.mp-observation-policy input[type=checkbox]'));return boxes.map(function(b){return b.checked})})()")
-  ev.check('device policy checkboxes are both checked in the UI', Array.isArray(checked) && checked.length >= 2 && checked[0] === true && checked[1] === true, checked, [true, true])
-  await page.waitFor('(function(){var f=document.querySelector(' + JSON.stringify('form.mp-observation-policy[aria-label="同步设置：' + name + '"]') + ');if(!f)return false;var b=f.querySelector("button[type=submit]");return Boolean(b&&!b.disabled)})()', { timeoutMs: 10000, intervalMs: 150, description: 'save device policy button enabled' })
-  const saved = await page.evaluate('(function(){var f=document.querySelector(' + JSON.stringify('form.mp-observation-policy[aria-label="同步设置：' + name + '"]') + ');var b=f.querySelector("button[type=submit]");if(!b)return false;b.setAttribute("data-t16-click","t16-save-policy");return true})()')
-  if (!saved) throw new Error('save device policy button missing')
+  const viewExpr = '(' + devicePolicyView.toString() + ')(document,' + JSON.stringify(name) + ')'
+  for (const [part, key, note] of [['syncLabel', 't16-enable-device', 'ui:toggle:sync-device'], ['imageLabel', 't16-upload-images', 'ui:toggle:upload-images']]) {
+    const marked = await page.evaluate('(function(){try{var v=' + viewExpr + ';if(!v.' + part + ')return {ok:false,error:"missing ' + part + '"};v.' + part + '.setAttribute("data-t16-click",' + JSON.stringify(key) + ');return {ok:true}}catch(e){return {ok:false,error:String(e&&e.message||e)}}})()')
+    if (!marked || marked.ok !== true) throw new Error('scoped device policy ' + part + ' for ' + name + ' unavailable: ' + (marked ? marked.error : 'no result'))
+    await page.click('[data-t16-click="' + key + '"]')
+    ev.noteInteract(note)
+    await sleep(250)
+  }
+  const checked = await page.evaluate('(function(){try{var v=' + viewExpr + ';return {ok:true,checked:v.checkboxes.map(function(b){return b.checked})}}catch(e){return {ok:false,error:String(e&&e.message||e)}}})()')
+  const bothChecked = Boolean(checked && checked.ok === true && Array.isArray(checked.checked) && checked.checked.length === 2 && checked.checked[0] === true && checked.checked[1] === true)
+  ev.check('device policy checkboxes are both checked in the UI', bothChecked, checked && checked.ok === true ? checked.checked : checked, [true, true])
+  await page.waitFor('(function(){try{var v=' + viewExpr + ';var b=v.save;return Boolean(b&&!b.disabled)}catch(e){return false}})()', { timeoutMs: 10000, intervalMs: 150, description: 'scoped save device policy button enabled' })
+  const saved = await page.evaluate('(function(){try{var v=' + viewExpr + ';var b=v.save;if(!b||b.disabled)return false;b.setAttribute("data-t16-click","t16-save-policy");return true}catch(e){return false}})()')
+  if (!saved) throw new Error('scoped save device policy button missing')
   await page.click('[data-t16-click="t16-save-policy"]')
   ev.noteInteract('ui:click:save-device-policy')
 }
@@ -312,6 +338,7 @@ export async function runDeviceBeforeRestart(page, options) {
     const personal0 = await apiGet(options, '/api/mira-projects/personal')
     const listed = (personal0.observationDevices || []).find((d) => d.id === DEVICE_ID)
     ev.check('personal snapshot lists the mock device before enabling', Boolean(listed) && listed.policy.enabled === false, listed ? { id: listed.id, name: listed.name, enabled: listed.policy.enabled, revision: listed.policy.revision } : null, { id: DEVICE_ID, enabled: false })
+    const priorDevice = (personal0.observationDevices || []).find((d) => d.id === 't11-verify-desktop')
     await ev.shot(page, 'device-sync-disabled')
     await chooseDevicePolicy(page, ev, options, DEVICE_NAME)
     await waitUntil(async () => {
@@ -320,6 +347,9 @@ export async function runDeviceBeforeRestart(page, options) {
       return d && d.policy && d.policy.enabled === true && d.policy.uploadImages === true ? d : null
     }, 20000, 'owner-enabled observation policy saved through the UI', 250)
     await sleep(600)
+    const personal1 = await apiGet(options, '/api/mira-projects/personal')
+    const priorDeviceAfter = (personal1.observationDevices || []).find((d) => d.id === 't11-verify-desktop')
+    ev.check('enabling the mock device leaves the earlier background device policy untouched', Boolean(priorDevice) && Boolean(priorDeviceAfter) && priorDeviceAfter.policy.enabled === priorDevice.policy.enabled && priorDeviceAfter.policy.uploadImages === priorDevice.policy.uploadImages && priorDeviceAfter.policy.revision === priorDevice.policy.revision, priorDeviceAfter ? { id: priorDeviceAfter.id, enabled: priorDeviceAfter.policy.enabled, uploadImages: priorDeviceAfter.policy.uploadImages, revision: priorDeviceAfter.policy.revision } : null, priorDevice ? { id: priorDevice.id, enabled: priorDevice.policy.enabled, uploadImages: priorDevice.policy.uploadImages, revision: priorDevice.policy.revision } : null)
     const hello1 = httpResult(await mock.rpc('hello'), 'hello after enabling')
     const policy1 = hello1.body && hello1.body.policy
     const rev1 = policy1 && policy1.revision
