@@ -392,7 +392,8 @@ function itemsFromState(shared, project, runDir) {
   const byPath = new Map((project.files || []).map((f) => [f.path, f]));
   return shared.uploads.map((u) => {
     const bytes = fs.readFileSync(path.join(runDir, 'fixtures', 'files', u.name));
-    return { key: u.key, name: u.name, dir: 'uploads', mime: u.mime, bytes, size: bytes.length, sha256: u.sha256, kind: u.key === 'image' ? 'image' : 'markdown', needle: u.key === 'image' ? null : 'MIRA_T9_UPLOAD_NOTE_OK', ...(() => { const f = byPath.get(u.path); if (!f) throw new Error('registered upload missing from project state: ' + u.path); return { fileId: f.id, revision: f.revision }; })() };
+    const f = byPath.get(u.path); if (!f) throw new Error('registered upload missing from project state: ' + u.path);
+    return { key: u.key, name: u.name, path: u.path, dir: 'uploads', mime: u.mime, bytes, size: bytes.length, sha256: u.sha256, kind: u.key === 'image' ? 'image' : 'markdown', needle: u.key === 'image' ? null : 'MIRA_T9_UPLOAD_NOTE_OK', fileId: f.id, revision: f.revision };
   }).concat(DELIVERABLES.map((d) => {
     const bytes = Buffer.from(d.spec.body, 'utf8'); const f = byPath.get(d.spec.path);
     if (!f) throw new Error('deliverable missing from project state: ' + d.spec.path);
@@ -401,6 +402,22 @@ function itemsFromState(shared, project, runDir) {
 }
 
 function metaOf(f) { return { id: f.id, path: f.path, revision: f.revision, sha256: f.sha256, size: f.size, mime: f.mime, by: f.by || null, versions: f.versions || null, latestRevision: f.latestRevision === undefined ? null : f.latestRevision }; }
+
+function sameFilesAfterRefresh(reloadedFiles, filesAfterRestart, items) {
+  const before = filesAfterRestart || [], after = reloadedFiles || [];
+  return after.length === before.length && items.every((it) => {
+    const f = after.find((x) => x.path === (it.path || it.dir + '/' + it.name));
+    return Boolean(f && f.id === it.fileId && f.sha256 === it.sha256 && f.revision === it.revision);
+  });
+}
+
+// A scenario may only report passed when every recorded check is green; otherwise the caller sees a failure.
+function assertAllChecksPassed(checks) {
+  const all = Array.isArray(checks) ? checks : [];
+  const failed = all.filter((c) => c.ok !== true);
+  if (!all.length || failed.length) throw new Error('files verification has ' + failed.length + ' non-ok check(s) of ' + all.length + (failed.length ? ': ' + failed.map((c) => c.name).join(', ') : ' (no checks executed)'));
+}
+
 
 async function runFilesBeforeRestart(page, options) {
   const prefix = options.prefix || 'files';
@@ -571,6 +588,7 @@ async function runFilesBeforeRestart(page, options) {
     // The task detail attributes the deliverables to the worker thread, from actual stored bytes.
     ev.check('task.deliverablesAttributedToWorker', deliverables.every((it) => { const f = afterFiles.find((x) => x.path === EXEC[it.key === 'afterRestart' ? 'after' : it.key].path); return f && f.by && typeof f.by === 'object' && Boolean(f.by.threadId || f.by.kind === 'worker'); }), deliverables.map((it) => { const f = afterFiles.find((x) => x.id === it.fileId); return { path: f.path, by: f.by }; }), 'worker attribution on each deliverable');
 
+    assertAllChecksPassed(ev.data.checks);
     ev.data.status = 'passed'; ev.data.finishedAt = new Date().toISOString();
     result = { evidence: ev.file, checksPassed: ev.data.checks.filter((c) => c.ok).length, checksTotal: ev.data.checks.length, projectId: options.projectId, sessionId: sid, taskId: options.taskId, uploads, screenshots: Object.values(ev.data.screenshots), interactions: ev.data.interactions.slice() };
   } catch (error) {
@@ -651,11 +669,12 @@ async function runFilesAfterRestart(page, options) {
     ev.check('refresh.conversationStillHostsMessage', chatReload.rawText.includes(UPLOAD_TEXT) && chatReload.rawText.includes(FINAL_REPLY), { userText: chatReload.rawText.includes(UPLOAD_TEXT), reply: chatReload.rawText.includes(FINAL_REPLY) }, { userText: true, reply: true });
     await verifyNativeMessage(page, ev, sid, 'after-refresh');
     const reloaded = (await serverSnapshot(options, shared.projectId)).project;
-    ev.check('refresh.filesUnchanged', (reloaded.files || []).length === (state.files || []).length && items.every((it) => { const f = (reloaded.files || []).find((x) => x.path === (it.path || it.dir + '/' + it.name)); return f && f.id === it.fileId && f.sha256 === it.sha256 && f.revision === it.revision; }), (reloaded.files || []).map(metaOf), 'same ids, revisions, hashes as after restart');
+    ev.check('refresh.filesUnchanged', sameFilesAfterRefresh(reloaded.files, state.files, items), (reloaded.files || []).map(metaOf), 'same ids, revisions, hashes as after restart');
     await clickTab(page, '共享文件', actions);
     await waitUntil(async () => { const p = await readPane(page); return p.filePane && items.every((it) => p.rows.some((r) => r.name === it.name)); }, 30000, 'shared files list after page refresh');
     await verifyPane(page, ev, options, 'refreshShared', items, { kind: 'shared', exact: true, projectId: shared.projectId, downloadRoot, shots: { image: 'refresh-shared-image-preview' } });
 
+    assertAllChecksPassed(ev.data.checks);
     ev.data.status = 'passed'; ev.data.finishedAt = new Date().toISOString();
     result = { evidence: ev.file, checksPassed: ev.data.checks.filter((c) => c.ok).length, checksTotal: ev.data.checks.length, projectId: shared.projectId, sessionId: sid, taskId: shared.taskId, screenshots: Object.values(ev.data.screenshots), interactions: ev.data.interactions.slice() };
   } catch (error) {
@@ -667,4 +686,4 @@ async function runFilesAfterRestart(page, options) {
   return result;
 }
 
-export { runFilesBeforeRestart, runFilesAfterRestart, cleanPng, nativeSizeText };
+export { runFilesBeforeRestart, runFilesAfterRestart, cleanPng, nativeSizeText, itemsFromState, sameFilesAfterRefresh, assertAllChecksPassed };
