@@ -16,6 +16,7 @@ import { OWNER, runOwnerBeforeRestart, runOwnerAfterRestart } from './lib/owner-
 import { CHAT, runChatAfterRestart, runChatBeforeRestart } from './lib/chat-scenario.mjs';
 import { runExecution } from './lib/execution-scenario.mjs';
 import { runExternalRunners } from './lib/external-scenario.mjs';
+import { runFilesBeforeRestart, runFilesAfterRestart } from './lib/files-scenario.mjs';
 import { runCollab } from './lib/collab-scenario.mjs';
 import { runMiraAfterRestart, runMiraBeforeRestart, runRoleIsolation } from './lib/mira-scenario.mjs';
 import { runBackgroundAfterRestart, runBackgroundBeforeRestart } from './lib/background-scenario.mjs';
