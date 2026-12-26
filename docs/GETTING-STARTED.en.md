@@ -8,13 +8,15 @@ Ten minutes: install DSH-projects, make your own personal assistant, hand it a f
 
 | Required | Notes |
 | --- | --- |
-| DeepSeek Harness 0.3.x | DSH-projects is a plugin for it and uses its Web profile. If you don't have it: `npm install -g @deepseek-ai/dsh@0.3.0-rc.5`. Tested on 0.3.0-rc.5. |
-| Node 24.22.3 or later (or 26.13.1 or later) | Runs the plugin and the unit tests. |
+| DeepSeek Harness 0.3.x (minimum 0.3.0-rc.5) | DSH-projects is a plugin for it and uses its Web profile; only 0.3.x is supported, not 0.2.x. If you don't have it: `npm install -g @deepseek-ai/dsh@0.3.0-rc.5`. Tested on 0.3.0-rc.5. |
+| Node 24.22.3 or later on the 24.x line, or 26.13.1 or later | Runs the plugin and the unit tests (`engines.node` is `^24.22.3 \|\| >=26.13.1`). |
 
 Optional:
 
 - The Claude Code or Codex command line. With either installed, a task can be handed to it to execute.
 - The Feishu command line (lark-cli). Installed and authorised, it lets the assistant read your Feishu messages, read-only.
+
+`container-node`, `postgres-lab`, the device bridge (`ProjectDeviceBridge` / `DeviceDockerHost`) and remote nodes are optional components that are not guaranteed to work and are not loaded by default; 0.3.x has not adapted or verified them. There is no data migration from older versions.
 
 The model follows your DeepSeek Harness configuration. To use another OpenAI-compatible gateway, add it to the profile's `cordis.patch.yml` after the pattern in `plugin/qa/provider-template.yml`.
 
@@ -186,3 +188,5 @@ The same exchange also stays in the personal assistant's conversation, so you ca
 ## Where the data lives
 
 Everything stays on the machine that runs it. Projects and tasks are an event log; Feishu and computer files are read-only connections that read only what you allow. The model key stays on that machine and never enters the repository. Deleting a project moves it to the trash, and it can be restored at any time.
+
+Plugin data lives under `$DSH_HOME/mira-projects` by default (`~/.dsh/mira-projects` when `DSH_HOME` is unset), or wherever the plugin config `dataDir` points. DSH Desktop and standalone Web share the same plugin code, but each uses its own `DSH_HOME` / data directory; do not share one between them. The isolated acceptance has not launched the Desktop shell, so desktop startup and profile loading carry a residual, untested risk. The final acceptance result for the merged tip is recorded in [docs/verify/ACCEPTANCE.md](verify/ACCEPTANCE.md); the earlier pre-merge ticket #7 and #16 runs are per-ticket evidence only, not the merged end-to-end result.

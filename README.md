@@ -33,7 +33,7 @@
 
 > npm 上的 `preview.1` 还是上一版界面。想要图里这一版，用「想从源码装」那几行。
 
-需要 DeepSeek Harness 0.3.x（`npm install -g @deepseek-ai/dsh@0.3.0-rc.5`，在 0.3.0-rc.5 上测过）、Node 24.22.3 以上（或 26.13.1 以上）和模型的 API key。
+需要 DeepSeek Harness 0.3.x（最低 `0.3.0-rc.5`，只支持 0.3.x；`npm install -g @deepseek-ai/dsh@0.3.0-rc.5`，在 0.3.0-rc.5 上测过）、Node 24.22.3 及以上的 24.x，或 26.13.1 及以上，以及模型的 API key。
 
 ```sh
 dsh plugin --profile web add deepseek-harness-projects-plugin@preview
@@ -53,6 +53,15 @@ dsh --profile web
 </details>
 
 详细步骤见[上手指南](docs/GETTING-STARTED.md)。
+
+### 兼容范围与数据
+
+- **只支持 DSH 0.3.x**，最低 `0.3.0-rc.5`（`engines.dsh` 为 `^0.3.0-rc.5`）。不支持 DSH 0.2.x，也没有从旧版本迁移数据的步骤。
+- **Node**：要求 `^24.22.3 || >=26.13.1`，即 24.22.3 及以上的 24.x，或 26.13.1 及以上。
+- **桌面版与独立 Web 共用同一套插件代码，但数据各自独立。** DSH 桌面版和独立 Web（`dsh --profile web`）加载的是同一份插件代码；每次部署使用各自的 `DSH_HOME` / 数据目录，不要共用，也不要让两者指向同一个目录。插件数据默认在 `$DSH_HOME/mira-projects`（未设置 `DSH_HOME` 时为 `~/.dsh/mira-projects`），也可以用插件配置 `dataDir` 指定。
+- **以下可选组件不保证可用**：`container-node` 运行时、`postgres-lab` 存储、设备桥（`ProjectDeviceBridge` / `DeviceDockerHost`）和远程节点。它们没有随 0.3.x 做适配与验证，默认不加载；请把它们当作不受支持的实验能力。
+- **验收范围**：真实 Web 流程在隔离容器里针对 DSH 0.3.0-rc.5 验证，最终集成结果以 [docs/verify/ACCEPTANCE.md](docs/verify/ACCEPTANCE.md) 为准，证据只取最终合并 tip 上全新隔离运行；#7、#16 合并前的分票运行只作分票证据，不算合并后端到端结果。没有实际启动 DSH 桌面版外壳，桌面端只由共用代码和单测覆盖，外壳启动与 profile 加载仍有未实跑验收的残余风险。
+- **真实 profile 不会被自动安装或改动。** 本仓库的隔离验证只操作自己的临时目录。要把插件装进真实桌面版或 Web profile，需要用户再次明确批准：只备份并修改对应 profile 的配置，不清理 profile 目录或其数据。
 
 ### 1. 快速配置助理
 
