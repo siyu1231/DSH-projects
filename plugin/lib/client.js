@@ -1570,13 +1570,17 @@ window.__ModuleLoader__.load({
 		 * shown as their own message with where it came from; a scheduled recap is a quiet divider; the platform's own
 		 * reminders to the assistant are not shown; anything else is one plain line. The raw prompt stays on the developer page.
 		 */
+		/** CSS for a quiet turn; DSH prefixes a CSS-module hash to markdown (hash_markdown), not just underscores. */
+		function quietTurnRule(turn, { keepTrigger, unlessText } = {}) {
+			// unlessText: only while the turn has no words for the owner (its answer renders as markdown outside the thinking block).
+			const spoke = unlessText ? `:not(:has([data-chat-turn="${turn}"][data-chat-flow-kind="assistant-step"] [class*="_markdown"]:not([data-variant="think"] *))):not(:has([data-chat-turn="${turn}"] .mp4-posted))` : "";
+			return turn ? `[data-chat-flow]:has([data-mp4-quiet="${turn}"])${spoke} [data-chat-turn="${turn}"]${keepTrigger ? ':not([data-chat-flow-kind="turn-trigger"])' : ""}{display:none}` : "";
+		}
 		/** Hides the other rows of the turn it sits in (steps, tool calls, the 「已完成，用时」 line, the tail), in its own conversation only. */
 		function QuietTurn({ keepTrigger, unlessText }) {
 			const [turn, setTurn] = useState("");
 			const ref = useCallback(el => { const t = el && el.closest("[data-chat-turn]")?.getAttribute("data-chat-turn"); if (t && /^\d+$/.test(t)) setTurn(t); }, []);
-			// unlessText: only while the turn has no words for the owner (its answer renders as markdown outside the thinking block).
-			const spoke = unlessText ? `:not(:has([data-chat-turn="${turn}"][data-chat-flow-kind="assistant-step"] [class*="_markdown_"]:not([data-variant="think"] *))):not(:has([data-chat-turn="${turn}"] .mp4-posted))` : "";
-			const rule = turn ? `[data-chat-flow]:has([data-mp4-quiet="${turn}"])${spoke} [data-chat-turn="${turn}"]${keepTrigger ? ':not([data-chat-flow-kind="turn-trigger"])' : ""}{display:none}` : "";
+			const rule = quietTurnRule(turn, { keepTrigger, unlessText });
 			return h("span", { ref, hidden: true, "data-mp4-quiet": turn }, rule ? h("style", null, rule) : null);
 		}
 		/**
@@ -6636,7 +6640,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.boardColumn = boardColumn; exports.boardColumns = boardColumns; exports.assigneeChoices = assigneeChoices; exports.TASK_STATE_OPTIONS = TASK_STATE_OPTIONS; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow; exports.taskBrief = taskBrief; exports.waitsOnYou = waitsOnYou;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
-		exports.agentChildState = agentChildState; exports.agentChildOwner = agentChildOwner; exports.steerReceiptLabel = steerReceiptLabel;
+		exports.quietTurnRule = quietTurnRule; exports.agentChildState = agentChildState; exports.agentChildOwner = agentChildOwner; exports.steerReceiptLabel = steerReceiptLabel;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;
