@@ -63,19 +63,22 @@ test('a task session runs on the task\'s own pick, ahead of its member\'s model;
   const executor = f.project.threads.get(first).assignee
   f.store.append(f.projectId, { type: 'member.model', memberId: executor, modelSelection: { provider: 'ds', model: 'pro' } })
   const selections = {}
-  const driver = new Driver({ logger: { warn() {} } }, f.store, c => c, { installModelSelection: (ctx, value) => { selections[ctx.id] = value } })
+  const agents = new Map()
+  const driver = new Driver({ logger: { warn() {} }, agents: { get: id => agents.get(id) } }, f.store, c => c, { installModelSelection: () => {} })
+  driver.modelCatalog = async () => CATALOG
+  f.actions.driver = driver
   for (const [threadId, sessionId] of [[first, 's-1'], [second, 's-2']]) {
     f.store.append(f.projectId, { type: 'session.bound', key: workerKey(threadId), sessionId, assignee: executor })
-    const agent = { id: sessionId, ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => undefined } }
-    driver.installModelSelection = (_ctx, value) => { selections[sessionId] = value }
+    const agent = { id: sessionId, ctx: { on: () => () => {}, systemPrompt: { section() {} } }, session: { requestHeader: () => undefined }, model: { select: value => { selections[sessionId] = value } } }
+    agents.set(sessionId, agent)
     driver.registerScoped(agent)
   }
-  assert.deepEqual(selections['s-1'].current, { provider: 'ds', model: 'pro' })
+  assert.deepEqual(selections['s-1'], { provider: 'ds', model: 'pro' })
   await f.actions.setTaskModel({ projectId: f.projectId, threadId: first, provider: 'anthropic', model: 'claude-opus-5-5' })
-  assert.deepEqual(selections['s-1'].current, { provider: 'anthropic', model: 'claude-opus-5-5' })
-  assert.deepEqual(selections['s-2'].current, { provider: 'ds', model: 'pro' })
+  assert.deepEqual(selections['s-1'], { provider: 'anthropic', model: 'claude-opus-5-5' })
+  assert.deepEqual(selections['s-2'], { provider: 'ds', model: 'pro' })
   await f.actions.setTaskModel({ projectId: f.projectId, threadId: first, model: 'default' })
-  assert.deepEqual(selections['s-1'].current, { provider: 'ds', model: 'pro' })
+  assert.deepEqual(selections['s-1'], { provider: 'ds', model: 'pro' }, 'going back to default falls back to the member model for live sessions too')
 })
 
 let client

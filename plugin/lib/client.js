@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
 		var exports = module.exports;
 		Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 		const React = require("react");
-		const P = require("@deepseek-ai/dsh-client-ui-primitives");
+		const P = require("@deepseek-ai/dsh-client-ui-primitives/client");
 		const h = React.createElement;
 		const { useState, useEffect, useLayoutEffect, useSyncExternalStore, useRef, useMemo, useCallback } = React;
 
@@ -57,7 +57,8 @@ window.__ModuleLoader__.load({
 		const ACTION_URL = "api/mira-projects/action";
 		const DOCK_URL = "api/mira-projects/dock";
 		const FILE_URL = "api/mira-projects/file";
-		const fileURL = (projectId, fileId, revision) => FILE_URL + "?" + new URLSearchParams({ projectId, fileId, ...(revision ? { revision: String(revision) } : {}) });
+		// inline=1 asks the file route for a real MIME type to show in the page; downloads keep the attachment URL.
+		const fileURL = (projectId, fileId, revision, inline) => FILE_URL + "?" + new URLSearchParams({ projectId, fileId, ...(revision ? { revision: String(revision) } : {}), ...(inline ? { inline: "1" } : {}) });
 
 		async function act(op, body) {
 			const res = await fetch(ACTION_URL, {
@@ -371,10 +372,21 @@ window.__ModuleLoader__.load({
 		/** The family and display text of a model id; unknown ids keep a neutral stone circle. */
 		function modelInfo(model) {
 			const id = typeof model === "string" ? model : model && (model.model || model.id);
-			if (!id) return { ...UNKNOWN_FAMILY, model: null, short: "默认模型" };
+			const effort = model && typeof model === "object" && typeof model.reasoningEffort === "string" && model.reasoningEffort ? model.reasoningEffort : null;
+			if (!id) return { ...UNKNOWN_FAMILY, model: null, effort: null, short: "默认模型" };
 			const fam = FAMILIES.find((f) => f.test.test(id)) || { ...UNKNOWN_FAMILY, label: id };
-			const short = id.split("/").pop();
-			return { ...fam, model: id, short };
+			const base = id.split("/").pop();
+			return { ...fam, model: id, effort, short: effort ? `${base} · ${effort}` : base };
+		}
+
+		/** The selection a click on a model-list entry means: that provider/model, with the model's default reasoning level when it has levels. */
+		function modelDefaultSelection(catalog, raw) {
+			if (!raw) return null;
+			const pick = typeof raw === "string" ? JSON.parse(raw) : { provider: raw.provider, model: raw.model };
+			const groups = Array.isArray(catalog) ? catalog : (catalog && catalog.groups) || [];
+			const model = (groups.find(g => g.id === pick.provider)?.models || []).find(m => m.id === pick.model);
+			const effort = model && model.reasoning && Array.isArray(model.reasoning.efforts) && model.reasoning.efforts.length ? model.reasoning.defaultEffort : undefined;
+			return { provider: pick.provider, model: pick.model, ...(effort ? { reasoningEffort: effort } : {}) };
 		}
 
 		const PX_BODY = [
@@ -420,7 +432,7 @@ window.__ModuleLoader__.load({
 			const role = (member && member.role) || (author && author.role) || (author && author.id === "mira" ? "memory" : "worker");
 			const faceRole = role === "worker" ? (author && author.id) : role;
 			const info = modelInfo((member && member.model) || (author && author.model)), mira = faceRole === "memory";
-			return h("span", { className: "mp-av", "data-size": size, style: { width: px, height: px }, title: title || `${(author && author.name) || ""}，${info.model || "默认模型"}` },
+			return h("span", { className: "mp-av", "data-size": size, style: { width: px, height: px }, title: title || `${(author && author.name) || ""}，${info.model || "默认模型"}${info.effort ? ` · 推理强度 ${info.effort}` : ""}` },
 				h(LetterAvatar, { name: mira ? "记" : (member && member.name) || (author && author.name), tint: mira ? "#8e4ec6" : info.fill, size: px }),
 				light);
 		}
@@ -430,7 +442,9 @@ window.__ModuleLoader__.load({
 			if (!member || member.kind !== "assistant") return null;
 			const info = modelInfo(member.model);
 			const source = member.model?.source === "default" ? "（DSH 默认模型，还没跑过）" : member.model?.source === "member" ? "（成员配置，下一次唤醒生效）" : "（最近请求实测）";
-			const configured = member.modelSelection && member.modelSelection.model !== member.model?.model ? `；下一次唤醒配置：${member.modelSelection.provider} / ${member.modelSelection.model}` : "";
+			const wanted = member.modelSelection;
+			const configured = wanted && (wanted.model !== member.model?.model || (wanted.reasoningEffort || null) !== (member.model?.reasoningEffort || null))
+				? `；下一次唤醒配置：${wanted.provider} / ${wanted.model}${wanted.reasoningEffort ? `（推理强度 ${wanted.reasoningEffort}）` : ""}` : "";
 			return h("span", { className: "mp-model" + (mono ? " mp-mono" : ""), title: info.model ? `${member.model.provider ? `${member.model.provider} / ` : ""}${info.model}${source}${configured}` : "跟随 DSH 的默认模型" }, info.model ? info.short : "默认模型");
 		}
 
@@ -683,8 +697,40 @@ window.__ModuleLoader__.load({
 			return out;
 		}
 
+		// Ticket #9: native uploads are stored as uploads/<day>/<sha8>-<original name>; people see the original name,
+		// the kind, and the size from the stored file record.
+		const uploadedName = path => { const m = /^uploads\/\d{4}-\d{2}-\d{2}\/[0-9a-f]{8}-(.+)$/.exec(String(path || "")); return m ? m[1] : null; };
+		const fileDisplayName = file => uploadedName(file?.path) || String(file?.path || "").split("/").at(-1) || "";
+		const fileDisplayDir = file => { const path = String(file?.path || ""); return uploadedName(path) ? "uploads" : path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""; };
+		const fileKind = file => {
+			const ext = (/\.([A-Za-z0-9]{1,5})$/.exec(fileDisplayName(file)) || [])[1];
+			if (ext) return ext.toUpperCase();
+			const mime = String(file?.mime || "");
+			return mime.includes("/") ? mime.split("/")[1].split("+")[0].slice(0, 5).toUpperCase() : "FILE";
+		};
+		const resolveProjectFile = (project, item) => {
+			const files = project?.files || [];
+			return files.find(file => file.id === item?.fileId) || files.find(file => file.path === item?.path) || null;
+		};
+
 		function FileLinks({ project, files }) {
-			return files?.length ? h("div", { className: "mp-file-links" }, files.map(file => h("a", { key: file.fileId, href: fileURL(project.id, file.fileId), download: true }, file.path, `，v${file.latestRevision ?? file.revision}`))) : null;
+			return files?.length ? h("div", { className: "mp-file-links" }, files.map(item => {
+				const file = resolveProjectFile(project, item) || item, name = fileDisplayName(file), kind = fileKind(file);
+				const size = Number.isFinite(file.size) ? sizeLabel(file.size) : "", label = [name, kind, size].filter(Boolean).join(" · ");
+				return h("a", { key: item.fileId, className: "mp-file-link", href: fileURL(project.id, item.fileId), download: true, title: label, "aria-label": `下载 ${label}` },
+					h("span", { className: "mp-file-name" }, name), h("span", { className: "mp-file-kind" }, kind),
+					size ? h("span", { className: "mp-file-size" }, size) : null, h("span", { className: "mp-file-ver" }, `，v${item.latestRevision ?? item.revision}`));
+			})) : null;
+		}
+
+		/** Ticket #8: a steer receipt shown under the owner's words: delivered to the executor, processed, or dropped. */
+		function steerReceiptLabel(state) {
+			return state === "processed" ? "已处理" : state === "discarded" ? "未处理，正在重新投递" : "已送达执行者";
+		}
+
+		function SteerReceipt({ receipt }) {
+			if (!receipt) return null;
+			return h("div", { className: "mp-hint mp-msg-receipt", role: "status", "data-receipt": receipt.state }, steerReceiptLabel(receipt.state));
 		}
 
 		function MessageBody({ message, project, onOpenThread, activeThreadId, onAnswer, showThreadLabel }) {
@@ -708,6 +754,7 @@ window.__ModuleLoader__.load({
 			const hideText = card && card.kind === "decision";
 			return h(React.Fragment, null,
 				hideText ? null : h("div", { className: "mp-msg-text" }, h(RichText, { text: message.text, members: project.members })),
+				h(SteerReceipt, { receipt: message.receipt }),
 				message.handoff && message.handoff.note ? h("div", { className: "mp-hint" }, `助理补充：${message.handoff.note}`) : null,
 				message.handoff ? h("button", { type: "button", className: "mp-source-link", onClick: () => navigateHome(message.handoff.sourceRef) }, "来自个人助理，查看原话") : null,
 				body,
@@ -905,10 +952,26 @@ window.__ModuleLoader__.load({
 			}, []);
 			const update = (index, patch) => setMembers(list => list.map((m, i) => i === index ? { ...m, ...patch } : m));
 			const runtimes = useSnapshot().runtimes || {};
-			const models = catalog.flatMap(group => group.models.map(model => ({ value: JSON.stringify({ provider: group.id, model: model.id }), label: `${group.name || group.id} / ${model.name || model.id}` })));
+			const offers = catalog.flatMap(group => (group.models || []).map(model => ({ provider: group.id, groupName: group.name || group.id, model })));
+			const models = offers.map(o => ({ value: JSON.stringify({ provider: o.provider, model: o.model.id }), label: `${o.groupName} / ${o.model.name || o.model.id}` }));
+			const offered = selection => selection ? offers.find(o => o.provider === selection.provider && o.model.id === selection.model) || null : null;
+			const pickMemberModel = (index, raw) => {
+				update(index, { modelSelection: modelDefaultSelection(catalog, raw) });
+			};
+			const pickMemberEffort = (index, effort) => {
+				const member = members[index], next = { ...member.modelSelection };
+				if (effort) next.reasoningEffort = effort; else delete next.reasoningEffort;
+				update(index, { modelSelection: next });
+			};
 			const save = async event => {
 				event.preventDefault(); setBusy(true); setError(null);
-				try { await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members }); onClose(); }
+				try {
+					await act("configureProject", { projectId: project.id, expectedRevision: revision, name, instructions, members });
+					// Saving binds the project assistant to a fresh Session; openProject follows it and reveals the project tabs there.
+					// The old tab's onClose still reveals tabs for the pre-save session, so only the legacy fallback without a workspace uses it.
+					if (shell.workspace) await openProject(project.id);
+					else onClose();
+				}
 				catch (e) { setError(e.message); }
 				finally { setBusy(false); }
 			};
@@ -920,10 +983,12 @@ window.__ModuleLoader__.load({
 				h("label", null, "项目说明", h("textarea", { "aria-label": "项目说明", value: instructions, rows: 8, maxLength: 20000, onChange: e => setInstructions(e.target.value) })),
 				h(ProjectComputers, { project }),
 				// The project assistant is kept in what is saved but not listed: it is not a member the owner manages. The
-				// per-task roles the project assistant wrote sit under a fold: the owner sees tasks and models, not roles.
-				...(() => { const field = (member, index) => {
-					const value = member.modelSelection ? JSON.stringify(member.modelSelection) : "";
-					const runner = member.runtimeSelection?.provider || "dsh";
+			// per-task roles the project assistant wrote sit under a fold: the owner sees tasks and models, not roles.
+			...(() => { const field = (member, index) => {
+				const value = member.modelSelection ? JSON.stringify({ provider: member.modelSelection.provider, model: member.modelSelection.model }) : "";
+				const runner = member.runtimeSelection?.provider || "dsh";
+				const model = offered(member.modelSelection)?.model || null;
+				const efforts = model?.reasoning?.efforts || [];
 					return h("fieldset", { key: member.id || `new-${index}`, className: "mp-member-settings", "data-member-id": member.id || "new" },
 						h("legend", null, member.role === "memory" ? "记忆助理" : isProjectExecutor(member) ? "执行者" : member.name),
 						h("label", null, member.role === "memory" ? "成员名" : "名称", h("input", { value: member.name, maxLength: 40, required: true, readOnly: member.id === "mira" || isProjectExecutor(member), onChange: e => update(index, { name: e.target.value }) })),
@@ -931,10 +996,13 @@ window.__ModuleLoader__.load({
 						member.role === "worker" ? h("label", null, "由谁执行", h("select", { value: runner, "aria-label": `${member.name}由谁执行`, onChange: e => update(index, { runtimeSelection: e.target.value === "dsh" ? null : { provider: e.target.value, deviceId: "local" } }) },
 							h("option", { value: "dsh" }, "DSH（默认）"),
 							Object.keys(RUNNER_NAMES).filter(id => listedRunner(id, runtimes, runner)).map(id => h("option", { key: id, value: id, disabled: !runtimes[id] && runner !== id }, RUNNER_NAMES[id] + (runtimes[id] ? "" : "（这台机器没装）"))))) : null,
-						h("label", null, "使用模型", h("select", { value, disabled: runner !== "dsh", "aria-label": `${member.name}使用模型`, onChange: e => update(index, { modelSelection: e.target.value ? JSON.parse(e.target.value) : null }) },
-							h("option", { value: "" }, "跟随 DSH 默认模型"),
-							value && !models.some(m => m.value === value) ? h("option", { value }, `${member.modelSelection.provider} / ${member.modelSelection.model}（当前配置）`) : null,
-							models.map(m => h("option", { key: m.value, value: m.value }, m.label)))),
+					h("label", null, "使用模型", h("select", { value, disabled: runner !== "dsh", "aria-label": `${member.name}使用模型`, onChange: e => pickMemberModel(index, e.target.value) },
+						h("option", { value: "" }, "跟随 DSH 默认模型"),
+						value && !models.some(m => m.value === value) ? h("option", { value }, `${member.modelSelection.provider} / ${member.modelSelection.model}（当前配置）`) : null,
+						models.map(m => h("option", { key: m.value, value: m.value }, m.label)))),
+					efforts.length ? h("label", null, "推理强度", h("select", { value: member.modelSelection?.reasoningEffort || "", disabled: runner !== "dsh", "aria-label": `${member.name}推理强度`, onChange: e => pickMemberEffort(index, e.target.value) },
+						h("option", { value: "" }, model.reasoning.defaultEffort ? `默认（${model.reasoning.defaultEffort}）` : "默认"),
+						efforts.map(eff => h("option", { key: eff.id, value: eff.id }, eff.name || eff.id)))) : null,
 						runner !== "dsh" ? h("p", { className: "mp-create-note" }, `${RUNNER_NAMES[runner] || runner} 用它自己配置的模型，上面的「使用模型」对它不起作用。它的任务没有 DSH 对话：在项目的任务列表里点开，可以留言，也可以拿到「在终端接着做」的命令。`) : null,
 						member.role === "worker" && !isProjectExecutor(member) ? h(Btn, { quiet: true, disabled: busy, onClick: () => setMembers(list => list.filter((_, i) => i !== index)) }, "移除") : null);
 				}; const workers = members.filter(m => m.role === "worker" && !isProjectExecutor(m)).length; return [
@@ -1042,7 +1110,7 @@ window.__ModuleLoader__.load({
 					membersOpen ? agents.map((m) => {
 						const doing = busy.find((b) => b.who.id === m.id);
 						return h("button", {
-							key: m.id, type: "button", className: "mp-row mp-row-agent", title: `${m.name}，${modelInfo(m.model).model || "默认模型"}\n${m.persona}`,
+							key: m.id, type: "button", className: "mp-row mp-row-agent", title: `${m.name}，${modelInfo(m.model).short}\n${m.persona}`,
 							onClick: () => (m.role === "memory" ? onReview() : onSelect(selectedId)),
 						},
 							h(Avatar, { author: m, project, size: "xs", presence: presenceForMember(project, m), title: "" }),
@@ -1076,23 +1144,47 @@ window.__ModuleLoader__.load({
 				h("i", null, item.done ? h(Icon, { name: "check", size: 10 }) : null), h("span", null, item.text))));
 		}
 
+		/**
+		 * Ticket #8: how a task's DSH sub-agent reads. DSH only reports a persisted sub-agent (not loaded in this host)
+		 * as 'not_loaded': that is saved, not finished, so it must not be shown as ended.
+		 */
+		function agentChildState(c) {
+			if (c?.status === "stopping") return { key: "stopping", label: "正在停止", detail: "正在停止", tone: "idle" };
+			if (c?.running || c?.status === "running") return { key: "running", label: "运行中", detail: "正在执行", tone: "run" };
+			if (c?.status === "not_loaded") return { key: "persisted", label: "已保存", detail: "已保存，点开恢复", tone: "idle" };
+			return { key: "ended", label: "已结束", detail: "已结束", tone: "done" };
+		}
+
+		/** The member a task's sub-agents belong to: the task's assignee. */
+		function agentChildOwner(member, thread) {
+			return thread?.assigneeName || member?.name || thread?.assignee || "";
+		}
+
 		/** DSH sub-agents of this member's session: part of the member, not of the project. */
-		function Children({ children }) {
+		function Children({ children, owner }) {
 			if (!children || !children.length) return null;
 			return h("div", { className: "mp-children" },
 				h("div", { className: "mp-k" }, "子代理", h("span", { className: "mp-hint" }, "，这位助理用 DSH 的 subagent 工具开的，不在群聊里，结果由它汇总")),
-				children.map((c) => h("div", { key: c.id, className: "mp-child" },
-					h(Light, { tone: c.running ? "yellow" : "stone" }),
-					h("span", { className: "mp-ellipsis" }, c.label || c.id),
-					h("span", { className: "mp-mono mp-hint" }, c.mode === "continuable" ? "可续" : c.mode === "one-shot" ? "一次性" : c.mode))));
+				children.map((c) => {
+					const state = agentChildState(c);
+					return h("div", { key: c.id, className: "mp-child" },
+						h(Light, { tone: c.running ? "yellow" : "stone" }),
+						h("span", { className: "mp-ellipsis" }, c.label || c.id),
+						h("span", { className: "mp-mono mp-hint", "data-child-state": state.key }, state.detail),
+						h("span", { className: "mp-hint" }, [owner ? `成员 ${owner}` : "", c.mode === "continuable" ? "可续" : c.mode === "one-shot" ? "一次性" : c.mode].filter(Boolean).join(" · ")));
+				}));
 		}
+
+		const GITLAB_STATE_LABEL = { opened: "打开", closed: "已关闭", merged: "已合并", locked: "已锁定" };
 
 		/** Task details the product keeps on the task page: status, checklist, handoff, accept. Folded under the original message. */
 		function TaskDetails({ project, thread }) {
 			const [open, setOpen] = useState(() => thread.state === "review_ready");
 			const [actionError, setActionError] = useState(null);
 			const [acting, setActing] = useState(false);
-			const run = async (op, body) => { setActing(true); setActionError(null); try { await act(op, body); } catch (error) { setActionError(error.message); } finally { setActing(false); } };
+			const [commentText, setCommentText] = useState("");
+			const [issueIid, setIssueIid] = useState("");
+			const run = async (op, body) => { setActing(true); setActionError(null); try { await act(op, body); return true; } catch (error) { setActionError(error.message); return false; } finally { setActing(false); } };
 			const turn = thread.lastTurn;
 			const assignee = project.members.find((m) => m.id === thread.assignee) || { kind: "assistant", id: thread.assignee, name: thread.assigneeName };
 			const done = thread.checklist.filter((c) => c.done).length;
@@ -1110,10 +1202,26 @@ window.__ModuleLoader__.load({
 					project.gitlab ? h("div", { className: "mp-notice", style: { overflowWrap: "anywhere" } },
 						h("b", null, ({ publishing: "正在创建或更新 MR", ready: "MR 已就绪", publish_error: "MR 发布失败", merging: "正在合并已验收的提交", merge_error: "MR 合并失败，线程保持待验收", merged: "MR 已合并", closing: "正在关闭 MR", closed: "MR 已关闭", cancelled: "MR 发布已取消", close_error: "MR 关闭失败" })[thread.gitlab?.status] || "交付后自动创建 MR"),
 						thread.gitlab?.url ? h("div", null, h("a", { href: thread.gitlab.url, target: "_blank", rel: "noopener" }, "打开 GitLab MR"), thread.gitlab.sha ? `，${thread.gitlab.sha.slice(0, 8)}` : "") : null,
+						thread.gitlab?.remote ? h("div", { "data-gitlab-remote": thread.gitlab.remote.state || "", }, `GitLab 上 MR：${GITLAB_STATE_LABEL[thread.gitlab.remote.state] || thread.gitlab.remote.state || "未知"}，提交 ${thread.gitlab.remote.sha ? thread.gitlab.remote.sha.slice(0, 8) : "无"}（不等于验收状态）`) : null,
+						thread.gitlab?.issue
+							? h("div", { "data-gitlab-issue": thread.gitlab.issue.iid, "data-gitlab-issue-state": thread.gitlab.issue.state || "" },
+								`Issue #${thread.gitlab.issue.iid}「${thread.gitlab.issue.title}」· ${GITLAB_STATE_LABEL[thread.gitlab.issue.state] || thread.gitlab.issue.state}`,
+								thread.gitlab.issue.labels?.length ? ` · 标签：${thread.gitlab.issue.labels.join("、")}` : "", " ",
+								thread.gitlab.issue.webUrl ? h("a", { href: thread.gitlab.issue.webUrl, target: "_blank", rel: "noopener" }, "打开 Issue") : null)
+							: h("div", { style: { display: "flex", gap: "6px", alignItems: "center" } },
+								h("input", { "data-gitlab-issue-input": "", value: issueIid, onChange: (e) => setIssueIid(e.target.value), placeholder: "关联 Issue，例如 #13", "aria-label": "GitLab Issue 编号" }),
+								h(Btn, { "data-gitlab-issue-link": "", disabled: acting || !issueIid.trim(), onClick: () => run("linkIssue", { projectId: project.id, threadId: thread.id, iid: issueIid }) }, "关联 Issue")),
+						thread.gitlab?.sync?.error ? h("div", { className: "mp-error", "data-gitlab-sync-error": "" }, `GitLab 同步失败：${thread.gitlab.sync.error}`) : null,
+						h("div", { style: { display: "flex", gap: "6px", marginTop: "4px" } },
+							h(Btn, { "data-gitlab-sync": "", disabled: acting, onClick: () => run("syncGitlab", { projectId: project.id, threadId: thread.id }) }, thread.gitlab?.sync?.error ? "重试同步" : "同步 GitLab")),
+						thread.gitlab?.issue || thread.gitlab?.iid ? h("div", { style: { marginTop: "6px" } },
+							h("div", { className: "mp-k" }, "GitLab 评论"),
+							h("textarea", { "data-gitlab-comment-input": "", rows: 2, value: commentText, onChange: (e) => setCommentText(e.target.value), placeholder: "在 GitLab 上评论这个 Issue 或 MR", "aria-label": "GitLab 评论" }),
+							h(Btn, { "data-gitlab-comment-send": "", disabled: acting || !commentText.trim(), onClick: async () => { if (await run("commentThread", { projectId: project.id, threadId: thread.id, text: commentText })) setCommentText(""); } }, "发表 GitLab 评论")) : null,
 						thread.gitlab?.error ? h("div", { className: "mp-error" }, thread.gitlab.error) : null,
 						thread.gitlab?.status === "publish_error" ? h(Btn, { disabled: acting, onClick: () => run("publishThread", { projectId: project.id, threadId: thread.id }) }, "重试发布 MR") : null) : null,
 					h(HandoffCard, { thread }),
-					h(Children, { children: thread.children }),
+					h(Children, { children: thread.children, owner: agentChildOwner(project.members.find((m) => m.id === thread.assignee), thread) }),
 					thread.generation > 1 ? h("div", { className: "mp-notice" }, `会话已重建（第 ${thread.generation} 代），助理按记录续上。`) : null,
 					turn && turn.silent && !turn.failed ? h("div", { className: "mp-notice mp-warn" }, "上一轮助理没有通过工具发出任何东西。") : null,
 					turn && turn.failed ? h("div", { className: "mp-notice mp-warn" }, `唤醒失败：${turn.error || "未知错误"}`) : null,
@@ -1149,7 +1257,7 @@ window.__ModuleLoader__.load({
 				open ? h("div", { className: "mp-execution-body" },
 					(execution?.devices || []).map(d => h("div", { key: d.requestId, className: "mp-execution-row" }, h("b", null, project.devices?.devices.find(item => item.id === d.deviceId)?.name || "设备操作"), h("span", { className: "mp-hint" }, d.stopped && d.outcome === "unknown" ? "已确认停止，结果待确认" : ({ queued: "排队中", waiting_device: "等待连接", starting: "准备执行", running: "正在执行", stopping: "正在停止，等待回执", unconfirmed: "等待停止确认" })[d.phase] || "等待确认"))),
 					sessions.length ? sessions.map(s => h("div", { key: s.id, className: "mp-execution-row" }, h("div", null, h("b", null, s.current ? "当前会话" : "历史会话"), h("div", { className: "mp-hint" }, `第 ${s.generation} 代，${s.node}，${ago(s.boundAt)}`)), h(Btn, { quiet: true, onClick: () => openSession(s.id) }, "查看会话记录"))) : h("p", { className: "mp-hint" }, "还没有执行会话"),
-					children.map(c => h("div", { key: c.id, className: "mp-execution-row" }, h("div", null, h("b", null, c.label || "子执行者"), h("div", { className: "mp-hint" }, `${c.status === "stopping" ? "正在停止" : c.running ? "正在执行" : c.status === "not_loaded" ? "当前未加载" : "当前空闲"}，${sessions.find(s => s.id === (c.rootSessionId || c.parentId))?.current === false ? "历史主会话下的执行者" : "当前任务的子执行者"}`)), h(Btn, { quiet: true, onClick: () => openSession({ parentSessionId: c.parentId, childSessionId: c.id, mode: c.mode }) }, "查看子执行记录"))),
+					children.map(c => { const state = agentChildState(c); const owner = agentChildOwner(project.members.find(m => m.id === thread.assignee), thread); return h("div", { key: c.id, className: "mp-execution-row", "data-child-state": state.key }, h("div", null, h("b", null, c.label || "子执行者"), h("div", { className: "mp-hint" }, `${state.detail}${owner ? `，成员 ${owner}` : ""}，${sessions.find(s => s.id === (c.rootSessionId || c.parentId))?.current === false ? "历史主会话下的执行者" : "当前任务的子执行者"}`)), h(Btn, { quiet: true, onClick: () => openSession({ parentSessionId: c.parentId, childSessionId: c.id, mode: c.mode }) }, "查看子执行记录")); }),
 					h("p", { className: "mp-hint" }, "在会话记录中查看已记录的输入、工具操作和结果。子执行结果由主会话汇总到本线程。")) : null);
 		}
 
@@ -1260,7 +1368,7 @@ window.__ModuleLoader__.load({
 				setUpload(null);setPath("");
 			});
 			const edit = file => run(async () => {
-				const response = await fetch(fileURL(project.id, file.id, file.revision), { credentials: "same-origin" });
+				const response = await fetch(fileURL(project.id, file.id, file.revision, true), { credentials: "same-origin" });
 				if (!response.ok) throw Error((await response.json()).error || "文件暂不可读");
 				setDraft(await response.text());setEditing(file);
 			});
@@ -1514,13 +1622,17 @@ window.__ModuleLoader__.load({
 		 * shown as their own message with where it came from; a scheduled recap is a quiet divider; the platform's own
 		 * reminders to the assistant are not shown; anything else is one plain line. The raw prompt stays on the developer page.
 		 */
+		/** CSS for a quiet turn; DSH prefixes a CSS-module hash to markdown (hash_markdown), not just underscores. */
+		function quietTurnRule(turn, { keepTrigger, unlessText } = {}) {
+			// unlessText: only while the turn has no words for the owner (its answer renders as markdown outside the thinking block).
+			const spoke = unlessText ? `:not(:has([data-chat-turn="${turn}"][data-chat-flow-kind="assistant-step"] [class*="_markdown"]:not([data-variant="think"] *))):not(:has([data-chat-turn="${turn}"] .mp4-posted))` : "";
+			return turn ? `[data-chat-flow]:has([data-mp4-quiet="${turn}"])${spoke} [data-chat-turn="${turn}"]${keepTrigger ? ':not([data-chat-flow-kind="turn-trigger"])' : ""}{display:none}` : "";
+		}
 		/** Hides the other rows of the turn it sits in (steps, tool calls, the 「已完成，用时」 line, the tail), in its own conversation only. */
 		function QuietTurn({ keepTrigger, unlessText }) {
 			const [turn, setTurn] = useState("");
 			const ref = useCallback(el => { const t = el && el.closest("[data-chat-turn]")?.getAttribute("data-chat-turn"); if (t && /^\d+$/.test(t)) setTurn(t); }, []);
-			// unlessText: only while the turn has no words for the owner (its answer renders as markdown outside the thinking block).
-			const spoke = unlessText ? `:not(:has([data-chat-turn="${turn}"][data-chat-flow-kind="assistant-step"] [class*="_markdown_"]:not([data-variant="think"] *))):not(:has([data-chat-turn="${turn}"] .mp4-posted))` : "";
-			const rule = turn ? `[data-chat-flow]:has([data-mp4-quiet="${turn}"])${spoke} [data-chat-turn="${turn}"]${keepTrigger ? ':not([data-chat-flow-kind="turn-trigger"])' : ""}{display:none}` : "";
+			const rule = quietTurnRule(turn, { keepTrigger, unlessText });
 			return h("span", { ref, hidden: true, "data-mp4-quiet": turn }, rule ? h("style", null, rule) : null);
 		}
 		/**
@@ -1567,7 +1679,7 @@ window.__ModuleLoader__.load({
 			const d = node.data || {}, Chip = P.ReferenceChip;
 			if (!Chip) return h("span", { className: "mp-mention" }, raw);
 			if (d.kind === "project") return h(Chip, { appearance: "folder", label: d.label, title: `项目，${d.label}`, ...(interactive && d.projectId ? { onActivate: () => { openProject(d.projectId); } } : {}) });
-			return h(Chip, { label: "@" + d.label, title: d.projectName ? `${d.label}，${d.projectName}` : d.label });
+			return h(Chip, { appearance: "session", label: "@" + d.label, title: d.projectName ? `${d.label}，${d.projectName}` : d.label });
 		}
 
 		/** Projects, agents and Mira's session, fetched for the @ menu and kept for a few seconds. */
@@ -1973,6 +2085,7 @@ window.__ModuleLoader__.load({
 		const PROJECT_TASKS_KIND = "mira-projects-project-tasks";
 		const PROJECT_TABS = [
 			{ id: "mira-projects.project-tasks", kind: PROJECT_TASKS_KIND, title: "项目任务", order: 4, desc: "这个项目的任务：等你的、在跑的、做完的" },
+			{ id: "mira-projects.project-board", kind: "mira-projects-project-board", title: "看板", order: 5, desc: "按状态看每件任务，直接移动和分配" },
 			{ id: "mira-projects.project-memory", kind: "mira-projects-project-memory", title: "项目记忆", order: 8, desc: "记忆助理记下的现状、决定和没收尾的事", quiet: true },
 			{ id: "mira-projects.project-files", kind: "mira-projects-project-files", title: "共享文件", order: 9, desc: "项目里共享的文件和版本" },
 			{ id: "mira-projects.project-settings", kind: "mira-projects-project-settings", title: "项目设置", order: 10, desc: "项目名、说明和模型" },
@@ -2052,6 +2165,7 @@ window.__ModuleLoader__.load({
 			if (t.state === "review_ready") return ["待验收", "wait"];
 			if (t.state === "blocked") return [t.experience?.reason || "等你", "wait"];
 			if (t.state === "failed") return ["失败", "fail"];
+			if (isOutside(t) && t.lastTurn?.failed) return ["失败", "fail"];
 			if (t.experience?.execution?.phase === "queued") return ["排队中", "run"];
 			return ["进行中", "run"];
 		}
@@ -2071,6 +2185,7 @@ window.__ModuleLoader__.load({
 			if (t.state === "review_ready") return "review";
 			if (t.state === "blocked") return "decision";
 			if (t.state === "failed") return "failed";
+			if (isOutside(t) && t.lastTurn?.failed) return "failed";
 			if (t.experience?.execution?.phase === "queued") return "queued";
 			return "working";
 		}
@@ -2202,12 +2317,32 @@ window.__ModuleLoader__.load({
 		 * Open a project the DSH way: the project conversation is the project assistant's own Session (made on first open),
 		 * with the project's tabs on the right. Falls back to the plugin's project page.
 		 */
+		/** The server can create a Session before its added frame reaches the native browser list; openSession then rejects that id as unknown. Wait for the list (refreshing if needed), never hide a real error for a listed Session. */
+		async function openNativeSession(workspace, sessions, sessionId) {
+			const signal = workspace?.lifetime?.signal;
+			const stopped = () => signal?.reason ?? new Error('opening the native session was cancelled');
+			let unknown;
+			for (let attempt = 0; attempt < 200; attempt++) {
+				if (signal?.aborted) throw unknown ?? stopped();
+				try { workspace.openSession(sessionId); return; }
+				catch (error) {
+					if (error?.message !== `sessions.retain: unknown session ${sessionId}` || sessions?.list?.getSnapshot?.()?.byId?.[sessionId]) throw error;
+					unknown = error;
+					if (signal?.aborted) throw stopped();
+					if (attempt % 4 === 0) await sessions?.refresh?.();
+					if (signal?.aborted) throw stopped();
+					await new Promise(resolve => setTimeout(resolve, 25));
+				}
+			}
+			throw unknown;
+		}
+
 		async function openProject(projectId) {
 			writePref("project", projectId);
 			if (shell.workspace) {
 				try {
 					const { sessionId } = await act("openChat", { projectId });
-					shell.workspace.openSession(sessionId);
+					await openNativeSession(shell.workspace, shell.sessions, sessionId);
 					revealTabs(sessionId, [PROJECT_TASKS_KIND]);
 					return sessionId;
 				} catch (_e) { /* fall through to the project page */ }
@@ -2243,7 +2378,7 @@ window.__ModuleLoader__.load({
 			const own = thread.modelSelection || thread.model || null;
 			const known = member && member.model && member.model.source !== "default" ? member.model : null;
 			const model = own || known || (member ? member.modelSelection || null : null);
-			return outside ? { name: RUNNER_NAMES[outside] || outside, app: RUNNER_NAMES[outside] || outside, model } : { name: model && (member || own) ? modelName(model) : member ? "DSH" : "", model };
+			return outside ? { name: RUNNER_NAMES[outside] || outside, app: RUNNER_NAMES[outside] || outside, model } : { name: model && (member || own) ? modelName(model) + (model.reasoningEffort ? ` · ${model.reasoningEffort}` : "") : member ? "DSH" : "", model };
 		}
 		/** The executor every new task goes to (2026-11-13): id `executor`, or `executor_…` when the first was removed. */
 		const isProjectExecutor = member => Boolean(member && member.id && (member.id === "executor" || member.id.startsWith("executor_")));
@@ -2251,7 +2386,8 @@ window.__ModuleLoader__.load({
 		function shownName(member, fallback) {
 			if (!member || member.kind !== "assistant" || member.role !== "worker") return (member && member.name) || fallback || "";
 			const runner = member.runtimeSelection && member.runtimeSelection.provider;
-			return runner && runner !== "dsh" ? RUNNER_NAMES[runner] || runner : modelName(member.model || member.modelSelection);
+			const model = member.model || member.modelSelection;
+			return runner && runner !== "dsh" ? RUNNER_NAMES[runner] || runner : modelName(model) + (model && model.reasoningEffort ? ` · ${model.reasoningEffort}` : "");
 		}
 		/** The outside runner a task's next round goes to: its own choice, else the one it is bound to, else its assignee's default. Null for DSH. */
 		function outsideRunner(project, thread) {
@@ -2267,14 +2403,14 @@ window.__ModuleLoader__.load({
 			if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => done("已复制"), select); else select();
 		}
 		/** Open a task the DSH way: its bound Session, with the plugin's tabs on the right. Falls back to the project. */
-		function openTask(projectId, thread) {
+		async function openTask(projectId, thread) {
 			if (projectId) writePref("project", projectId);
 			// E2E #27: a task handed to Claude Code or Codex keeps the DSH conversation it had. Opening the task stays in that
 			// conversation (its panel shows the progress, its composer passes words on) instead of the plugin's older page.
 			const sessionId = thread && (isOutside(thread) ? thread.dshSessionId : thread.sessionId);
 			if (sessionId && shell.workspace) {
 				try {
-					shell.workspace.openSession(sessionId);
+					await openNativeSession(shell.workspace, shell.sessions, sessionId);
 					revealTabs(sessionId, thread.state === "review_ready" ? [TASK_TAB_KIND, CHANGES_TAB_KIND] : [TASK_TAB_KIND]);
 					return;
 				} catch (_e) { /* fall through to the project page */ }
@@ -2490,6 +2626,25 @@ window.__ModuleLoader__.load({
 				{ key: "done", label: "已完成", items: list.filter(t => t.state === "done") },
 			].filter(g => g.items.length);
 		}
+		/** Ways the owner moves a task by hand, the order the editor and the board's lanes offer them. */
+		const TASK_STATE_OPTIONS = [["working", "进行中"], ["blocked", "等你处理"], ["review_ready", "待验收"], ["done", "已完成"], ["failed", "失败"]];
+		const BOARD_COLUMNS = [["working", "进行中"], ["blocked", "等你处理"], ["review_ready", "待验收"], ["done", "已完成"], ["failed", "失败"], ["archived", "已归档"]];
+		/** Which board lane a task is in; an archived task that is not done sits in 已归档. */
+		function boardColumn(t) { return t && t.resolved && t.state !== "done" ? "archived" : (t && t.state) || "working"; }
+		/** The board reads the same threads the list does: one lane per state; 已归档 only when it holds something. */
+		function boardColumns(threads) {
+			const list = threads || [];
+			return BOARD_COLUMNS.map(([key, label]) => ({ key, label, items: list.filter(t => boardColumn(t) === key) })).filter(c => c.key !== "archived" || c.items.length);
+		}
+		/** The workers an owner can hand a task to, plus the one it already has even if they left the project. */
+		function assigneeChoices(project, current) {
+			const active = ((project && project.members) || []).filter(m => m.kind === "assistant" && m.role === "worker" && m.active !== false);
+			if (current && !active.some(m => m.id === current)) {
+				const gone = ((project && project.members) || []).find(m => m.id === current);
+				return [...active, { id: current, name: (gone ? gone.name : current) + "（已移出）" }];
+			}
+			return active;
+		}
 		/**
 		 * How far a task's 怎么算完成 list has come, as 3/5, while some of it is still open; nothing when it has no list,
 		 * when all of it is checked, or once the task is done. The project view has the list; the sidebar has [done, total].
@@ -2521,7 +2676,7 @@ window.__ModuleLoader__.load({
 			const bar = t && t.state !== "done" && checks.length && done < checks.length ? { done, total: checks.length, step: step ? String(step.text || "").split("\n")[0] : "" } : null;
 			const trim = x => String(x || "").trim().replace(/[。.]$/, "");
 			return {
-				now: p && p.now ? trim(p.now) : taskNow(t) || (t && t.summary) || "",
+				now: p && p.now ? trim(p.now) : taskNow(t) || (t && (t.summary || t.brief)) || "",
 				waiting: p && p.waiting && waitsOnYou(t) ? trim(p.waiting) : "",
 				bar, milestones: p && Array.isArray(p.milestones) ? p.milestones : [], next: p && p.next && t.state !== "done" ? trim(p.next) : "",
 				written: !!(p && p.now),
@@ -2593,13 +2748,13 @@ window.__ModuleLoader__.load({
 			useEffect(() => {
 				if (!readable || thumbText.has(id)) return;
 				let alive = true;
-				fetch(fileURL(project.id, file.id, file.revision), { credentials: "same-origin" }).then(r => r.ok ? r.text() : "").catch(() => "")
+				fetch(fileURL(project.id, file.id, file.revision, true), { credentials: "same-origin" }).then(r => r.ok ? r.text() : "").catch(() => "")
 					.then(t => { const head = t.split("\n").filter(l => l.trim()).slice(0, 14).map(l => l.replace(/^#+\s*|[*_`>]/g, "")).join("\n"); thumbText.set(id, head); if (alive) setText(head); });
 				return () => { alive = false; };
 			}, [id]);
-			const ext = (file.path.split(".").at(-1) || "").slice(0, 4).toUpperCase();
+			const ext = (fileDisplayName(file).split(".").at(-1) || "").slice(0, 4).toUpperCase();
 			return h("span", { className: "mp4-thumb", "aria-hidden": true },
-				isImage ? h("img", { src: fileURL(project.id, file.id, file.revision), alt: "", loading: "lazy" })
+				isImage ? h("img", { src: fileURL(project.id, file.id, file.revision, true), alt: "", loading: "lazy" })
 					: readable && text ? h("span", { className: "mp4-thumb-text" }, text)
 					: h("span", { className: "mp4-thumb-kind" }, ext || "FILE"));
 		}
@@ -2617,7 +2772,7 @@ window.__ModuleLoader__.load({
 					files.map(f => h("button", { key: f.id, type: "button", role: "listitem", className: "mp4-fcard", title: f.path, onClick: () => open(f) },
 						h("span", { className: "mp4-fcard-pic" }, hasPreview(f) ? h(FileThumb, { project, file: f }) : h("span", { className: "mp4-thumb mp4-thumb-none" }, h(Icon, { name: "file", size: 16 })),
 							isNewFile(f, seen) ? h("span", { className: "mp4-new" }, "新内容") : null),
-						h("span", { className: "mp4-fcard-foot" }, h("span", { className: "mp4-fcard-name mp4-ell" }, f.path.split("/").at(-1)), h("span", { className: "mp4-fcard-time" }, shortAgo(f.at))))),
+						h("span", { className: "mp4-fcard-foot" }, h("span", { className: "mp4-fcard-name mp4-ell" }, fileDisplayName(f)), h("span", { className: "mp4-fcard-time" }, shortAgo(f.at))))),
 					sessionId ? h("button", { type: "button", className: "mp4-fcard mp4-fcard-all", title: `${(project.files || []).length} 个文件`, onClick: () => revealTabs(sessionId, ["mira-projects-project-files"]) }, "查看全部") : null));
 		}
 		/** What a task delivered, under its row: up to five cards; past five, the fifth is dimmed and says how many more. */
@@ -2626,7 +2781,7 @@ window.__ModuleLoader__.load({
 			if (!files.length) return null;
 			const shown = files.slice(0, OUT_MAX), more = files.length - OUT_MAX + 1;
 			return h("div", { className: "mp4-trow-outs" }, shown.map((f, i) => {
-				const plus = files.length > OUT_MAX && i === OUT_MAX - 1, name = f.path.split("/").at(-1);
+				const plus = files.length > OUT_MAX && i === OUT_MAX - 1, name = fileDisplayName(f);
 				const open = () => { if (plus) return onMore(); markSeen(f); if (!openDocTab(project.id, f)) onMore(); };
 				return h("button", { key: f.id, type: "button", className: "mp4-trow-out" + (plus ? " mp4-trow-out-more" : ""), title: plus ? `还有 ${more} 个产物` : [name, sizeLabel(f.size), shortAgo(f.at)].filter(Boolean).join(" · "), "aria-label": plus ? `还有 ${more} 个产物` : "打开 " + name, onClick: open },
 					hasPreview(f) ? h(FileThumb, { project, file: f }) : h("span", { className: "mp4-thumb mp4-thumb-none" }, h(Icon, { name: "file", size: 16 }), h("span", { className: "mp4-ell" }, name)),
@@ -2640,17 +2795,78 @@ window.__ModuleLoader__.load({
 			const toggle = key => setFolded(old => { const next = new Set(old); next.has(key) ? next.delete(key) : next.add(key); writePref("folded-groups", JSON.stringify([...next])); return next; });
 			return [folded, toggle];
 		}
+		/** The owner opens a task by hand: title, description, priority, owner. It is saved to the project, not sent to an assistant. */
+		function TaskCreate({ project }) {
+			const [open, setOpen] = useState(false), [title, setTitle] = useState(""), [brief, setBrief] = useState(""), [priority, setPriority] = useState("P2"), [assignee, setAssignee] = useState(""), [busy, setBusy] = useState(false), [error, setError] = useState(null);
+			const workers = assigneeChoices(project, "");
+			const shut = () => { setOpen(false); setError(null); };
+			const submit = async e => {
+				e.preventDefault();
+				if (busy || !title.trim()) return;
+				setBusy(true); setError(null);
+				try {
+					await act("openThread", { projectId: project.id, title: title.trim(), brief, priority, assignee: assignee || undefined });
+					setTitle(""); setBrief(""); setPriority("P2"); setAssignee(""); setOpen(false);
+				} catch (err) { setError(err.message); } finally { setBusy(false); }
+			};
+			if (!open) return h("div", { className: "mp4-task-create" },
+				h("button", { type: "button", className: "mp4-btn mp4-btn-strong", onClick: () => { setError(null); setOpen(true); } }, h(Icon, { name: "plus", size: 14 }), "新建任务"),
+				error ? h("p", { className: "mp-error", role: "alert" }, error) : null);
+			return h("form", { className: "mp4-task-form", "aria-label": "新建任务", onSubmit: submit },
+				h("label", { className: "mp4-task-field" }, h("span", null, "标题"), h("input", { className: "mp4-input", value: title, maxLength: 80, autoFocus: true, placeholder: "要做的事，一行说清", "aria-label": "新任务标题", disabled: busy, onChange: e => setTitle(e.target.value), onKeyDown: e => { if (e.key === "Escape") shut(); } })),
+				h("label", { className: "mp4-task-field" }, h("span", null, "说明"), h("textarea", { className: "mp4-input", value: brief, rows: 3, placeholder: "补充背景、做法或验收要点（可选）", "aria-label": "新任务说明", disabled: busy, onChange: e => setBrief(e.target.value) })),
+				h("div", { className: "mp4-task-row" },
+					h("label", { className: "mp4-task-field" }, h("span", null, "优先级"), h("select", { className: "mp4-input", value: priority, "aria-label": "新任务优先级", disabled: busy, onChange: e => setPriority(e.target.value) }, ["P0", "P1", "P2", "P3"].map(p => h("option", { key: p, value: p }, p)))),
+					h("label", { className: "mp4-task-field" }, h("span", null, "负责人"), h("select", { className: "mp4-input", value: assignee, "aria-label": "新任务负责人", disabled: busy, onChange: e => setAssignee(e.target.value) }, h("option", { value: "" }, "项目执行者（默认）"), workers.map(m => h("option", { key: m.id, value: m.id }, m.name))))),
+				h("div", { className: "mp4-task-form-acts" },
+					h("button", { type: "submit", className: "mp4-btn mp4-btn-strong", disabled: busy || !title.trim() }, busy ? "创建中" : "创建任务"),
+					h("button", { type: "button", className: "mp4-btn", disabled: busy, onClick: shut }, "取消")),
+				error ? h("p", { className: "mp-error", role: "alert" }, error) : null);
+		}
+		/** One task as a card: the same fields the list row reads, with the two moves the board offers (state, assignee). */
+		function BoardCard({ project, thread, onOpen }) {
+			const [busy, setBusy] = useState(false), [error, setError] = useState(null);
+			const workers = assigneeChoices(project, thread.assignee);
+			const move = async body => { setBusy(true); setError(null); try { await act("updateThread", { projectId: project.id, threadId: thread.id, ...body }); } catch (e) { setError(e.message); } finally { setBusy(false); } };
+			const desc = thread.brief || taskBrief(thread).now || thread.summary || "";
+			const stateLabel = (TASK_STATE_OPTIONS.find(([k]) => k === thread.state) || [thread.state, thread.state])[1];
+			return h("article", { className: "mp4-bcard", "data-task-id": thread.id, "data-state": thread.state, "data-priority": thread.priority || "", "data-assignee": thread.assignee || "" },
+				h("button", { type: "button", className: "mp4-bcard-title", onClick: () => onOpen(thread.id) }, thread.title),
+				desc ? h("p", { className: "mp4-bcard-desc" }, desc) : null,
+				h("div", { className: "mp4-bcard-meta" },
+					thread.priority ? h("span", { className: "mp4-bcard-prio", title: "优先级" }, thread.priority) : null,
+					h("span", { className: "mp4-bcard-state" }, stateLabel),
+					thread.assigneeName || thread.assignee ? h("span", { className: "mp4-bcard-assignee", title: "负责人" }, thread.assigneeName || thread.assignee) : null),
+				h("div", { className: "mp4-bcard-acts" },
+					h("label", { className: "mp4-bcard-act" }, h("span", null, "状态"),
+						h("select", { className: "mp4-input", value: thread.state, disabled: busy, "aria-label": "看板改状态：" + thread.title, onChange: e => move({ state: e.target.value }) }, TASK_STATE_OPTIONS.map(([k, label]) => h("option", { key: k, value: k }, label)))),
+					h("label", { className: "mp4-bcard-act" }, h("span", null, "负责人"),
+						h("select", { className: "mp4-input", value: thread.assignee || "", disabled: busy, "aria-label": "看板改负责人：" + thread.title, onChange: e => move({ assignee: e.target.value }) }, workers.map(m => h("option", { key: m.id, value: m.id }, m.name))))),
+				error ? h("p", { className: "mp-error", role: "alert" }, error) : null);
+		}
+		/** 看板: every task in one lane by state, read live from the same project snapshot as the 任务 list. */
+		function ProjectBoard({ project, onOpen }) {
+			const cols = boardColumns(project.threads);
+			return h("div", { className: "mp4-board" },
+				h(TaskCreate, { project }),
+				project.threads.length ? null : h("p", { className: "mp4-board-empty" }, "还没有任务"),
+				h("div", { className: "mp4-board-cols" }, cols.map(col => h("section", { key: col.key, className: "mp4-bcol", "data-column": col.key },
+					h("h3", null, `${col.label} · ${col.items.length}`),
+					col.items.length ? col.items.map(t => h(BoardCard, { key: t.id, project, thread: t, onOpen })) : h("p", { className: "mp4-bcol-empty" }, "暂无任务")))));
+		}
 		function ProjectTasks({ project, onOpen, activeId, sessionId }) {
 			const snap = useSnapshot(), computers = snap.computers || [], [folded, toggle] = useFolded(), [seen, markSeen] = useSeenFiles(project.id), [q, setQ] = useState(""), [opened, setOpened] = useState(() => new Set());
 			const flip = id => setOpened(old => { const next = new Set(old); next.has(id) ? next.delete(id) : next.add(id); return next; });
 			// A row as Claude Projects draws a thread: status, title, the computer it runs on; where it stands; what it delivered, hung off a thin line.
 			const row = t => {
 				const outs = taskOutputs(project, t), brief = taskBrief(t), line = brief.now, pc = t.computer ? computers.find(c => c.id === t.computer) : null, open = opened.has(t.id);
-				return h("div", { key: t.id, className: "mp4-trow" + (activeId === t.id ? " mp4-trow-on" : "") },
+				return h("div", { key: t.id, className: "mp4-trow" + (activeId === t.id ? " mp4-trow-on" : ""), "data-task-id": t.id, "data-state": t.state, "data-priority": t.priority || "", "data-assignee": t.assignee || "" },
 					h("button", { type: "button", className: "mp4-row mp4-row-line", title: [t.title, t.experience?.reason || taskPill(t)[0], t.summary].filter(Boolean).join("\n"), onClick: () => onOpen(t.id) },
 						h(StatusIcon, { status: isIdle(t) ? "idle" : taskStatus(t) }),
 						h("span", { className: "mp4-row-main" },
 							h("span", { className: "mp4-row-head" }, h("span", { className: "mp4-ell mp4-row-title" }, t.title),
+								t.priority ? h("span", { className: "mp4-row-prio", title: "优先级" }, t.priority) : null,
+								t.assigneeName || t.assignee ? h("span", { className: "mp4-row-assignee", title: "负责人" }, t.assigneeName || t.assignee) : null,
 								t.computer ? h("span", { className: "mp4-row-pc", title: `在「${pc ? pc.name : "你的电脑"}」上做`, "aria-label": `在${pc ? pc.name : "你的电脑"}上做` }, h(Icon, { name: "monitor", size: 14 }), h("i", { className: "mp4-row-pc-dot" })) : null),
 							line ? h("span", { className: (brief.written ? "mp4-row-now mp4-row-brief" : "mp4-ell mp4-row-now") }, line) : null,
 							brief.waiting ? h("span", { className: "mp4-row-wait" }, h("b", null, "等你"), h("span", null, brief.waiting)) : null,
@@ -2666,6 +2882,7 @@ window.__ModuleLoader__.load({
 			const all = project.threads.filter(t => matchTask(t, q));
 			const groups = taskGroups(all), archived = all.filter(t => t.resolved && t.state !== "done");
 			return h("div", { className: "mp4-tgroups" },
+				h(TaskCreate, { project }),
 				project.threads.length ? h("label", { className: "mp4-tsearch" }, h(Icon, { name: "search", size: 16 }),
 					h("input", { type: "search", value: q, placeholder: "搜索任务", "aria-label": "搜索任务", onChange: e => setQ(e.target.value) })) : null,
 				q.trim() ? null : h(ProjectGlance, { project }),
@@ -2731,6 +2948,7 @@ window.__ModuleLoader__.load({
 			// A board of what the owner needs, in the order they read it: where it stands, why it exists, what came out, how it went.
 			return h(React.Fragment, null,
 				h(TaskBanner, { project, thread, action: reviewAction }),
+				turnFailureNotice(thread) ? h("div", { className: "mp-notice mp-warn", role: "alert" }, turnFailureNotice(thread)) : null,
 				acceptError ? h("p", { className: "mp-error", role: "alert" }, acceptError) : null,
 				brief || asked.length || related ? h(CardGroup, { label: "背景" },
 					brief ? h("div", { className: "mp4-says" }, h(Clamp, { text: brief })) : null,
@@ -2751,20 +2969,36 @@ window.__ModuleLoader__.load({
 		}
 		/** The owner's own handles on a task, as Claude Projects keeps them on a thread: rename, archive, reopen. */
 		function TaskManage({ project, thread }) {
-			const [naming, setNaming] = useState(false), [name, setName] = useState(thread.title), [busy, setBusy] = useState(false), [error, setError] = useState(null);
-			const run = async body => { setBusy(true); setError(null); try { await act("updateThread", { projectId: project.id, threadId: thread.id, ...body }); setNaming(false); } catch (e) { setError(e.message); } finally { setBusy(false); } };
-			return h("div", { className: "mp4-task-manage" },
-				naming ? h("form", { className: "mp4-task-rename", onSubmit: e => { e.preventDefault(); if (name.trim() && name.trim() !== thread.title) run({ title: name.trim() }); else setNaming(false); } },
-					h("input", { className: "mp4-input", value: name, maxLength: 80, autoFocus: true, "aria-label": "任务名", disabled: busy, onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === "Escape") setNaming(false); } }),
-					h("button", { type: "submit", className: "mp4-sug mp4-sug-strong", disabled: busy || !name.trim() }, "保存"),
-					h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick: () => setNaming(false) }, "取消"))
-					: h("span", { className: "mp4-task-manage-acts" },
-						h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => { setName(thread.title); setNaming(true); } }, "改名"),
-						thread.resolved && thread.state !== "done" ? h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => run({ resolved: false }) }, "重新打开")
-							: thread.resolved ? null : h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => run({ resolved: true }) }, "归档")),
-				error ? h("p", { className: "mp-error", role: "alert" }, error) : null);
+		  const [naming, setNaming] = useState(false), [name, setName] = useState(thread.title), [editing, setEditing] = useState(false), [draft, setDraft] = useState({ title: thread.title, brief: thread.brief || "", priority: thread.priority || "P2", state: thread.state, assignee: thread.assignee || "" }), [busy, setBusy] = useState(false), [error, setError] = useState(null);
+		  const run = async body => { setBusy(true); setError(null); try { await act("updateThread", { projectId: project.id, threadId: thread.id, ...body }); setNaming(false); return true; } catch (e) { setError(e.message); return false; } finally { setBusy(false); } };
+		  const startEdit = () => { setName(thread.title); setDraft({ title: thread.title, brief: thread.brief || "", priority: thread.priority || "P2", state: thread.state, assignee: thread.assignee || "" }); setError(null); setEditing(true); };
+		  const set = (k, v) => setDraft(old => ({ ...old, [k]: v }));
+		  const saveEdit = async e => { e.preventDefault(); if (busy || !draft.title.trim()) return; if (await run({ title: draft.title.trim(), brief: draft.brief, priority: draft.priority, state: draft.state, assignee: draft.assignee })) setEditing(false); };
+		  const workers = assigneeChoices(project, thread.assignee);
+		  return h("div", { className: "mp4-task-manage" },
+		    editing ? h("form", { className: "mp4-task-edit", "aria-label": "编辑任务", onSubmit: saveEdit },
+		      h("label", { className: "mp4-task-field" }, h("span", null, "标题"), h("input", { className: "mp4-input", value: draft.title, maxLength: 80, autoFocus: true, "aria-label": "任务标题", disabled: busy, onChange: e => set("title", e.target.value), onKeyDown: e => { if (e.key === "Escape") setEditing(false); } })),
+		      h("label", { className: "mp4-task-field" }, h("span", null, "描述"), h("textarea", { className: "mp4-input", value: draft.brief, rows: 3, "aria-label": "任务描述", disabled: busy, onChange: e => set("brief", e.target.value) })),
+		      h("div", { className: "mp4-task-row" },
+		        h("label", { className: "mp4-task-field" }, h("span", null, "状态"), h("select", { className: "mp4-input", value: draft.state, "aria-label": "任务状态", disabled: busy, onChange: e => set("state", e.target.value) }, TASK_STATE_OPTIONS.map(([k, label]) => h("option", { key: k, value: k }, label)))),
+		        h("label", { className: "mp4-task-field" }, h("span", null, "优先级"), h("select", { className: "mp4-input", value: draft.priority, "aria-label": "任务优先级", disabled: busy, onChange: e => set("priority", e.target.value) }, ["P0", "P1", "P2", "P3"].map(p => h("option", { key: p, value: p }, p))))),
+		      h("label", { className: "mp4-task-field" }, h("span", null, "负责人"), h("select", { className: "mp4-input", value: draft.assignee, "aria-label": "任务负责人", disabled: busy, onChange: e => set("assignee", e.target.value) }, workers.map(m => h("option", { key: m.id, value: m.id }, m.name)))),
+		      h("div", { className: "mp4-task-form-acts" },
+		        h("button", { type: "submit", className: "mp4-sug mp4-sug-strong", disabled: busy || !draft.title.trim() }, busy ? "保存中" : "保存任务"),
+		        h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick: () => setEditing(false) }, "取消编辑")),
+		      error ? h("p", { className: "mp-error", role: "alert" }, error) : null)
+		    : h(React.Fragment, null,
+		      naming ? h("form", { className: "mp4-task-rename", onSubmit: e => { e.preventDefault(); if (name.trim() && name.trim() !== thread.title) run({ title: name.trim() }); else setNaming(false); } },
+		        h("input", { className: "mp4-input", value: name, maxLength: 80, autoFocus: true, "aria-label": "任务名", disabled: busy, onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === "Escape") setNaming(false); } }),
+		        h("button", { type: "submit", className: "mp4-sug mp4-sug-strong", disabled: busy || !name.trim() }, "保存"),
+		        h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick: () => setNaming(false) }, "取消"))
+		        : h("span", { className: "mp4-task-manage-acts" },
+		          h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: startEdit }, "编辑任务"),
+		          h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => { setName(thread.title); setNaming(true); } }, "改名"),
+		          thread.resolved && thread.state !== "done" ? h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => run({ resolved: false }) }, "重新打开")
+		            : thread.resolved ? null : h("button", { type: "button", className: "mp4-link-btn", disabled: busy, onClick: () => run({ resolved: true }) }, "归档")),
+		      error ? h("p", { className: "mp-error", role: "alert" }, error) : null));
 		}
-
 		/** What a state change means to the owner, by the state it moved to (the server's line names the mechanics). */
 		const STATE_EVENT = { working: "开始执行", in_progress: "开始执行", review_ready: "交付了，待验收", blocked: "停下来等你拍板", failed: "执行失败", done: "已验收" };
 		/** Task status by the state an event moved it to. */
@@ -2794,7 +3028,7 @@ window.__ModuleLoader__.load({
 					: x.kind === "message" ? `${human ? "你" : x.author?.name || "执行者"}：${said}` : STATE_EVENT[x.state] || x.text || "";
 				const last = rows[rows.length - 1];
 				if (x.kind === "event" && last && last.kind === "event" && last.text === text.trim()) continue;
-				rows.push({ id: String(x.id ?? x.seq ?? rows.length), at: x.at, kind: x.kind, human: human || (x.kind === "relay" && !x.fromThread), status: STATE_STATUS[x.state] || (x.tone === "closed" || /归档/.test(x.kind === "event" ? x.text || "" : "") ? "archived" : null), text: text.trim() });
+				rows.push({ id: String(x.id ?? x.seq ?? rows.length), at: x.at, kind: x.kind, human: human || (x.kind === "relay" && !x.fromThread), status: STATE_STATUS[x.state] || (x.tone === "closed" || /归档/.test(x.kind === "event" ? x.text || "" : "") ? "archived" : null), text: text.trim(), receipt: x.receipt || null });
 			}
 			return rows;
 		}
@@ -2814,6 +3048,7 @@ window.__ModuleLoader__.load({
 				h("ol", { className: "mp4-tline" }, shown.map(r => h("li", { key: r.id, className: r.kind === "event" ? "mp4-tline-event" : "mp4-tline-said" + (r.human ? " mp4-tline-you" : "") },
 					h("span", { className: "mp4-tline-mark", "aria-hidden": true }, r.status ? h(StatusIcon, { status: r.status, size: 12 }) : h("i", null)),
 					h("span", { className: "mp4-tline-text" }, r.kind === "event" ? r.text : h(Clamp, { text: P.extractMarkdownPlainText ? P.extractMarkdownPlainText(r.text) : r.text })),
+					r.receipt ? h(SteerReceipt, { receipt: r.receipt }) : null,
 					r.at ? h("time", { dateTime: new Date(r.at).toISOString() }, `${dayLabel(r.at)} ${clock(r.at)}`) : null))));
 		}
 
@@ -2848,6 +3083,10 @@ window.__ModuleLoader__.load({
 				action || null);
 		}
 
+		/** An outside runner's failed round, shown where the task is read: its sign-in hint or error, cleared by the next successful round. */
+		function turnFailureNotice(thread) {
+			return isOutside(thread) && thread.lastTurn?.failed ? `唤醒失败：${thread.lastTurn.error || "未知错误"}` : null;
+		}
 		/** The banner's two lines: the state in words, then when it was delivered and how many files, or what is happening now. */
 		function bannerOf(project, thread) {
 			const exp = thread.experience || {}, summary = exp.summary || {}, files = deliveredFiles(project, thread);
@@ -2857,7 +3096,7 @@ window.__ModuleLoader__.load({
 			if (thread.state === "review_ready") return ["已交付，待验收", files.length ? `${when} 交付了 ${files.length} 个文件` : `${when} 交付`];
 			// The head already says it waits on the owner; the detail says what about, not the same words again.
 			if (thread.state === "blocked") return ["待拍板", [exp.reason, summary.progress, summary.next].find(x => x && !/^等你(拍板|回答)/.test(x)) || ""];
-			if (thread.state === "failed") return ["执行失败", summary.next || ""];
+			if (thread.state === "failed" || (isOutside(thread) && thread.lastTurn?.failed)) return ["执行失败", summary.next || ""];
 			return [taskPill(thread)[0], (exp.execution?.active ? exp.execution.label : summary.next) || ""];
 		}
 
@@ -2880,7 +3119,7 @@ window.__ModuleLoader__.load({
 			if (typeof address !== "string" || !address.startsWith(DOC_PREFIX)) return null;
 			try {
 				const [projectId, fileId, revision, path] = address.slice(DOC_PREFIX.length).split("/").map(decodeURIComponent);
-				return projectId && fileId && path && Number(revision) > 0 ? { projectId, fileId, revision: Number(revision), path, name: path.split("/").at(-1) } : null;
+				return projectId && fileId && path && Number(revision) > 0 ? { projectId, fileId, revision: Number(revision), path, name: fileDisplayName({ path }) } : null;
 			} catch (_e) { return null; }
 		}
 		function openDocTab(projectId, file) {
@@ -2906,7 +3145,7 @@ window.__ModuleLoader__.load({
 		function DocTab({ useTabInfo }) {
 			const info = useTabInfo ? useTabInfo() : null, doc = docOf(info?.tab?.contentId);
 			const [text, setText] = useState(null), [error, setError] = useState(null);
-			const src = doc ? fileURL(doc.projectId, doc.fileId, doc.revision) : null;
+			const src = doc ? fileURL(doc.projectId, doc.fileId, doc.revision, true) : null;
 			useEffect(() => {
 				if (!doc || isImagePath(doc.path)) return;
 				let alive = true;
@@ -2916,7 +3155,7 @@ window.__ModuleLoader__.load({
 				return () => { alive = false; };
 			}, [src]);
 			if (!doc) return h("div", { className: "mp4-tabpane" }, h("p", { className: "mp4-muted" }, "这个标签页的文件信息丢了，回到任务的交付里再点一次。"));
-			const dir = doc.path.slice(0, doc.path.length - doc.name.length).replace(/\/$/, "");
+			const dir = fileDisplayDir(doc);
 			return h("div", { className: "mp4-doc" },
 				h("div", { className: "mp4-doc-bar" },
 					h("span", { className: "mp4-doc-meta mp4-ell" }, parts(dir, `第 ${doc.revision} 版`)),
@@ -2935,13 +3174,13 @@ window.__ModuleLoader__.load({
 			// A web page renders in a sandboxed frame (scripts may run, but it gets no access to this page or its cookies); an image shows as itself.
 			const isImage = isImagePath(file.path, file.mime), isHtml = isHtmlPath(file.path, file.mime);
 			const readable = isImage || ((file.mime.startsWith("text/") || file.mime === "application/json") && file.size <= 512 * 1024);
-			const name = file.path.split("/").at(-1), dir = file.path.slice(0, file.path.length - name.length).replace(/\/$/, "");
+			const name = fileDisplayName(file), dir = fileDisplayDir(file);
 			useEffect(() => { if (startOpen && readable) toggle(); }, []);
 			const toggle = async () => {
 				setOpen(v => !v);
 				if (text !== null || isImage) return;
 				try {
-					const response = await fetch(fileURL(project.id, file.id, file.revision), { credentials: "same-origin" });
+					const response = await fetch(fileURL(project.id, file.id, file.revision, true), { credentials: "same-origin" });
 					if (!response.ok) throw Error("文件暂不可读");
 					setText(await response.text());
 				} catch (e) { setError(e.message); }
@@ -2955,7 +3194,7 @@ window.__ModuleLoader__.load({
 					readable ? h("button", { type: "button", className: "mp4-dfile-dl", "aria-expanded": open, title: open ? "收起预览" : "在这里预览", "aria-label": `${open ? "收起" : "预览"} ${name}`, onClick: toggle },
 						h("span", { className: "mp-sec-chev" + (open ? " mp-sec-chev-on" : "") }, h(Icon, { name: "chevron", size: 12 }))) : null,
 					h("a", { className: "mp4-dfile-dl", href: fileURL(project.id, file.id), download: true, title: "下载", "aria-label": `下载 ${name}` }, h(Icon, { name: "download", size: 16 }))),
-				open ? h("div", { className: "mp4-dfile-preview" + (isHtml || isImage ? " mp4-dfile-preview-wide" : "") }, h("div", { className: "mp4-dfile-bar" }, h("button", { type: "button", className: "mp4-pill-btn", onClick: e => { if (!draftInto(e.currentTarget, `请修改 ${file.path}：`) && !draftIntoVisible(`请修改 ${file.path}：`)) setError("没找到这个任务的输入框，先打开任务对话"); } }, h(Icon, { name: "reply", size: 14 }), "请求修改")), error ? h("p", { className: "mp4-err" }, error) : h(DocContent, { path: file.path, mime: file.mime, text, src: fileURL(project.id, file.id, file.revision), name })) : null);
+				open ? h("div", { className: "mp4-dfile-preview" + (isHtml || isImage ? " mp4-dfile-preview-wide" : "") }, h("div", { className: "mp4-dfile-bar" }, h("button", { type: "button", className: "mp4-pill-btn", onClick: e => { if (!draftInto(e.currentTarget, `请修改 ${file.path}：`) && !draftIntoVisible(`请修改 ${file.path}：`)) setError("没找到这个任务的输入框，先打开任务对话"); } }, h(Icon, { name: "reply", size: 14 }), "请求修改")), error ? h("p", { className: "mp4-err" }, error) : h(DocContent, { path: file.path, mime: file.mime, text, src: fileURL(project.id, file.id, file.revision, true), name })) : null);
 		}
 
 		/** What was counted when a task last changed hands, in a few words. */
@@ -2987,10 +3226,10 @@ window.__ModuleLoader__.load({
 				catch (e) { setError(String(e?.message || e)); }
 				finally { setBusy(false); }
 			};
-			const current = thread.modelSelection || (thread.model && thread.model.model ? { provider: thread.model.provider, model: thread.model.model } : null);
+			const current = thread.modelSelection || (thread.model && thread.model.model ? { provider: thread.model.provider, model: thread.model.model, ...(thread.model.reasoningEffort ? { reasoningEffort: thread.model.reasoningEffort } : {}) } : null);
 			const groups = (catalog && catalog.groups) || [];
 			const find = sel => sel ? groups.find(g => g.id === sel.provider)?.models.find(m => m.id === sel.model) : null;
-			const modelLabel = sel => sel ? (find(sel)?.name || modelName(sel)) : "默认模型";
+			const modelLabel = sel => sel ? (find(sel)?.name || modelName(sel)) + (sel.reasoningEffort ? `（${sel.reasoningEffort}）` : "") : "默认模型";
 			const fallback = thread.sessionId ? "沿用会话原来的模型" : `默认模型${catalog && catalog.default ? `（${modelLabel(catalog.default)}）` : ""}`;
 			const pickedFor = id => (thread.runnerModels || {})[place ? `${id}@${place}` : id] || "";
 			const menuOf = id => place ? (pc && pc.executors[id] && pc.executors[id].models ? { default: null, choices: pc.executors[id].models.map(m => ({ id: m, name: m })) } : null) : menus[id];
@@ -2998,10 +3237,15 @@ window.__ModuleLoader__.load({
 			const used = name(bound || next) + ((bound || next) === "dsh" && current ? " " + modelLabel(current) : (bound || next) !== "dsh" && runnerModelName(bound || next) ? " " + runnerModelName(bound || next) : "") + (pc ? `，在「${pc.name}」上` : "");
 			if (closed) return h(Section, { label: "执行" }, h("p", { className: "mp4-muted" }, `由 ${used} 执行，任务已结束`), thread.handoff ? h("p", { className: "mp4-muted mp4-note" }, handoffNote(thread.handoff)) : null);
 			const key = sel => sel ? JSON.stringify({ provider: sel.provider, model: sel.model }) : "";
-			const models = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: key(current), disabled: busy || !catalog, "aria-label": "模型", onChange: e => call("setTaskModel", JSON.parse(e.target.value)) },
+			const pickTaskModel = raw => call("setTaskModel", modelDefaultSelection(groups, raw));
+			const models = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: key(current), disabled: busy || !catalog, "aria-label": "模型", onChange: e => pickTaskModel(e.target.value) },
 				current ? null : h("option", { value: "" }, catalog ? fallback : "正在读取模型…"),
 				current && !find(current) ? h("option", { value: key(current) }, modelLabel(current)) : null,
 				groups.map(g => h("optgroup", { key: g.id, label: g.name || g.id }, g.models.map(m => h("option", { key: m.id, value: key({ provider: g.id, model: m.id }) }, m.name || m.id)))));
+			const chosen = current ? find(current) : null, efforts = chosen?.reasoning?.efforts || [];
+			const effortPicker = models && current && efforts.length ? h("select", { className: "mp4-agent-select mp4-setline-select", value: current.reasoningEffort || "", disabled: busy, "aria-label": "推理强度", onChange: e => call("setTaskModel", { provider: current.provider, model: current.model, ...(e.target.value ? { reasoningEffort: e.target.value } : {}) }) },
+				h("option", { value: "" }, chosen.reasoning.defaultEffort ? `默认（${chosen.reasoning.defaultEffort}）` : "默认"),
+				efforts.map(eff => h("option", { key: eff.id, value: eff.id }, eff.name || eff.id))) : null;
 			const menu = next !== "dsh" ? menuOf(next) : null;
 			const outsideModels = !menu || !(menu.choices || []).length ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: pickedFor(next), disabled: busy, "aria-label": "模型", onChange: e => call("setTaskRunnerModel", { runner: next, model: e.target.value || "default" }) },
 				h("option", { value: "" }, menu.default ? `默认（${(menu.choices.find(c => c.id === menu.default) || {}).name || menu.default}）` : "默认模型"),
@@ -3023,6 +3267,7 @@ window.__ModuleLoader__.load({
 				row("harness", "执行方式", h("select", { className: "mp4-agent-select mp4-setline-select", value: next, disabled: busy, "aria-label": "用什么执行", onChange: e => call("setTaskRunner", { provider: e.target.value }) },
 					Object.keys(EXECUTOR_NAMES).filter(id => place ? here(id) || id === next || id === "codex" || id === "claude" : listedRunner(id, runtimes, next)).map(id => h("option", { key: id, value: id, disabled: !here(id) && next !== id }, EXECUTOR_NAMES[id] + (here(id) ? "" : place ? "（那台电脑没装）" : "（这台机器没装）"))))),
 				models ? row("model", "模型", models) : outsideModels ? row("model", "模型", outsideModels) : null,
+				effortPicker ? row("effort", "推理强度", effortPicker) : null,
 				h("div", { className: "mp4-setline" },
 					h("span", { className: "mp4-setline-k mp4-setline-plain mp4-muted mp4-ell" }, status),
 					held
@@ -3081,7 +3326,7 @@ window.__ModuleLoader__.load({
 		}
 
 		function ProjectSession({ project, projects, threadId, onCreate }) {
-			const tabs = usePanelTabs("project", ["ptasks"]);
+			const tabs = usePanelTabs("project", ["ptasks", "pboard"]);
 			const [panelOpen, setPanelOpen] = useState(panelFits), [wide, setWide] = useState(false), [peek, setPeek] = useState(threadId || null);
 			useEffect(() => { if (threadId) { setPeek(threadId); tabs.open("peek"); setPanelOpen(true); } }, [threadId]);
 			const reading = useReadingPosition(true, project.id, project.chat.length);
@@ -3092,10 +3337,11 @@ window.__ModuleLoader__.load({
 			};
 			const answer = (decisionId, chosen) => act("answerDecision", { projectId: project.id, decisionId, chosen });
 			const peekThread = peek ? project.threads.find(t => t.id === peek) : null;
-			const info = { ptasks: { label: "任务", icon: "tasks" }, pmem: { label: "项目资料", icon: "note" }, peek: { label: peekThread ? peekThread.title : "任务", icon: "tasks" },
+			const info = { ptasks: { label: "任务", icon: "tasks" }, pboard: { label: "看板", icon: "tasks" }, pmem: { label: "项目资料", icon: "note" }, peek: { label: peekThread ? peekThread.title : "任务", icon: "tasks" },
 				files: { label: "共享文件", icon: "folder" }, devices: { label: "设备", icon: "folder" }, settings: { label: "项目设置", icon: "note" }, automations: { label: "自动任务", icon: "clock" } };
 			const guides = [
 				{ id: "ptasks", icon: "tasks", label: "任务", desc: "这个项目的全部任务" },
+				{ id: "pboard", icon: "tasks", label: "看板", desc: "按状态看每件任务，直接移动和分配" },
 				{ id: "pmem", icon: "note", label: "项目资料", desc: "指令、仓库、做过的决定、没收尾的事" },
 				Array.isArray(project.files) ? { id: "files", icon: "folder", label: "共享文件", desc: "明确发布到项目的文件" } : null,
 				project.devices ? { id: "devices", icon: "folder", label: "设备", desc: "授权助理访问的设备目录" } : null,
@@ -3104,6 +3350,7 @@ window.__ModuleLoader__.load({
 			].filter(Boolean);
 			const active = tabs.active;
 			const panelBody = active === "ptasks" ? h(ProjectTasks, { project, onOpen: openThread, activeId: peek })
+				: active === "pboard" ? h(ProjectBoard, { project, onOpen: openThread })
 				: active === "pmem" ? h(ProjectMemory, { project })
 				: active === "peek" ? (peekThread ? h(React.Fragment, null, h(TaskSummary, { project, thread: peekThread }), showsOutside(project, peekThread) ? h(OutsideTask, { key: peekThread.id, project, thread: peekThread }) : h("p", { className: "mp4-muted mp4-note" }, peekThread.sessionId ? "" : "还没开始执行；开始后点它会进入这个任务的对话。")) : h("p", { className: "mp4-muted" }, "从任务列表里选一个任务。"))
 				: active === "files" ? h(SharedFiles, { key: project.id, project })
@@ -3238,8 +3485,14 @@ window.__ModuleLoader__.load({
 				fetch("api/mira-projects/agent?" + new URLSearchParams({ projectId: agent.projectId || "", member: agent.member }), { credentials: "same-origin", cache: "no-store" })
 					.then(async r => { const d = await r.json(); if (!r.ok) throw Error(d.error || "读不到这个助理"); setP(d); }).catch(e => setError(e.message));
 			}, [agent.projectId, agent.member]);
-			const options = (data.groups || []).flatMap(g => g.models.map(m => ({ value: JSON.stringify({ provider: g.id, model: m.id }), label: `${g.name || g.id} ${m.name || m.id}` })));
+			const options = (data.groups || []).flatMap(g => (g.models || []).map(m => ({ value: JSON.stringify({ provider: g.id, model: m.id }), label: `${g.name || g.id} ${m.name || m.id}`, model: m })));
 			const value = agent.configured ? JSON.stringify({ provider: agent.configured.provider, model: agent.configured.model }) : "";
+			const configuredModel = agent.configured ? ((data.groups || []).find(g => g.id === agent.configured.provider)?.models || []).find(m => m.id === agent.configured.model) || null : null;
+			const efforts = configuredModel?.reasoning?.efforts || [];
+			const pickModel = raw => {
+				if (!raw) { onChange(agent, "", ""); return; }
+				onChange(agent, raw, modelDefaultSelection(data.groups, raw)?.reasoningEffort || "");
+			};
 			const where = agent.projectId ? `「${agent.projectName}」的${agent.name}` : "你自己（个人助理）";
 			const role = p?.roleLabel || (agent.projectId ? AGENT_ROLE[agent.role] || "" : "");
 			// Laid out like Codex's settings: a heading per group, one bordered card, a row per fact, the name left and the value right.
@@ -3255,10 +3508,13 @@ window.__ModuleLoader__.load({
 					h("div", { className: "mp4-setlist" },
 						h("div", { key: "status", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "状态", p?.lastTurn?.at ? h("small", null, `上次运行 ${dayLabel(p.lastTurn.at)} ${clock(p.lastTurn.at)}`) : null), h("span", { className: "mp4-setline-v" }, p ? AGENT_STATUS[p.status] || p.status : "…")),
 						line("harness", "运行方式", p ? HARNESS_LABEL[p.harness] || p.harness : "…"),
-						h("div", { key: "model", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "模型", h(AskMira, { quiet: true, label: "让助理换", text: `把${where}换成更合适的模型。我想要：` })), h("select", { className: "mp4-agent-select mp4-setline-select", value, disabled: busy, "aria-label": `${where}用的模型`, onChange: e => onChange(agent, e.target.value) },
+						h("div", { key: "model", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "模型", h(AskMira, { quiet: true, label: "让助理换", text: `把${where}换成更合适的模型。我想要：` })), h("select", { className: "mp4-agent-select mp4-setline-select", value, disabled: busy, "aria-label": `${where}用的模型`, onChange: e => pickModel(e.target.value) },
 							h("option", { value: "" }, `跟随默认（${data.default ? label(data.default) : "DSH 默认"}）`),
 							value && !options.some(o => o.value === value) ? h("option", { value }, `${label(agent.configured)}（已不在列表里）`) : null,
-							options.map(o => h("option", { key: o.value, value: o.value }, o.label)))))),
+							options.map(o => h("option", { key: o.value, value: o.value }, o.label))),
+						efforts.length ? h("select", { className: "mp4-agent-select mp4-setline-select", value: agent.configured?.reasoningEffort || "", disabled: busy, "aria-label": `${where}推理强度`, onChange: e => onChange(agent, value, e.target.value) },
+							h("option", { value: "" }, configuredModel.reasoning.defaultEffort ? `默认（${configuredModel.reasoning.defaultEffort}）` : "默认"),
+							efforts.map(eff => h("option", { key: eff.id, value: eff.id }, eff.name || eff.id))) : null))),
 				h("div", { className: "mp4-setgroup" }, h("h4", null, "什么时候醒"),
 					h("div", { className: "mp4-setlist" }, p ? p.wakes.map((w, i) => h("div", { key: i, className: "mp4-setline" }, typeof w === "string" ? h("span", { className: "mp4-setline-k mp4-setline-plain" }, w) : h("span", { className: "mp4-setline-k" }, w.name, h("small", null, w.detail)))) : line("loading", "正在读取…", ""))),
 				h("div", { className: "mp4-setgroup" }, h("h4", null, p?.example ? `每轮读到的说明，以「${p.example.title}」为例` : "每轮读到的说明"),
@@ -3276,9 +3532,11 @@ window.__ModuleLoader__.load({
 			useEffect(() => { load(); }, [revision]);
 			if (!data) return (error ? h("p", { className: "mp4-err" }, error) : h(Loading, null));
 			const agents = data.agents || [];
-			const label = sel => { if (!sel) return "—"; const m = (data.groups || []).find(g => g.id === sel.provider)?.models.find(x => x.id === sel.model); return m ? (m.name || m.id) : `${sel.provider}/${sel.model}`; };
-			const change = async (a, value) => {
+			const label = sel => { if (!sel) return "—"; const m = (data.groups || []).find(g => g.id === sel.provider)?.models.find(x => x.id === sel.model); return (m ? (m.name || m.id) : `${sel.provider}/${sel.model}`) + (sel.reasoningEffort ? `（${sel.reasoningEffort}）` : ""); };
+			const effortOf = sel => { if (!sel) return null; if (sel.reasoningEffort) return sel.reasoningEffort; return (data.groups || []).find(g => g.id === sel.provider)?.models.find(x => x.id === sel.model)?.reasoning?.defaultEffort || null; };
+			const change = async (a, value, effort) => {
 				const key = (a.projectId || "") + ":" + a.member, pick = value ? JSON.parse(value) : { model: "default" };
+				if (value && effort) pick.reasoningEffort = effort;
 				setBusy(key); setError(null);
 				try { await act("setModel", { projectId: a.projectId, member: a.member, ...pick }); await load(); setOpen(o => o && (agents.find(x => x.projectId === o.projectId && x.member === o.member) || o)); }
 				catch (e) { setError(e.message); }
@@ -3297,11 +3555,11 @@ window.__ModuleLoader__.load({
 				agents.length === 0 ? h("p", { className: "mp4-muted" }, "还没有助理。") : null,
 				groups.filter(g => g.items.length).map(g => h("div", { key: g.id || "mira", className: "mp4-setgroup" }, h("h4", null, g.id ? g.name : "个人"),
 					h("div", { className: "mp4-setlist" }, h(ModelStrategy, { projectId: g.id, name: g.id ? g.name : "个人助理", text: (data.strategies || {})[g.id] || "", onSaved: load }), g.items.map(a => {
-						const ran = a.running?.source === "session" ? a.running : null, model = label(ran || a.configured);
+						const ran = a.running?.source === "session" ? a.running : null, model = label(ran ? { ...ran, reasoningEffort: effortOf(ran) || undefined } : a.configured);
 						return h("button", { key: (a.projectId || "") + ":" + a.member, type: "button", className: "mp4-setrow", "data-agent": (a.projectId || "") + ":" + a.member, onClick: () => setOpen(a) },
 							h("span", { className: "mp4-setrow-text" }, h("span", { className: "mp4-setrow-title" }, nameOf(a)),
 								(() => { const sub = parts(a.projectId ? (isProjectExecutor({ id: a.member }) ? "执行者" : AGENT_ROLE[a.role] && AGENT_ROLE[a.role] !== nameOf(a) ? AGENT_ROLE[a.role] : "") : "",
-									a.configured && ran && (a.configured.provider !== ran.provider || a.configured.model !== ran.model) ? `下一步起换成 ${label(a.configured)}` : null); return sub.length ? h("span", { className: "mp4-setrow-desc" }, sub) : null; })()),
+									a.configured && ran && (a.configured.provider !== ran.provider || a.configured.model !== ran.model || effortOf(a.configured) !== effortOf(ran)) ? `下一步起换成 ${label({ ...a.configured, reasoningEffort: effortOf(a.configured) || undefined })}` : null); return sub.length ? h("span", { className: "mp4-setrow-desc" }, sub) : null; })()),
 							h("span", { className: "mp4-setline-v" }, model === "—" ? `跟随默认（${data.default ? label(data.default) : "DSH 默认"}）` : model),
 							h(Icon, { name: "chevron", size: 14 }));
 					})))));
@@ -3804,7 +4062,10 @@ window.__ModuleLoader__.load({
 			try {
 				if (shell.workspace) {
 					const { sessionId } = await act("openMiraChat", {});
-					shell.workspace.openSession(sessionId);
+					// While the chat opens the owner may have picked another panel (Projects, say); never steal that choice.
+					const panel = shell.layout?.panelInfo?.getSnapshot?.()?.activePanelId;
+					if ((panel && panel !== HOME_ID) || readRoute() || isIndexRoute()) return sessionId;
+					await openNativeSession(shell.workspace, shell.sessions, sessionId);
 					if (!(options && options.keep)) revealTabs(sessionId, [MIRA_TABS[0].kind]);
 					miraFellBackAt = 0;
 					// A stale fallback address would bring the page back on reload: drop it (a source link keeps it).
@@ -4302,9 +4563,12 @@ window.__ModuleLoader__.load({
 			const sub = Boolean(owner) && root !== sessionId;
 			useEffect(() => { if (sub && onScreen === sessionId) keepTaskPanel(sessionId); }, [sub, onScreen, sessionId]);
 			if (!owner) return null;
+			const assignee = project && project.members && thread ? project.members.find(m => m.id === thread.assignee) || null : null;
 			return h("span", { className: "mp4-crumb" },
 				h("button", { type: "button", className: "mp4-crumb-up", title: sub ? `回到项目「${owner.p.name}」` : `回到项目「${owner.p.name}」（${UP_KEYS}）`, "aria-keyshortcuts": sub ? undefined : (UP_KEYS === "⌘↑" ? "Meta+ArrowUp" : "Control+ArrowUp"), onClick: () => openProject(owner.p.id) },
 					h(UpIcon), h("span", { className: "mp4-crumb-name" }, owner.p.name)),
+				// The avatar speaks for the assignee's measured member.model, not the task's next-run override below.
+				!sub && thread && assignee ? h(Avatar, { author: assignee, project, size: "xs" }) : null,
 				!sub && thread && executorOf(project, thread).name ? h("span", { className: "mp4-crumb-who", title: "执行这个任务的模型" }, executorOf(project, thread).name) : null);
 		}
 
@@ -4315,6 +4579,8 @@ window.__ModuleLoader__.load({
 			return h("div", { className: "mp4-tabpane" },
 				h("h3", { className: "mp4-tab-title" }, thread.title),
 				h(TaskSummary, { project, thread, inTask: owner.t.sessionId === sessionId }),
+				// The right-dock task page is what the current workspace shows; keep the GitLab controls reachable there too.
+				h(TaskDetails, { project, thread }),
 				owner.t.sessionId !== sessionId ? h("button", { type: "button", className: "mp4-link-btn", onClick: () => openTask(project.id, thread) }, "回到这个任务的对话 ›") : null,
 				h("button", { type: "button", className: "mp4-link-btn", onClick: () => openProject(project.id) }, `回到「${project.name}」的对话 ›`));
 		}
@@ -4354,13 +4620,25 @@ window.__ModuleLoader__.load({
 			return h("div", { ref: box, style: { display: "contents" } }, h(ProjectTasks, { project, onOpen: open, activeId: cameFrom, sessionId }));
 		}
 		const ProjectTasksTab = projectTab((project, sessionId) => h(TaskList, { key: project.id, project, sessionId }));
+		/** 看板 of the project on screen; a task that already has a Session opens it, the rest show their summary here. */
+		function BoardPane({ project }) {
+			const [peek, setPeek] = useState(null);
+			const thread = peek ? project.threads.find(t => t.id === peek) : null;
+			const open = id => { const t = project.threads.find(x => x.id === id); if (t?.sessionId && !isOutside(t) && shell.workspace) openTask(project.id, t); else setPeek(id); };
+			if (thread) return h(React.Fragment, null,
+				h(TaskSummary, { project, thread }),
+				showsOutside(project, thread) ? h(OutsideTask, { key: thread.id, project, thread }) : h("p", { className: "mp4-muted" }, "还没开始执行"),
+				h("button", { type: "button", className: "mp4-link-btn", onClick: () => setPeek(null) }, "‹ 看板"));
+			return h(ProjectBoard, { project, onOpen: open });
+		}
+		const ProjectBoardTab = projectTab(project => h(BoardPane, { key: project.id, project }));
 		const ProjectMemoryTab = projectTab(project => h(ProjectMemory, { project }));
 		const ProjectFilesTab = projectTab(project => h(SharedFiles, { key: project.id, project }));
 		const ProjectSettingsTab = projectTab((project, sessionId) => h(React.Fragment, null,
 			h(ProjectSettings, { key: project.id, project, onClose: () => revealTabs(sessionId, [PROJECT_TASKS_KIND]) }),
 			h("button", { type: "button", className: "mp4-link-btn", onClick: () => revealTabs(sessionId, ["mira-projects-project-memory"]) }, "项目记忆 ›")));
 		const ProjectAutomationsTab = projectTab((project, sessionId) => h(AutomationPanel, { key: project.id, project, onClose: () => revealTabs(sessionId, [PROJECT_TASKS_KIND]) }));
-		const PROJECT_TAB_BODIES = { "mira-projects.project-tasks": ProjectTasksTab, "mira-projects.project-memory": ProjectMemoryTab, "mira-projects.project-files": ProjectFilesTab, "mira-projects.project-settings": ProjectSettingsTab, "mira-projects.project-automations": ProjectAutomationsTab };
+		const PROJECT_TAB_BODIES = { "mira-projects.project-tasks": ProjectTasksTab, "mira-projects.project-board": ProjectBoardTab, "mira-projects.project-memory": ProjectMemoryTab, "mira-projects.project-files": ProjectFilesTab, "mira-projects.project-settings": ProjectSettingsTab, "mira-projects.project-automations": ProjectAutomationsTab };
 
 		function ChangesTab({ sessionId }) {
 			const { owner, project, thread } = useTaskOf(useRootSession(sessionId));
@@ -4415,11 +4693,11 @@ window.__ModuleLoader__.load({
 		}
 
 		function AgentsTab({ sessionId }) {
-			const { owner, thread } = useTaskOf(useRootSession(sessionId));
+			const { owner, project, thread } = useTaskOf(useRootSession(sessionId));
 			if (!thread) return h("div", { className: "mp4-tabpane" }, h("p", { className: "mp4-muted" }, owner ? "正在读取…" : "这个会话不是项目里的任务。"));
 			const exec = thread.experience?.execution || {};
 			const children = thread.children || [];
-			const tone = c => c.running ? "run" : c.status === "idle" || c.status === "not_loaded" ? "done" : "idle";
+			const memberName = agentChildOwner(project?.members?.find(m => m.id === thread.assignee), thread);
 			// The same list in the task and in each of its sub-agents: the row on screen is marked, the others switch to it
 			// and keep this list in front.
 			const main = owner.t.sessionId;
@@ -4428,9 +4706,9 @@ window.__ModuleLoader__.load({
 			return h("div", { className: "mp4-tabpane" },
 				sessionId === main ? h("div", { className: "mp4-row mp4-row-static mp4-row-on", "aria-current": "true" }, mainRow) : h("button", { type: "button", className: "mp4-row", onClick: () => go(main) }, mainRow),
 				children.length === 0 ? h("p", { className: "mp4-muted" }, "这个任务没有另外派出去并行做的事。") : null,
-				children.map(c => h("button", { key: c.id, type: "button", className: "mp4-row mp4-row-child" + (c.id === sessionId ? " mp4-row-on" : ""), "aria-current": c.id === sessionId ? "true" : undefined, style: { paddingLeft: 10 + 16 * Math.max(1, c.depth || 1) }, onClick: () => go(c.id) },
-					h(Dot, { tone: tone(c) }),
-					h("span", { className: "mp4-row-body" }, h("span", { className: "mp4-row-top" }, h("b", { className: "mp4-ell" }, c.label || "子智能体"), h("span", { className: "mp4-muted" }, c.running ? "运行中" : "已结束")), h("span", { className: "mp4-muted" }, c.mode || "")))));
+				children.map(c => { const state = agentChildState(c); return h("button", { key: c.id, type: "button", className: "mp4-row mp4-row-child" + (c.id === sessionId ? " mp4-row-on" : ""), "aria-current": c.id === sessionId ? "true" : undefined, style: { paddingLeft: 10 + 16 * Math.max(1, c.depth || 1) }, onClick: () => go(c.id), "data-child-state": state.key, "data-child-id": c.id },
+					h(Dot, { tone: state.tone }),
+					h("span", { className: "mp4-row-body" }, h("span", { className: "mp4-row-top" }, h("b", { className: "mp4-ell" }, c.label || "子智能体"), h("span", { className: "mp4-muted" }, state.label)), h("span", { className: "mp4-muted" }, [memberName ? `成员 ${memberName}` : "", c.mode || ""].filter(Boolean).join(" · ")))); }));
 		}
 
 		// ---------------------------------------------------------------- the plugin's tools inside a native conversation
@@ -4438,6 +4716,26 @@ window.__ModuleLoader__.load({
 		function toolArgs(block) {
 			const raw = "kind" in block ? block.call?.argsRaw : block.phase === "start" ? block.argsRaw : "";
 			try { return JSON.parse(raw || "{}") || {}; } catch (_) { return {}; }
+		}
+		/** The text DSH 0.3 puts in a finished tool block: block.content blocks. */
+		function toolResultText(block) {
+			if (!block || !("kind" in block)) return "";
+			return (block.content || []).filter(c => c && c.type === "text").map(c => c.text).join("\n");
+		}
+		function decodeXml(s) { return String(s || "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&#39;/g, "'").replace(/&amp;/g, "&"); }
+		/** list_threads returns one <card> per thread; the card in the conversation reads the same titles and summaries. */
+		function threadCardsFromResult(text) {
+			const out = [];
+			for (const m of String(text || "").matchAll(/<card\b([^>]*)>([\s\S]*?)<\/card>/g)) {
+				const attr = (name) => { const a = new RegExp("\\b" + name + "=\"([^\"]*)\"").exec(m[1]); return a ? decodeXml(a[1]) : ""; };
+				const title = attr("title");
+				if (!title) continue;
+				const body = m[2];
+				const decisions = (/<decisions>([\s\S]*?)<\/decisions>/.exec(body) || [])[1] || "";
+				const summary = body.replace(/<(decisions|workspace|merge_request)\b[\s\S]*$/, "");
+				out.push({ id: attr("thread"), title, state: attr("state"), assignee: attr("assignee"), priority: attr("priority"), checklist: attr("checklist"), summary: decodeXml(summary.trim()), decisions: decodeXml(decisions) });
+			}
+			return out;
 		}
 		function ToolLine({ icon, children }) {
 			return h("div", { className: "mp4-toolline" }, h(Icon, { name: icon || "check", size: 13 }), h("span", { className: "mp4-ell" }, children));
@@ -4809,7 +5107,19 @@ window.__ModuleLoader__.load({
 		function OpenThreadView({ block }) { const a = toolArgs(block); return h(ToolLine, { icon: "tasks" }, a.title ? `开了任务「${a.title}」` : "正在开任务…"); }
 		function AddMemberView({ block }) { const a = toolArgs(block); return h(ToolLine, { icon: "agents" }, a.name ? `写了一份做事说明${a.persona ? `：${a.persona}` : ""}` : "正在写做事说明…"); }
 		function MessageThreadView({ block }) { const a = toolArgs(block); return h(ToolLine, { icon: "reply" }, "转达给任务：", a.text || ""); }
-		function ListThreadsView() { return h(ToolLine, { icon: "tasks" }, "看了任务列表"); }
+		function ListThreadsView({ block }) {
+			const [open, setOpen] = useState(false);
+			const done = Boolean(block && "kind" in block);
+			const cards = threadCardsFromResult(toolResultText(block));
+			if (!cards.length) return h("div", { "data-tool": "list_threads", "data-state": done ? "ok" : "running" }, h(ToolLine, { icon: "tasks" }, done ? "看了任务列表" : "正在看任务列表…"));
+			return h("div", { className: "mp4-inbox", "data-tool": "list_threads", "data-state": "ok" },
+				h("button", { type: "button", className: "mp4-toolline mp4-inbox-head", "aria-expanded": open, onClick: () => setOpen(v => !v) },
+					h(Icon, { name: "tasks", size: 13 }), h("span", { className: "mp4-ell" }, "看了任务列表"), h("span", { className: "mp4-inbox-chev" }, h(Icon, { name: "chevron", size: 12 }))),
+				open ? h("ol", { className: "mp4-inbox-list" }, cards.map((c, i) => h("li", { key: c.id || String(i) },
+					h("span", { className: "mp4-inbox-who" }, c.title + (c.assignee ? " · " + c.assignee : "") + (c.state ? " · " + ((STATE[c.state] && STATE[c.state].label) || c.state) : "") + (c.checklist ? " · 清单 " + c.checklist : "")),
+					c.summary ? " " + c.summary : "",
+					c.decisions ? "（" + c.decisions + "）" : ""))) : null);
+		}
 		function ReadThreadView() { return h(ToolLine, { icon: "tasks" }, "看了一个任务的记录"); }
 		function NoReplyView() { return h(ToolLine, { icon: "check" }, "这一轮不用回复"); }
 		function MessageCoordinatorView({ block }) { const args = toolArgs(block); return h(ToolLine, { icon: "reply" }, "告诉项目助理：", args.text || ""); }
@@ -5273,14 +5583,13 @@ window.__ModuleLoader__.load({
 --s-stone:rgb(173,178,184);--s-stone-soft:var(--fill-muted);
 --s-yellow:var(--dsw-alias-state-business-primary,#4176e6);--s-yellow-soft:var(--s-pink-soft);
 --lavender:var(--fill-muted)}
-@media (prefers-color-scheme:dark){html:not([data-theme="light"]) :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog){--fg:var(--dsw-alias-label-primary,rgb(249,250,251));--fg-muted:var(--dsw-alias-label-secondary,rgb(207,211,214));--fg-hint:var(--dsw-alias-label-tertiary,rgb(173,178,184));--fg-disabled:var(--dsw-alias-label-caption,rgb(129,133,140));
+body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog){--fg:var(--dsw-alias-label-primary,rgb(249,250,251));--fg-muted:var(--dsw-alias-label-secondary,rgb(207,211,214));--fg-hint:var(--dsw-alias-label-tertiary,rgb(173,178,184));--fg-disabled:var(--dsw-alias-label-caption,rgb(129,133,140));
 --canvas:var(--dsw-alias-bg-base,rgb(21,21,23));--card:var(--dsw-alias-bg-layer-1,rgb(35,35,36));--popover:var(--dsw-alias-bg-layer-3,rgb(53,54,56));--sidebar:rgb(27,27,28);
 --fill-muted:var(--dsw-alias-markdown-tag,rgb(44,44,46));--fill-subtle:rgba(255,255,255,.03);--fill-medium:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));--fill-active:var(--dsw-alias-interactive-bg-active,rgba(255,255,255,.14));
 --hair:var(--dsw-alias-border-l2,rgba(255,255,255,.12));--seam:var(--dsw-alias-border-l3,rgba(255,255,255,.16));--strong:var(--dsw-alias-border-l4,rgba(255,255,255,.2));
 --accent:var(--dsw-alias-state-business-primary,rgb(103,158,254));--accent-soft:var(--dsw-alias-state-business-tertiary,rgb(52,65,91));
 --danger-strong:var(--dsw-alias-state-error-primary,rgb(242,90,90));--float:0 0 0 1px var(--hair),0 16px 40px -12px rgba(0,0,0,.8);
---s-pink-soft:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));--s-lav-soft:var(--dsw-alias-state-success-tertiary,rgb(35,60,44));--s-orange-soft:rgba(242,90,90,.15)}}
-html[data-theme="dark"] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog),html.dark :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp-handoff-dialog){--fg:var(--dsw-alias-label-primary,rgb(249,250,251));--fg-muted:var(--dsw-alias-label-secondary,rgb(207,211,214));--fg-hint:var(--dsw-alias-label-tertiary,rgb(173,178,184));--fg-disabled:var(--dsw-alias-label-caption,rgb(129,133,140));
+--s-pink-soft:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06));--s-lav-soft:var(--dsw-alias-state-success-tertiary,rgb(35,60,44));--s-orange-soft:rgba(242,90,90,.15)}
 --canvas:var(--dsw-alias-bg-base,rgb(21,21,23));--card:var(--dsw-alias-bg-layer-1,rgb(35,35,36));--popover:var(--dsw-alias-bg-layer-3,rgb(53,54,56));--sidebar:rgb(27,27,28);
 --fill-muted:var(--dsw-alias-markdown-tag,rgb(44,44,46));--fill-subtle:rgba(255,255,255,.03);--fill-medium:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));--fill-active:var(--dsw-alias-interactive-bg-active,rgba(255,255,255,.14));
 --hair:var(--dsw-alias-border-l2,rgba(255,255,255,.12));--seam:var(--dsw-alias-border-l3,rgba(255,255,255,.16));--strong:var(--dsw-alias-border-l4,rgba(255,255,255,.2));
@@ -5664,8 +5973,7 @@ html[data-theme="dark"] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.mp
 .mp-offline{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);font-size:14px;padding:8px 12px;border-radius:8px;background:oklch(0.2634 0.0093 294.92);color:oklch(0.9647 0.0027 286.35);line-height:24px}
 /* ---------------------------------------------------------------- v4: DSH-session frame */
 :root{--rx-gray-1:#fcfcfc;--rx-gray-2:#f9f9f9;--rx-gray-3:#f0f0f0;--rx-gray-4:#e8e8e8;--rx-gray-5:#e0e0e0;--rx-gray-6:#d9d9d9;--rx-gray-7:#cecece;--rx-gray-8:#bbbbbb;--rx-gray-9:#8d8d8d;--rx-gray-10:#838383;--rx-gray-11:#646464;--rx-gray-12:#202020;--rx-blue-3:#e6f4fe;--rx-blue-6:#acd8fc;--rx-blue-9:#0090ff;--rx-blue-11:#0d74ce;--rx-green-3:#e6f6eb;--rx-green-6:#adddc0;--rx-green-9:#30a46c;--rx-green-11:#218358;--rx-red-3:#feebec;--rx-red-6:#fdbdbe;--rx-red-9:#e5484d;--rx-red-11:#ce2c31;--rx-teal-3:#e0f8f3;--rx-teal-6:#a1ded2;--rx-teal-9:#12a594;--rx-teal-11:#008573;--rx-purple-3:#f7edfe;--rx-purple-6:#e0c4f4;--rx-purple-9:#8e4ec6;--rx-purple-11:#8145b5;--rx-pink-3:#fee9f5;--rx-pink-6:#efbfdd;--rx-pink-9:#d6409f;--rx-pink-11:#c2298a;--rx-violet-3:#f4f0fe;--rx-violet-6:#d4cafe;--rx-violet-9:#6e56cf;--rx-violet-11:#6550b9}
-@media (prefers-color-scheme:dark){html:not([data-theme="light"]){--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-gray-3:#222222;--rx-gray-4:#2a2a2a;--rx-gray-5:#313131;--rx-gray-6:#3a3a3a;--rx-gray-7:#484848;--rx-gray-8:#606060;--rx-gray-9:#6e6e6e;--rx-gray-10:#7b7b7b;--rx-gray-11:#b4b4b4;--rx-gray-12:#eeeeee;--rx-blue-3:#0d2847;--rx-blue-6:#104d87;--rx-blue-9:#0090ff;--rx-blue-11:#70b8ff;--rx-green-3:#132d21;--rx-green-6:#20573e;--rx-green-9:#30a46c;--rx-green-11:#3dd68c;--rx-red-3:#3b1219;--rx-red-6:#72232d;--rx-red-9:#e5484d;--rx-red-11:#ff9592;--rx-teal-3:#0d2d2a;--rx-teal-6:#145750;--rx-teal-9:#12a594;--rx-teal-11:#0bd8b6;--rx-purple-3:#301c3b;--rx-purple-6:#54346b;--rx-purple-9:#8e4ec6;--rx-purple-11:#d19dff;--rx-pink-3:#37172f;--rx-pink-6:#692955;--rx-pink-9:#d6409f;--rx-pink-11:#ff8dcc;--rx-violet-3:#291f43;--rx-violet-6:#473876;--rx-violet-9:#6e56cf;--rx-violet-11:#baa7ff}}
-html[data-theme="dark"],html.dark{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-gray-3:#222222;--rx-gray-4:#2a2a2a;--rx-gray-5:#313131;--rx-gray-6:#3a3a3a;--rx-gray-7:#484848;--rx-gray-8:#606060;--rx-gray-9:#6e6e6e;--rx-gray-10:#7b7b7b;--rx-gray-11:#b4b4b4;--rx-gray-12:#eeeeee;--rx-blue-3:#0d2847;--rx-blue-6:#104d87;--rx-blue-9:#0090ff;--rx-blue-11:#70b8ff;--rx-green-3:#132d21;--rx-green-6:#20573e;--rx-green-9:#30a46c;--rx-green-11:#3dd68c;--rx-red-3:#3b1219;--rx-red-6:#72232d;--rx-red-9:#e5484d;--rx-red-11:#ff9592;--rx-teal-3:#0d2d2a;--rx-teal-6:#145750;--rx-teal-9:#12a594;--rx-teal-11:#0bd8b6;--rx-purple-3:#301c3b;--rx-purple-6:#54346b;--rx-purple-9:#8e4ec6;--rx-purple-11:#d19dff;--rx-pink-3:#37172f;--rx-pink-6:#692955;--rx-pink-9:#d6409f;--rx-pink-11:#ff8dcc;--rx-violet-3:#291f43;--rx-violet-6:#473876;--rx-violet-9:#6e56cf;--rx-violet-11:#baa7ff}
+body[data-ds-dark-theme]{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-gray-3:#222222;--rx-gray-4:#2a2a2a;--rx-gray-5:#313131;--rx-gray-6:#3a3a3a;--rx-gray-7:#484848;--rx-gray-8:#606060;--rx-gray-9:#6e6e6e;--rx-gray-10:#7b7b7b;--rx-gray-11:#b4b4b4;--rx-gray-12:#eeeeee;--rx-blue-3:#0d2847;--rx-blue-6:#104d87;--rx-blue-9:#0090ff;--rx-blue-11:#70b8ff;--rx-green-3:#132d21;--rx-green-6:#20573e;--rx-green-9:#30a46c;--rx-green-11:#3dd68c;--rx-red-3:#3b1219;--rx-red-6:#72232d;--rx-red-9:#e5484d;--rx-red-11:#ff9592;--rx-teal-3:#0d2d2a;--rx-teal-6:#145750;--rx-teal-9:#12a594;--rx-teal-11:#0bd8b6;--rx-purple-3:#301c3b;--rx-purple-6:#54346b;--rx-purple-9:#8e4ec6;--rx-purple-11:#d19dff;--rx-pink-3:#37172f;--rx-pink-6:#692955;--rx-pink-9:#d6409f;--rx-pink-11:#ff8dcc;--rx-violet-3:#291f43;--rx-violet-6:#473876;--rx-violet-9:#6e56cf;--rx-violet-11:#baa7ff}
 .mp4-frame,.mp4-index,.mp4-tabpane,.mp4-ask,.mp4-toolline,.mp4-inbox,.mp4-trig,.mp4-posted,.mp4-ball-wrap,.mp4-sugs,.mp4-dock-asks,.mp4-dock-notes,.mp4-filepane,.mp4-crumb,.mp4-studio-veil{--mp4-fg:var(--rx-gray-12);--mp4-fg2:var(--rx-gray-11);--mp4-fg3:var(--rx-gray-11);--mp4-hair:var(--mp4-t-line);--mp4-hair2:var(--mp4-t-border);--mp4-bg:var(--dsw-alias-bg-base,#FFFFFF);--mp4-fill:var(--dsw-alias-bg-secondary,var(--rx-gray-2));--mp4-hover:var(--mp4-t-hover);--mp4-on:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,.1));font-family:var(--dsw-font-family,-apple-system,"PingFang SC",sans-serif);color:var(--mp4-fg)}
 .mp4-frame{display:flex;flex-direction:row;width:100%;height:100%;min-height:0;background:var(--mp4-bg)}
 .mp4-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;min-height:0}
@@ -6197,7 +6505,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 .mp4-trow-out .mp4-thumb{height:80px;border:0;border-radius:0;background:transparent}.mp4-trow-out .mp4-thumb-none{background:var(--mp4-hover)}
 .mp4-trow-out .mp4-thumb-none{align-items:flex-start;justify-content:space-between;padding:8px}.mp4-thumb-none>.mp4-ell{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp4-trow-out-more>.mp4-thumb{opacity:.35}.mp4-trow-out-more>.mp4-thumb>*{visibility:hidden}.mp4-trow-out-plus{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:16px;line-height:24px;font-weight:500;color:var(--mp4-fg)}
-.mp4-task-manage{display:flex;flex-direction:column;gap:4px;padding:8px 0}.mp4-task-manage-acts{display:flex;gap:16px}.mp4-task-rename{display:flex;gap:8px;align-items:center}.mp4-task-rename .mp4-input{flex:1;min-width:0}
+.mp4-task-manage{display:flex;flex-direction:column;gap:4px;padding:8px 0}.mp4-task-manage-acts{display:flex;gap:16px}.mp4-task-rename{display:flex;gap:8px;align-items:center}.mp4-task-rename .mp4-input{flex:1;min-width:0}.mp4-task-create{display:flex;flex-direction:column;gap:8px;align-items:flex-start}.mp4-task-form,.mp4-task-edit{display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:var(--dsw-radius-md,12px);border:1px solid var(--mp4-hair2,var(--dsw-alias-border-l2,var(--rx-gray-6)));background:var(--dsw-alias-bg-layer-1,var(--mp4-bg,var(--rx-gray-1)))}.mp4-task-field{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;font-size:14px;line-height:24px;color:var(--mp4-fg2,var(--dsw-alias-label-secondary,var(--rx-gray-11)))}.mp4-task-field>.mp4-input,.mp4-task-field textarea{width:100%;box-sizing:border-box;min-width:0}.mp4-task-row{display:flex;gap:8px;min-width:0}.mp4-task-form-acts{display:flex;gap:8px;align-items:center}.mp4-board{display:flex;flex-direction:column;gap:12px;--mp4-fg:var(--dsw-alias-label-primary,var(--rx-gray-12));--mp4-fg2:var(--dsw-alias-label-secondary,var(--rx-gray-11));--mp4-fg3:var(--dsw-alias-label-tertiary,var(--rx-gray-10));--mp4-hover:var(--dsw-alias-interactive-bg-hover,var(--mp4-t-hover,var(--rx-gray-3)));--mp4-hair2:var(--dsw-alias-border-l2,var(--mp4-t-border,var(--rx-gray-6)))}.mp4-board-empty{margin:0;padding:0 4px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-board-cols{display:flex;flex-direction:column;gap:12px}.mp4-bcol{display:flex;flex-direction:column;gap:8px;padding:8px;border-radius:var(--dsw-radius-md,12px);border:1px solid var(--mp4-hair2);background:var(--dsw-alias-bg-layer-1,var(--mp4-bg,transparent))}.mp4-bcol h3{margin:0;padding:4px 8px;font-size:14px;line-height:24px;font-weight:600;color:var(--mp4-fg)}.mp4-bcol-empty{margin:0;padding:4px 8px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-bcard{display:flex;flex-direction:column;gap:4px;padding:8px 12px;border-radius:var(--dsw-radius-sm,8px);border:1px solid var(--mp4-hair2);background:var(--mp4-bg,transparent)}.mp4-bcard-title{all:unset;box-sizing:border-box;cursor:pointer;font-size:14px;line-height:24px;font-weight:500;color:var(--mp4-fg);border-radius:4px}.mp4-bcard-title:hover{text-decoration:underline;text-underline-offset:4px}.mp4-bcard-title:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:2px}.mp4-bcard-desc{margin:0;font-size:14px;line-height:24px;color:var(--mp4-fg2);white-space:pre-wrap;word-break:break-word}.mp4-bcard-meta{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-bcard-prio{padding:0 8px;border-radius:4px;font-weight:500;color:var(--dsw-alias-label-primary,var(--mp4-fg));background:var(--mp4-hover)}.mp4-bcard-assignee{color:var(--mp4-fg2)}.mp4-bcard-acts{display:flex;flex-direction:column;gap:4px;margin-top:4px}.mp4-bcard-act{display:flex;align-items:center;gap:8px;min-width:0;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-bcard-act>span{flex:none;min-width:42px}.mp4-bcard-act>.mp4-input{flex:1;min-width:0}.mp4-row-prio,.mp4-row-assignee{flex:none;padding:0 8px;border-radius:4px;font-size:14px;line-height:24px;color:var(--mp4-fg2);background:var(--mp4-hover);white-space:nowrap}.mp4-row-assignee{max-width:120px;overflow:hidden;text-overflow:ellipsis}
 .mp-lead{all:unset;box-sizing:border-box;display:flex;align-items:flex-end;gap:4px;max-width:100%;margin:0 0 4px -4px;font-size:14px;line-height:24px;color:var(--dsw-alias-label-tertiary,var(--rx-gray-10))}.mp-lead-line{flex:none;margin-bottom:4px;color:var(--dsw-alias-border-l3,var(--rx-gray-7))}.mp-lead-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-secondary,var(--rx-gray-11))}button.mp-lead:hover .mp-lead-title{text-decoration:underline;text-underline-offset:4px}button.mp-lead:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:2px;border-radius:var(--dsw-radius-xs,4px)}.mp-lead-off{color:var(--dsw-alias-label-caption,var(--rx-gray-8))}
 .mp4-empty{display:flex;flex-direction:column;align-items:center;gap:4px;margin:48px auto 0;max-width:280px;text-align:center}.mp4-empty-icon{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;margin-bottom:8px;border-radius:12px;background:var(--rx-gray-3);color:var(--rx-gray-11)}.mp4-empty-title{margin:0;font-size:16px;line-height:24px;font-weight:500;color:var(--mp4-fg)}.mp4-empty-body{margin:0;font-size:14px;line-height:24px;color:var(--rx-gray-11)}
@@ -6269,7 +6577,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 			ctx.effect(installStyles, "mira-projects: styles");
 			ctx.effect(() => ctx.locale.register(NS, { zh, en }), "mira-projects: dictionaries");
 			const t = ctx.locale.bind(NS);
-			shell.workspace = ctx.uiWorkspace; shell.sidebar = ctx.sidebarRight; shell.sessions = ctx.sessions;
+			shell.workspace = ctx.uiWorkspace; shell.sidebar = ctx.sidebarRight; shell.sessions = ctx.sessions; shell.layout = ctx.layout;
 			ctx.effect(() => {
 				window.addEventListener("keydown", onUpKey, true);
 				return () => window.removeEventListener("keydown", onUpKey, true);
@@ -6428,10 +6736,15 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 
 		exports.apply = apply;
 		exports.inject = inject;
-		exports.executionRows = executionRows;
-		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow; exports.taskBrief = taskBrief; exports.waitsOnYou = waitsOnYou;
+		exports.turnFailureNotice = turnFailureNotice;
+		exports.executionRows = executionRows; exports.threadCardsFromResult = threadCardsFromResult; exports.ListThreadsView = ListThreadsView;
+		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.boardColumn = boardColumn; exports.boardColumns = boardColumns; exports.assigneeChoices = assigneeChoices; exports.TASK_STATE_OPTIONS = TASK_STATE_OPTIONS; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow; exports.taskBrief = taskBrief; exports.waitsOnYou = waitsOnYou;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
-		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
+		exports.resolveProjectFile = resolveProjectFile; exports.fileDisplayName = fileDisplayName; exports.fileDisplayDir = fileDisplayDir; exports.fileKind = fileKind;
+		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.modelInfo = modelInfo; exports.modelDefaultSelection = modelDefaultSelection; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.shortAgo = shortAgo; exports.recentFiles = recentFiles; exports.taskOutput = taskOutput; exports.isIdle = isIdle; exports.TacitMark = TacitMark; exports.MARK_STATE = MARK_STATE; exports.taskLead = taskLead; exports.taskOutputs = taskOutputs; exports.matchTask = matchTask; exports.isNewFile = isNewFile; exports.hasPreview = hasPreview; exports.WARM_TINTS = WARM_TINTS; exports.SHOW_AVATAR = SHOW_AVATAR; exports.STATUS_LOOK_FOR_TEST = STATUS_LOOK; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
+		exports.quietTurnRule = quietTurnRule;
+		exports.agentChildState = agentChildState; exports.agentChildOwner = agentChildOwner; exports.steerReceiptLabel = steerReceiptLabel;
+		exports.openNativeSession = openNativeSession;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		return module.exports;

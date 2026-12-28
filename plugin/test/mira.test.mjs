@@ -407,16 +407,16 @@ test('Mira sees only her tools, workers never see memory tools, and the morning 
   assert.deepEqual(env.warnings, [])
 })
 
-test('sub-agent rows come from the subagents service and land on the thread card', async () => {
+test('sub-agent rows come from the session query projection and land on the thread card', async () => {
   const listed = []
-  const runtime = { async listChildren(parent) { listed.push(parent); return parent.startsWith('child-') ? [] : [{ id: 'child-1', mode: 'continuable', label: '查文档', createdAt: 1 }, { id: 'child-2', mode: 'one-shot' }] } }
+  const runtime = { async observeSession(sessionId) { listed.push(sessionId); return { projections: { values: { subagentCatalog: sessionId.startsWith('child-') ? [] : [{ id: 'child-1', mode: 'continuable', label: '查文档', createdAt: 1 }, { id: 'child-2', mode: 'one-shot', createdAt: 2 }] } }, dispose() {} } } }
   const env = setup(async (agent) => {
     const { key } = env.store.bySession(agent.id)
     const inbox = await env.call(agent, 'inbox_read')
     if (key === COORDINATOR && inbox.includes('trust="principal"')) {
       await env.call(agent, 'open_thread', { title: '查资料', assignee: '研究员', brief: '查', cite_message_ids: [/id="(m_[0-9a-f]+)"/.exec(inbox)[1]] })
     } else await env.call(agent, 'no_reply')
-  }, { subagents: runtime })
+}, { sessionQuery: runtime })
   const { projectId } = env.actions.createProject({ name: '子代理' })
   env.actions.ownerPost({ projectId, text: '查一下' })
   await settle(env.driver)

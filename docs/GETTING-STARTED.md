@@ -8,13 +8,15 @@
 
 | 必须 | 说明 |
 | --- | --- |
-| DeepSeek Harness 0.2.x | DSH-projects 是它的一个插件，用的是它的 Web profile。没装过的话：`npm install -g @deepseek-ai/dsh`。在 0.2.1 上测过。 |
-| Node 24 以上 | 跑插件和单测。 |
+| DeepSeek Harness 0.3.x（最低 0.3.0-rc.5） | DSH-projects 是它的一个插件，用的是它的 Web profile；只支持 0.3.x，不兼容 0.2.x。没装过的话：`npm install -g @deepseek-ai/dsh@0.3.0-rc.5`。在 0.3.0-rc.5 上测过。 |
+| Node 24.22.3 及以上的 24.x，或 26.13.1 及以上 | 跑插件和单测（`engines.node` 为 `^24.22.3 \|\| >=26.13.1`）。 |
 
 可选：
 
 - Claude Code 或 Codex 的命令行。装了，任务就能换给它们执行。
 - 飞书命令行（lark-cli）。装了并授权，助理能只读你的飞书消息。
+
+`container-node`、`postgres-lab`、设备桥（`ProjectDeviceBridge` / `DeviceDockerHost`）和远程节点是不保证可用的可选组件，默认不加载；0.3.x 没有适配和验证它们。没有从旧版本迁移数据的步骤。
 
 模型跟着你 DeepSeek Harness 的配置走。要接别的 OpenAI 兼容网关，照 `plugin/qa/provider-template.yml` 加到 profile 的 `cordis.patch.yml`。
 
@@ -186,3 +188,5 @@ dsh --profile web
 ## 数据在哪
 
 都在运行它的那台机器上。项目和任务是一条事件日志；飞书和电脑文件是只读接入，只读你允许的部分。模型的 key 只放在那台机器上，不进仓库。删一个项目是移进回收站，随时能恢复。
+
+插件数据默认在 `$DSH_HOME/mira-projects`（没有设置 `DSH_HOME` 时是 `~/.dsh/mira-projects`），也可以用插件配置 `dataDir` 指定。桌面版和独立 Web 共用同一套插件代码，但各自使用独立的 `DSH_HOME` / 数据目录，不要共用。隔离验收没有实际启动桌面版外壳，桌面端的启动与 profile 加载仍有未实跑验收的残余风险。最终合并 tip 的验收结果以 [docs/verify/ACCEPTANCE.md](verify/ACCEPTANCE.md) 为准；合并前 #7、#16 的分票运行只作分票证据，不算合并后 E2E。

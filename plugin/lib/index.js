@@ -27,10 +27,10 @@ import { MiraService } from './mira.js'
 import { createTools, visibleTo, maskPluginTools } from './tools.js'
 import { registerRoutes } from './http.js'
 import { HubActions, HubService, ensureHub, hubContinuity, hubLiveContext, hubRolePrompt, hubWakeText } from './hub.js'
-import { AutoMemory } from './auto-memory.js'
+import { AutoMemory, AUTO_IDLE_MINUTES } from './auto-memory.js'
 import { ProjectIcons } from './project-icons.js'
 import { AssistantLook } from './assistant-look.js'
-import { Dream } from './dream.js'
+import { Dream, DREAM_IDLE_MINUTES } from './dream.js'
 import { NextSteps, NEXT_STEPS_EVERY_MINUTES } from './next-steps.js'
 import { createHubTools, visibleToHub } from './hub-tools.js'
 import { GitLabWorkflow } from './gitlab.js'
@@ -46,7 +46,8 @@ import { Observations } from './observations.js'
 import { Connectors, loadConnectorConfig } from './connectors.js'
 import { DeviceGateway, loadDeviceTokens } from './device-gateway.js'
 import { ComputerHistory } from './computer-history.js'
-import { Followups } from './followups.js'
+import { Followups, FOLLOWUP_GRACE_MS } from './followups.js'
+import { createSideCall, BackgroundJobs } from './background-jobs.js'
 import { FeishuAttention } from './attention.js'
 import { FeishuLive } from './feishu-live.js'
 import { MacFiles } from './mac-files.js'
@@ -55,8 +56,8 @@ import { ComputerProgram } from './computer-program.js'
 import { computerNote, hereNote } from './computer-tools.js'
 import { computerLook } from './computer-look.js'
 import { Shots } from './shots.js'
-import { BoardDigest } from './board-digest.js'
-import { ThreadProgress } from './thread-progress.js'
+import { BoardDigest, MIN_GAP_MS as DIGEST_GAP_MS } from './board-digest.js'
+import { ThreadProgress, MIN_GAP_MS as PROGRESS_GAP_MS, SETTLE_MS as PROGRESS_SETTLE_MS } from './thread-progress.js'
 import { ExternalRuntime } from './external-runtime.js'
 
 export const name = 'mira-projects'
@@ -78,7 +79,11 @@ export function apply(ctx, config = {}) {
   // Every plugin tool and who may see it. DSH's tools.register has no visibility option, so a project Session masks the
   // ones that are not its role's when it is set up (Mira's Session keeps her own allow-list).
   const pluginTools = []
-  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, liveContext: (_project, key) => key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : '', toolPolicy: agent => {
+  // Ticket #8: how long tasks must be quiet before the project assistant gets one digest wake (and the longest one can wait).
+  const positiveMs = value => { const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value; return typeof number === 'number' && Number.isFinite(number) && number >= 0 ? number : undefined }
+  const digestQuietMs = positiveMs(config.digestQuietMs ?? process.env.MIRA_DIGEST_QUIET_MS)
+  const digestMaxMs = positiveMs(config.digestMaxMs ?? process.env.MIRA_DIGEST_MAX_MS)
+  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, digestQuietMs, digestMaxMs, debounceMs: config.debounceMs, liveContext: (_project, key) => key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : '', toolPolicy: agent => {
     try { maskPluginTools(agent, pluginTools) } catch (error) { ctx.logger.warn(`mira-projects: could not hide other roles' tools from ${agent.id}`, error) }
   } })
   const blobs = new FileBlobs(join(root, '_files'), { quotaBytes: config.fileQuotaBytes })
@@ -88,6 +93,8 @@ export function apply(ctx, config = {}) {
     timer.unref();ctx.effect(() => () => clearInterval(timer), 'mira-projects: file maintenance')
   }
   const files = new ProjectFiles(store, driver, { blobs, workspace: (project, key) => project.threads.get(key.slice(2))?.workspace?.cwd ?? project.cwd ?? defaultFolder(store, project) })
+  // Ticket #6: the driver publishes what a member produced in its own work folder/turn at the end of the turn, through the same file store.
+  driver.files = files
   const actions = new Actions(store, driver, { files })
   const repositories = new ProjectRepositories(files);driver.repositories = repositories
   let devices
@@ -121,11 +128,17 @@ export function apply(ctx, config = {}) {
       // The personal assistant can be given its own model (hub_set_model, the 助理与模型 page) like any project assistant;
       // without this, a Session of an assistant with a model set cannot start (found 2026-11-18).
       installModelSelection,
+      debounceMs: config.debounceMs,
       rolePrompt: project => hubRolePrompt(project),
       liveContext: (hubProject, key) => [hubLiveContext(hubProject, key), hub?.computers?.hereText?.('assistant')].filter(Boolean).join('\n\n'),
       wakeText: hubWakeText,
       continuityNotice: () => hubContinuity(),
-      toolPolicy: agent => restrictPersonalAgent(agent, personalTools, join(home, 'attachments')),
+      toolPolicy: agent => {
+        // DSH 0.3's PTC root lists only run_code, so the personal allow-list cannot discover project tools to hide.
+        // The hub Session masks every plugin tool that is not its role's, exactly like a project Session does.
+        try { maskPluginTools(agent, pluginTools) } catch (error) { ctx.logger.warn(`mira-projects: could not hide other roles' tools from ${agent.id}`, error) }
+        restrictPersonalAgent(agent, personalTools, join(home, 'attachments'))
+      },
       addressed: unread => unread.some(e => e.type === 'mira.requested' && e.reason === 'conversation'),
       unanswered: '用户在个人助理对话里提了问题。请先hub_inbox_read，再用hub_reply回答并带实际来源；没有资料要明确说明。不要把回复写成项目消息。',
       nudge: '<mira-wake reason="no_platform_call">\n上一轮你没有调用任何平台工具，用户什么也没看到。个人对话或重试请求用hub_reply回答原问题，事实带检索来源；写回顾用recap_write，递卡用hub_card_propose，记忆用hub_memory_write。没有个人问题且无需回顾才用hub_no_reply。\n</mira-wake>',
@@ -182,40 +195,48 @@ export function apply(ctx, config = {}) {
     // single pick, 2026-11-18): the reply comes after the thinking, inside the same max.
     // v4: one side call to DSH's default model (the way DSH titles sessions): no conversation, no tools, nothing the owner did
     // not already let the device send. The computer's history and the owed-reply check each make one per window or conversation.
-    const sideCall = (kind, maxTokens = 4000) => async ({ system, input }) => {
-      // Owner 2026-12-01: DSH makes every model picked in a conversation's menu the new default, so background calls that
-      // follow the default quietly moved onto whatever was picked last (a GPT quota, Gemini on the company project).
-      // The plugin setting sideCallModel pins them; without it they follow DSH's default as before.
-      const pinned = config.sideCallModel && typeof config.sideCallModel.provider === 'string' && typeof config.sideCallModel.model === 'string' ? config.sideCallModel : null
-      const llm = ctx.get('llm'), route = pinned ?? hubDriver.defaultModel()
-      if (!llm || !route?.provider) throw new Error('DSH 默认模型尚未就绪')
-      const signal = AbortSignal.timeout(120_000)
-      const call = await llm.prepareCall({ provider: route.provider, model: route.model, maxTokens }, signal,
-        (controls, model) => { const effort = model.reasoning?.efforts?.[0]?.id;return effort === undefined ? controls : { ...controls, reasoningEffort: effort } })
-      const assembler = new BlockAssembler()
-      const messages = [createUserMessage({ content: [{ type: 'text', text: input }], source: { kind } })]
-      for await (const chunk of call.stream({ ...call.config, messages, system, signal })) assembler.push(chunk)
-      if (['error', 'aborted'].includes(assembler.finish?.kind)) throw new Error(assembler.finish.failure?.message || '模型调用失败')
-      return assembler.blocks().filter(b => b.type === 'text').map(b => b.text).join('')
-    }
+    // Ticket #11: side calls go through DSH 0.3's real LLM contract (prepareCall → stream → BlockAssembler) in
+    // background-jobs.js. They run inside the abort signal of the background job they belong to (when there is one) plus
+    // the per-call timeout, never touch a foreground session, and turn in-stream error/aborted finishes into ordinary errors.
+    // Owner 2026-12-01: DSH makes every model picked in a conversation's menu the new default, so background calls that
+    // follow the default quietly moved onto whatever was picked last (a GPT quota, Gemini on the company project).
+    // The plugin setting sideCallModel pins them; without it they follow DSH's default as before.
+    const backgroundTimeoutMs = Number(config.backgroundTimeoutMs ?? 120_000)
+    const pinnedSideModel = config.sideCallModel && typeof config.sideCallModel.provider === 'string' && typeof config.sideCallModel.model === 'string' ? config.sideCallModel : null
+    const sideCall = (kind, maxTokens = 4000) => createSideCall({ kind, maxTokens, timeoutMs: backgroundTimeoutMs, getLlm: () => ctx.get('llm'), getModel: () => hubDriver.defaultModel(), pinned: pinnedSideModel, logger: ctx.logger })
+    // Timing knobs (milliseconds unless the name says Minutes) exist so an isolated verification run can shorten the real
+    // idle/grace/gap gates; production keeps the defaults when they are not set.
     hub.history = new ComputerHistory({ hubStore, observations: hub.observations, projects: store, logger: ctx.logger, complete: sideCall('mira-computer-history') })
-    hub.followups = new Followups({ hubStore, logger: ctx.logger, complete: sideCall('mira-owed-replies') })
-    hub.autoMemory = new AutoMemory({ hubStore, projects: store, hubActions, logger: ctx.logger, complete: sideCall('mira-auto-memory') })
+    hub.followups = new Followups({ hubStore, logger: ctx.logger, complete: sideCall('mira-owed-replies'), graceMs: Number(config.followupsGraceMs ?? FOLLOWUP_GRACE_MS) })
+    hub.autoMemory = new AutoMemory({ hubStore, projects: store, hubActions, logger: ctx.logger, complete: sideCall('mira-auto-memory'), idleMs: Number(config.autoMemoryIdleMs ?? AUTO_IDLE_MINUTES * 60_000) })
     hub.projectIcons = new ProjectIcons({ store, logger: ctx.logger, complete: sideCall('mira-project-icon') })
     hub.look = new AssistantLook({ hubStore, complete: sideCall('mira-assistant-look') })
     // 做梦: one quiet session a night while the owner sleeps; it only reads and writes its own diary.
-    hub.dream = new Dream({ hubStore, projects: store, look: hub.look, logger: ctx.logger, complete: sideCall('mira-dream', 8000) })
+    hub.dream = new Dream({ hubStore, projects: store, look: hub.look, logger: ctx.logger, complete: sideCall('mira-dream', 8000), idleMs: Number(config.dreamIdleMs ?? DREAM_IDLE_MINUTES * 60_000) })
     // 巡看: in the day, about every half hour when something changed, one quiet look over everything; suggestions only.
     hub.nextSteps = new NextSteps({ hubStore, projects: store, logger: ctx.logger, complete: sideCall('mira-next-steps', 4000), muted: () => hub.dream.muted(),
       everyMs: Number(config.nextStepsMinutes ?? NEXT_STEPS_EVERY_MINUTES) * 60_000 })
     // 待你决定's project paragraphs: a short spoken summary per moving project, rewritten when that project changes.
-    hub.boardDigest = new BoardDigest({ hubStore, projects: store, logger: ctx.logger, complete: sideCall('mira-board-digest', 6000) })
+    hub.boardDigest = new BoardDigest({ hubStore, projects: store, logger: ctx.logger, complete: sideCall('mira-board-digest', 6000), minGapMs: Number(config.boardDigestMinGapMs ?? DIGEST_GAP_MS) })
     // 进展摘要: each task's row on the board in plain words, rewritten after the task changed; and a line over the project.
-    hub.threadProgress = new ThreadProgress({ store, logger: ctx.logger, complete: sideCall('mira-thread-progress', 3000) })
+    hub.threadProgress = new ThreadProgress({ store, logger: ctx.logger, complete: sideCall('mira-thread-progress', 3000), minGapMs: Number(config.threadProgressMinGapMs ?? PROGRESS_GAP_MS), settleMs: Number(config.threadProgressSettleMs ?? PROGRESS_SETTLE_MS) })
+    // Ticket #11: owner-triggered (or scripted) background jobs run one named worker once, inside its own abort signal,
+    // and are recorded in the hub log before and after they settle. `force` skips the time/idle gates and rethrows
+    // failures so the job records them; the timer below keeps calling the workers' own gated, non-throwing ticks.
+    hub.background = new BackgroundJobs({ hubStore, timeoutMs: backgroundTimeoutMs, logger: ctx.logger, workers: {
+      autoMemory: () => hub.autoMemory.tick({ force: true }),
+      dream: async () => { const done = await hub.dream.run({ force: true }); return done ? { day: done.day, picked: done.picked?.length ?? 0, hasDiary: Boolean(done.diary), line: done.line ?? null } : { busy: true } },
+      nextSteps: () => hub.nextSteps.tick({ force: true }),
+      boardDigest: async () => { const d = await hub.boardDigest.tick({ force: true }); return d ? { forProject: d.forProject, story: d.story ?? null, rows: d.rows?.length ?? 0, error: d.error ?? null } : { busy: true } },
+      threadProgress: () => hub.threadProgress.tick({ force: true }),
+      projectIcons: () => hub.projectIcons.tick({ force: true }),
+      assistantLook: ({ input } = {}) => hub.look.draft(typeof input?.sentence === 'string' ? input.sentence : ''),
+      followups: () => hub.followups.tick({ force: true }),
+    } })
     hub.attention = new FeishuAttention({ hubStore, request: reason => hubActions.request(reason) })
     hub.feishuLive = new FeishuLive({ executable: config.feishuCliExecutable })
     ctx.effect(() => () => hub.feishuLive.stop(), 'mira-projects: feishu live')
-    hub.personal = new PersonalMira(hubStore, hubDriver, store, actions, { observations: hub.observations, connectors: hub.connectors, retention, gitlab })
+    hub.personal = new PersonalMira(hubStore, hubDriver, store, actions, { observations: hub.observations, connectors: hub.connectors, retention, gitlab, shots: hub.shots })
     ctx.effect(() => () => hub.personal.close(), 'mira-projects: personal search index')
     ctx.effect(() => () => retention.close(), 'mira-projects: source retention')
     ctx.effect(() => {
@@ -252,6 +273,17 @@ export function apply(ctx, config = {}) {
     automations.registerCourier(agent)
     driver.registerScoped(agent)
     hub?.driver.registerScoped(agent)
+  })
+
+  // Ticket #8: a steer's receipt follows the real DSH session: claimed = the step that carries it started, discarded = the
+  // session dropped it from its inbox, so the wake loop gives those words back.
+  ctx.on('agent/inbox/claimed', ({ agent, message }) => {
+    driver.steerClaimed(agent, message)
+    hub?.driver.steerClaimed(agent, message)
+  })
+  ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+    driver.steerDiscarded(agent, message)
+    hub?.driver.steerDiscarded(agent, message)
   })
 
   // v4 harness (E2E #12): Sessions whose typed words were just passed on to the task's current executor (see below).
@@ -293,8 +325,10 @@ export function apply(ctx, config = {}) {
     // The project conversation is the project assistant's own Session; a task is its executor's.
     const mirror = (attachments = []) => {
       const said = body || '（发了附件）'
-      if (binding.key === COORDINATOR) actions.mirrorNativeChat({ projectId: binding.projectId, text: said, attachments })
-      else actions.mirrorNativeMessage({ projectId: binding.projectId, threadId: binding.key.slice(2), text: said, attachments })
+      if (binding.key === COORDINATOR) { actions.mirrorNativeChat({ projectId: binding.projectId, text: said, attachments }); return }
+      const recorded = actions.mirrorNativeMessage({ projectId: binding.projectId, threadId: binding.key.slice(2), text: said, attachments })
+      // Ticket #8: typed mid-round, DSH steers the task's executor directly; its receipt follows DSH's real inbox claim.
+      if (recorded && agent.status === 'running') driver.trackTypedSteer(agent, message, { projectId: binding.projectId, key: binding.key, messageId: recorded.messageId, seq: recorded.seq })
     }
     if (!carried) {
       try { mirror() } catch (error) { ctx.logger.warn('mira-projects: recording a typed message failed', error) }
@@ -320,7 +354,11 @@ export function apply(ctx, config = {}) {
       if (paths.length) try { actions.noteInputs({ projectId: task.projectId, threadId: task.key.slice(2), paths }) } catch (error) { ctx.logger.warn('mira-projects: recording a task\'s inputs failed', error) }
       // What the executor says in plain text is what the owner reads in the task: the task records it for other tasks and memory.
       const said = finalText(event.data?.message)
-      if (said) try { actions.mirrorWorkerText({ projectId: task.projectId, threadId: task.key.slice(2), text: said }) } catch (error) { ctx.logger.warn('mira-projects: recording a task reply failed', error) }
+      if (said && driver.turnOf(session.id)?.replied !== true && driver.wasReplied?.(session.id) !== true) {
+        // Ticket #6: a plain-text final answer is a delivered reply (no extra nudge/repeated turn), and is recorded on the task.
+        driver.replied(session.id)
+        try { actions.mirrorWorkerText({ projectId: task.projectId, threadId: task.key.slice(2), text: said }) } catch (error) { ctx.logger.warn('mira-projects: recording a task reply failed', error) }
+      }
       return
     }
     // Mira's answer to words typed in her Session. Her woken turns answer through hub_reply and end in tools, so a text there is not recorded.

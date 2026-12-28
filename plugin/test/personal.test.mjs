@@ -9,9 +9,10 @@ import { ensureHub, HubActions, hubWakeText, renderHubItem } from '../lib/hub.js
 import { PersonalMira, restrictPersonalAgent } from '../lib/personal.js'
 import { renderItem } from '../lib/protocol.js'
 import { ownerWords } from '../lib/auto-memory.js'
+import { Shots } from '../lib/shots.js'
 
 function setup(t) {
-  const root = mkdtempSync(join(tmpdir(), 'mira-personal-')); t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = mkdtempSync(join(tmpdir(), 'mira-personal-')); t.after(() => { personal.index.close(); rmSync(root, { recursive: true, force: true }) })
   const store = new ProjectStore(root, { warn() {} });store.load()
   const hubStore = new ProjectStore(join(root, '_hub'), { warn() {} });hubStore.load();ensureHub(hubStore)
   const deliveries = [], driver = { deliver: e => deliveries.push(e), status: () => 'idle' }
@@ -54,6 +55,30 @@ test('search scopes same-named records by project and occurrence time, excluding
   assert.equal(f.personal.search({ query: '不存在的XYZ' }).items.length, 0)
   assert.throws(() => f.personal.search({ since: '2026-01-01T00:00:00' }), /时区/)
   assert.throws(() => f.personal.source(a + '#999999'), /来源不存在/)
+})
+
+test('screenshots read from the screen are searchable beside the picture and cleared with it', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'mira-shot-search-')), PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 1)])
+  const store = new ProjectStore(root, { warn() {} });store.load()
+  const hubStore = new ProjectStore(join(root, '_hub'), { warn() {} });hubStore.load();ensureHub(hubStore)
+  const driver = { deliver() {}, status: () => 'idle' }, actions = new Actions(store, driver)
+  const shots = new Shots({ hubStore, projects: store, root: join(root, '_shots'), complete: async () => '{"pick":"a","others":[],"why":"截图来问"}' })
+  const personal = new PersonalMira(hubStore, driver, store, actions, { shots });t.after(() => { personal.close();rmSync(root, { recursive: true, force: true }) })
+  const f = { root, hubStore }
+  const out = await shots.ask({ deviceId: 'dev-t16' }, { image: PNG.toString('base64'), text: 'MIRA_T16_OCR 发票金额 128 元', app: 'MockNotes', title: 'MIRA_T16_WINDOW 报销单' })
+  assert.equal(f.hubStore.get('hub').events.findLast(e => e.type === 'shot.matched').text, undefined, 'the text read from the screen stays beside the picture, not in the log')
+  const found = personal.search({ query: 'MIRA_T16_OCR' })
+  assert.equal(found.items.length, 1)
+  const item = found.items[0]
+  assert.equal(item.kind, 'shot.matched');assert.equal(item.trust, 'external')
+  assert.match(item.title, /^截图：MIRA_T16_WINDOW 报销单$/)
+  assert.match(item.text, /MIRA_T16_OCR 发票金额 128 元/)
+  assert.equal(item.media.url, '/api/mira-projects/shot/image?id=' + out.id)
+  assert.equal(item.media.mime, 'image/png');assert.equal(item.happenedAt, item.receivedAt)
+  assert.equal(personal.search({ query: 'MIRA_T16_WINDOW' }).items[0].ref, item.ref)
+  assert.equal(personal.source(item.ref).text, item.text)
+  rmSync(join(f.root, '_shots', out.id + '.json'))
+  assert.equal(personal.search({ query: 'MIRA_T16_OCR' }).items.length, 0, 'clearing the picture clears the text read from it')
 })
 
 test('replies cite only evidence provided to that session and preserve exact origin records', t => {
@@ -120,24 +145,41 @@ test('handoff context remains outside principal text and follows a cited task wi
   assert.match(task, /source_trust="observation"/)
 })
 
-test('personal agent tool policy denies native writes and future unlisted tools', () => {
-  let guard, policy, mode
-  const tools = { schemas: () => [{ name: 'hub_search' }, { name: 'bash' }, { name: 'write' }, { name: 'post_message' }],
-    presentAs: value => { mode = value }, restrict: value => { policy = value }, guard: fn => { guard = fn } }
+test('personal agent denies native writes explicitly when the PTC root only lists run_code', () => {
+  let guard, policy
+  const tools = { getAll: () => [{ name: 'run_code' }],
+    restrict: value => { policy = value }, guard: fn => { guard = fn } }
   restrictPersonalAgent({ ctx: { tools } }, new Set(['hub_search', 'hub_reply']))
-  assert.equal(mode, 'native')
-  assert.deepEqual(policy.deny, ['bash', 'write', 'post_message'])
+  const denied = new Set(policy.deny)
+  for (const name of ['bash', 'write', 'edit', 'apply_patch', 'read', 'glob', 'grep', 'memory_write', 'send_message', 'plugin_manager', 'subagent', 'workflow'])
+    assert.ok(denied.has(name), name + ' must be denied under the PTC root')
+  for (const name of ['run_code', 'hub_search', 'hub_reply', 'web_search', 'web_fetch', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'])
+    assert.ok(!denied.has(name), name + ' must not be denied')
+  assert.equal(guard({ name: 'run_code' }), undefined, 'the PTC program entry stays callable; its tools are each guarded')
+  assert.equal(guard({ name: 'hub_search' }), undefined)
+  assert.equal(guard({ name: 'schedule_view' }), undefined)
+  assert.match(guard({ name: 'future_email_send' }), /用户操作/)
+  assert.match(guard({ name: 'bash' }), /hub_task_open/)
+})
+
+test('personal agent tool policy also denies every offered tool outside her allow-list', () => {
+  let guard, policy
+  const tools = { getAll: () => [{ name: 'hub_search' }, { name: 'bash' }, { name: 'write' }, { name: 'post_message' }, { name: 'future_email_send' }],
+    restrict: value => { policy = value }, guard: fn => { guard = fn } }
+  restrictPersonalAgent({ ctx: { tools } }, new Set(['hub_search', 'hub_reply']))
+  for (const name of ['bash', 'write', 'post_message', 'future_email_send']) assert.ok(policy.deny.includes(name), name + ' must be denied')
+  for (const name of ['run_code', 'hub_search', 'hub_reply', 'web_search']) assert.ok(!policy.deny.includes(name), name + ' must not be denied')
   assert.equal(guard({ name: 'hub_search' }), undefined)
   assert.match(guard({ name: 'future_email_send' }), /用户操作/)
 })
 
 test('personal agent may search the web and schedule her own turns, but still not run commands', () => {
   let guard, policy
-  const tools = { schemas: () => [{ name: 'hub_search' }, { name: 'web_search' }, { name: 'web_fetch' }, { name: 'schedule_create' }, { name: 'bash' }, { name: 'write' }],
-    presentAs: () => {}, restrict: value => { policy = value }, guard: fn => { guard = fn } }
+  const tools = { getAll: () => [{ name: 'hub_search' }, { name: 'web_search' }, { name: 'web_fetch' }, { name: 'schedule_create' }, { name: 'bash' }, { name: 'write' }],
+    restrict: value => { policy = value }, guard: fn => { guard = fn } }
   restrictPersonalAgent({ ctx: { tools } }, new Set(['hub_search']))
-  assert.deepEqual(policy.deny, ['bash', 'write'])
-  for (const name of ['web_search', 'web_fetch', 'schedule_create']) assert.equal(guard({ name }), undefined)
+  for (const name of ['web_search', 'web_fetch', 'schedule_create']) { assert.ok(!policy.deny.includes(name), name + ' stays offered'); assert.equal(guard({ name }), undefined) }
+  for (const name of ['bash', 'write']) assert.ok(policy.deny.includes(name), name + ' is denied')
   assert.match(guard({ name: 'bash' }), /hub_task_open/)
 })
 
@@ -150,17 +192,18 @@ test('personal agent may read files the owner attached and no other file', t => 
   writeFileSync(join(root, 'secrets.env'), 'KEY=x')
   symlinkSync(join(root, 'secrets.env'), join(attachments, 'v1/files/link.md'))
   let guard, policy
-  const tools = { schemas: () => [{ name: 'hub_search' }, { name: 'read' }, { name: 'write' }, { name: 'bash' }],
-    presentAs: () => {}, restrict: value => { policy = value }, guard: fn => { guard = fn } }
+  const tools = { getAll: () => [{ name: 'hub_search' }, { name: 'read' }, { name: 'write' }, { name: 'bash' }],
+    restrict: value => { policy = value }, guard: fn => { guard = fn } }
   restrictPersonalAgent({ ctx: { tools } }, new Set(['hub_search']), attachments)
-  assert.deepEqual(policy.deny, ['write', 'bash'])
+  assert.ok(policy.deny.includes('write') && policy.deny.includes('bash'))
+  assert.ok(!policy.deny.includes('read'), 'attached files stay readable')
   assert.equal(guard({ name: 'read', arguments: { file_path: file } }), undefined)
   for (const file_path of [join(root, 'secrets.env'), join(attachments, 'v1/files/link.md'), join(attachments, '../secrets.env'),
     'v1/files/99/abc/HANDOFF.md', join(attachments, 'v1/missing.md'), attachments, undefined])
     assert.match(guard({ name: 'read', arguments: { file_path } }) ?? 'allowed', /只能读用户发给她的附件/, String(file_path))
   assert.match(guard({ name: 'write', arguments: { file_path: file } }), /hub_task_open/)
   restrictPersonalAgent({ ctx: { tools } }, new Set(['hub_search']))
-  assert.deepEqual(policy.deny, ['read', 'write', 'bash'])
+  for (const name of ['read', 'write', 'bash']) assert.ok(policy.deny.includes(name), name + ' is denied without attachments')
 })
 
 test('retry creates a fresh wake without repeating the owner message and safely replays after completion', t => {

@@ -119,7 +119,7 @@ export function cardCovered(card, projects) {
   return ['blocked', 'review_ready', 'failed'].includes(thread.state) ? 'listed' : null
 }
 
-export function buildDay(store, hub, { day, now = Date.now(), status, execution } = {}) {
+export function buildDay(store, hub, { day, now = Date.now(), status, execution, followupGraceMs } = {}) {
   const { day: key, start, end } = dayBounds(day, now)
   const isToday = key === dayKey(now)
   const inDay = at => at >= start && at < end
@@ -242,7 +242,7 @@ export function buildDay(store, hub, { day, now = Date.now(), status, execution 
     recap: { morning: recaps.filter(r => r.kind === 'morning').at(-1) ?? null, evening: recaps.filter(r => r.kind === 'evening').at(-1) ?? null, latest: recaps.at(-1) ?? null },
     cards,
     // Feishu messages that reached the owner directly and still wait for their reply: a reminder for now, so today only.
-    followups: isToday && hub ? owedReplies(hub, now) : [],
+    followups: isToday && hub ? owedReplies(hub, now, followupGraceMs) : [],
     attention: hub ? { mode: attentionMode(hub), observed: hub.events.filter(e => e.type === 'feishu.attention.observed').length, wokeToday: attentionWokeToday(hub, now), dailyWakes: ATTENTION_DAILY_WAKES } : null,
     memory: hub?.hubMemory ?? null,
     // 关于你, for the 记忆 tab: what the owner told the assistant about themself, newest first. Forgotten lines are left out.

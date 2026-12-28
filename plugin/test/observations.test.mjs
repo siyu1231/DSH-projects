@@ -11,12 +11,12 @@ import { PersonalMira } from '../lib/personal.js'
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jL1kAAAAASUVORK5CYII=', 'base64')
 function setup(t, options = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'mira-observations-'));t.after(() => rmSync(root, { recursive: true, force: true }))
+  const root = mkdtempSync(join(tmpdir(), 'mira-observations-'))
   const hub = new ProjectStore(join(root, 'hub-store'), { warn() {} });hub.load();ensureHub(hub)
   const projects = new ProjectStore(join(root, 'projects'), { warn() {} });projects.load()
   let clock = Date.now()
   const service = new Observations(hub, projects, { root: join(root, 'images'), now: () => clock, ...options })
-  t.after(() => service.close())
+  t.after(() => { try { service.close() } finally { rmSync(root, { recursive: true, force: true }) } })
   const register = async (id = 'device-a', policy = {}) => {
     service.hello(id, id)
     return service.configure({ deviceId: id, policy: { enabled: true, uploadImages: true, ...policy }, expectedRevision: 0, requestId: 'configure-' + id })
@@ -181,6 +181,7 @@ test('window summaries wait for late records, version corrections, preserve old 
   assert.equal(personal.source(old.ref).supersededBy, latest.ref)
   assert.equal(personal.search({ query: '窗口摘要' }).items.length, 1)
   assert.equal((await f.service.summarize()).updated, 0)
+  personal.close()
 })
 
 test('important signals are opt-in and throttled, unavailable model delivery never blocks data ACK', async t => {

@@ -106,8 +106,8 @@ export function checkDigest(raw, items) {
 // Records name their project `forProject`: a top-level `projectId` would file the record into that project's own log.
 export class BoardDigest {
   /** @param {(call: { system: string, input: string }) => Promise<string>} deps.complete one tool-less model call */
-  constructor({ hubStore, projects, complete, now = Date.now, logger }) {
-    Object.assign(this, { hubStore, projects, complete, now, logger })
+  constructor({ hubStore, projects, complete, now = Date.now, minGapMs = MIN_GAP_MS, logger }) {
+    Object.assign(this, { hubStore, projects, complete, now, minGapMs, logger })
     this.running = false
   }
 
@@ -125,23 +125,24 @@ export class BoardDigest {
    * recently. A change in what waits on the owner (a task accepted, a new one delivered) does not wait out the gap: the
    * paragraph would go on asking him for something already done.
    */
-  due(now = this.now()) {
+  due(now = this.now(), force = false) {
     const tries = new Map()
     for (const e of this.hub.events) if (e.type === 'board.digest') tries.set(e.forProject, e)
     const waits = print => String(print ?? '').slice(String(print ?? '').indexOf('|') + 1)
+    const gap = force ? 0 : this.minGapMs
     for (const { p } of activeProjects(this.projects, now)) {
       const last = tries.get(p.id), print = fingerprint(p)
       if (last && !last.error && last.fingerprint === print) continue
-      if (last && now - (last.tried ?? last.at) < MIN_GAP_MS && (last.error || waits(last.fingerprint) === waits(print))) continue
+      if (last && now - (last.tried ?? last.at) < gap && (last.error || waits(last.fingerprint) === waits(print))) continue
       return p
     }
     return null
   }
 
-  /** One rewrite, when one is due. Records the attempt either way, so a failing project waits its turn. */
-  async tick() {
+  /** One rewrite, when one is due. Records the attempt either way, so a failing project waits its turn. `force` skips the gap and, on failure, rethrows so a background job records it. */
+  async tick({ force = false } = {}) {
     if (this.running) return null
-    const project = this.due()
+    const project = this.due(undefined, force)
     if (!project) return null
     this.running = true
     const tried = this.now(), print = fingerprint(project), m = material(project, tried)
@@ -151,7 +152,9 @@ export class BoardDigest {
       return this.hubStore.append(HUB_ID, { type: 'board.digest', forProject: project.id, fingerprint: print, story, rows, tried, rules: DIGEST_RULES })
     } catch (error) {
       this.logger?.warn?.(`mira-projects: board paragraph for ${project.id} not written`, error)
-      return this.hubStore.append(HUB_ID, { type: 'board.digest', forProject: project.id, fingerprint: print, tried, rules: DIGEST_RULES, error: String(error?.message ?? error).slice(0, 200) })
+      const recorded = this.hubStore.append(HUB_ID, { type: 'board.digest', forProject: project.id, fingerprint: print, tried, rules: DIGEST_RULES, error: String(error?.message ?? error).slice(0, 200) })
+      if (force) throw error
+      return recorded
     } finally { this.running = false }
   }
 }

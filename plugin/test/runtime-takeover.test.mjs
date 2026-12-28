@@ -137,7 +137,9 @@ test('available() says which outside runners this machine can start', t => {
   const first = runtime({ executables: { claude: process.execPath, codex: '/nonexistent/bin/codex' } }).available()
   assert.deepEqual(legacy(first), { claude: true, codex: false })
   assert.ok(OAR_PROVIDERS.every(id => first[id] === false))
-  assert.deepEqual(legacy(runtime({ executables: { claude: 'sh', codex: 'definitely-not-a-real-binary-xyz' } }).available()), { claude: true, codex: false })
+  // A bare command name is looked up on PATH; Windows has cmd.exe where POSIX systems have sh.
+  const shell = process.platform === 'win32' ? 'cmd' : 'sh'
+  assert.deepEqual(legacy(runtime({ executables: { claude: shell, codex: 'definitely-not-a-real-binary-xyz' } }).available()), { claude: true, codex: false })
 })
 
 test('the takeover command is made on demand, names the configured executable, and its bridge answers', async t => {

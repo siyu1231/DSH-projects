@@ -142,15 +142,15 @@ export class AutoMemory {
     return through
   }
 
-  /** Conversations with owner's words not read yet, each with whether it is quiet enough to read now. */
-  pending() {
+  /** Conversations with owner's words not read yet, each with whether it is quiet enough to read now. `force` skips the quiet/backoff gates (an owner-triggered run). */
+  pending(force = false) {
     const now = this.now(), start = this.hub.events.find(e => e.type === 'about.autostart')?.at, cursors = this.cursors(), canned = cannedTexts(this.hub), out = []
     if (start === undefined) return out
     for (const conv of this.conversations()) {
       const words = ownerWords(conv.log, conv.id === HUB_ID ? canned : undefined).filter(w => w.at > start && w.seq > (cursors.get(conv.id) ?? 0))
       if (words.length === 0) continue
       const last = words.at(-1), failure = this.failures.get(conv.id), failed = failure?.through === last.seq ? failure : null
-      const state = now - last.at < this.idleMs ? 'waiting' : failed && failed.attempts >= this.maxAttempts ? 'gave-up' : failed && now < failed.retryAt ? 'retrying' : 'due'
+      const state = force ? 'due' : now - last.at < this.idleMs ? 'waiting' : failed && failed.attempts >= this.maxAttempts ? 'gave-up' : failed && now < failed.retryAt ? 'retrying' : 'due'
       out.push({ ...conv, words, through: last.seq, lastAt: last.at, state })
     }
     return out.sort((a, b) => a.lastAt - b.lastAt)
@@ -222,21 +222,25 @@ export class AutoMemory {
     return { retired: retired.length }
   }
 
-  async tick() {
+  /** `force` runs now regardless of the idle gate or failure backoff, skips the evening tidy, and rethrows a failed scan so a background job records the failure. */
+  async tick({ force = false } = {}) {
     if (this.busy) return { scanned: 0, added: 0 }
     this.busy = true
-    let scanned = 0, added = 0
+    let scanned = 0, added = 0, firstError = null
     try {
       this.startedAt()
-      for (const conv of this.due().slice(0, this.perTick)) {
+      const due = (force ? this.pending(true) : this.due()).slice(0, this.perTick)
+      for (const conv of due) {
         try { added += await this.scan(conv); scanned++; this.failures.delete(conv.id) }
         catch (error) {
           const old = this.failures.get(conv.id), attempts = old?.through === conv.through ? old.attempts + 1 : 1
           this.failures.set(conv.id, { through: conv.through, attempts, retryAt: this.now() + this.retryMs })
           this.logger?.warn?.('mira-projects: memory scan not written', error)
+          if (force) firstError ??= error
         }
       }
-      try { await this.tidy() } catch (error) { this.logger?.warn?.('mira-projects: memory tidy not written', error) }
+      if (force) { if (firstError) throw firstError }
+      else try { await this.tidy() } catch (error) { this.logger?.warn?.('mira-projects: memory tidy not written', error) }
     } finally { this.busy = false }
     return { scanned, added }
   }

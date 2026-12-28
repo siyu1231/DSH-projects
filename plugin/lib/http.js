@@ -5,6 +5,7 @@
  */
 
 import { COORDINATOR, MIRA, PERSONAL_NAME, STARTER_MEMBERS, workerKey } from './store.js'
+import { selectionOf } from './members.js'
 import { STATE_LABEL } from './protocol.js'
 import { homedir } from 'node:os'
 import { dockHtml } from './dock.js'
@@ -16,7 +17,7 @@ import { diaryHtml } from './dream.js'
 import { todayHtml } from './today-page.js'
 import { conversationDetail, historyWindowDetail, workersView } from './workers-view.js'
 import { workersHtml } from './workers-page.js'
-import { decodeFileChunk } from './files.js'
+import { decodeFileChunk, previewMime } from './files.js'
 import { sessionHistory, taskExperience } from './task-experience.js'
 import { runtimeView } from './external-runtime.js'
 import { placeOf } from './computers.js'
@@ -68,10 +69,13 @@ function memberName(project, author) {
 
 function message(project, id) {
   const m = project.messages.get(id)
+  const receipt = project.steers?.get(m.id)
   return {
     id: m.id, seq: m.seq, at: m.at, threadId: m.threadId, trust: m.trust, text: m.text, native: m.native === true,
     author: { ...m.author, name: m.via === 'personal' ? PERSONAL_NAME : memberName(project, m.author) },
     mentions: m.mentions, card: m.card ?? null, reactions: m.reactions,
+    // Ticket #8: only owner words handed into a running turn carry a receipt (delivered / processed / discarded).
+    ...(receipt ? { receipt: { state: receipt.state, at: receipt.at, key: receipt.key } } : {}),
     ...(m.about ? { about: m.about, aboutTitle: m.aboutTitle } : {}),
     ...(m.handoff ? { handoff: { id: m.handoff.id, sourceRef: m.handoff.sourceRef, sourceMessageId: m.handoff.sourceMessageId, ...(m.handoff.note ? { note: m.handoff.note } : {}) } } : {}),
     attachments: m.attachments.map(item => {
@@ -96,7 +100,7 @@ function taskModel(driver, project, thread) {
   const session = project.sessions.get(workerKey(thread.id))
   if (session === undefined || (session.runtime ?? 'dsh') !== 'dsh') return null
   const seen = driver.modelOf?.(session.sessionId)
-  return seen?.source === 'session' ? { provider: seen.provider, model: seen.model } : null
+  return seen?.source === 'session' ? selectionOf(seen) : null
 }
 
 function card(project, thread, driver, deviceExecutions) {
@@ -106,6 +110,11 @@ function card(project, thread, driver, deviceExecutions) {
   const children = sessions.flatMap(s => executionChildren(driver, s.id).map(c => ({ ...c, parentId: c.parentId ?? s.id, rootSessionId: s.id })))
   const experience = taskExperience(thread, { status: driver.status(project.id, key), children, lastTurn: project.turns.get(key), devices: deviceExecutions.get(project.id + '|' + key) }, project.decisions)
   const attached = new Map(thread.messageIds.flatMap(id => (project.messages.get(id)?.attachments ?? []).map(item => [item.fileId, item])))
+  // Ticket #6: a file a member published into this task (explicitly, or collected from its work folder at turn end) is a deliverable of the task even without a post_message attachment.
+  for (const file of project.files.values()) {
+    const latest = file.versions.at(-1)
+    if (latest?.by?.threadId === thread.id && !attached.has(file.id)) attached.set(file.id, { fileId: file.id, path: file.path, revision: latest.revision })
+  }
   return {
     id: thread.id, title: thread.title, brief: thread.brief, note: thread.note,
     relatedThreadId: thread.relatedThreadId ?? null,
@@ -213,15 +222,30 @@ function eventLine(project, thread, event) {
     case 'turn.failed':
       if (event.key !== workerKey(thread.id)) return undefined
       // E2E #17: an outside runner that is installed but not signed in fails with its own raw error; say what to do next.
-      if (thread.runner === 'claude' || thread.runner === 'codex') {
-        const name = thread.runner === 'claude' ? 'Claude Code' : 'Codex'
+      // The task's explicit pick, or the runner its bound session really runs on (a member's own runtimeSelection need not write thread.runner).
+      const runner = thread.runner ?? project.sessions.get(workerKey(thread.id))?.runtime
+      if (runner === 'claude' || runner === 'codex') {
+        const name = runner === 'claude' ? 'Claude Code' : 'Codex'
         // A sign-in failure already says the way out (external-runtime.js signInError); anything else gets one.
         const error = String(event.error ?? '未知错误').replace(/[。.]\s*$/, '')
         return { text: `${name} 这一轮没跑起来：${error}。${/换回/.test(error) ? '' : '可以在「执行」里换回 DeepSeek Harness。'}`, tone: 'error' }
       }
       return { text: `这一轮没跑起来：${event.error ?? '未知错误'}`, tone: 'error' }
     case 'runtime.event': {
-      if (event.key !== workerKey(thread.id) || event.kind !== 'tool') return undefined
+      if (event.key !== workerKey(thread.id)) return undefined
+      // Ticket #14: an outside runner's final words (its last stream-json result / Codex agent message) are a visible row
+      // unless the same words were already posted into the task as the runner's message.
+      if (event.kind === 'result') {
+        const output = String(event.text ?? '').trim()
+        if (!output) return undefined
+        const mirrored = thread.messageIds.some(id => {
+          const m = project.messages.get(id)
+          return m?.author?.kind === 'assistant' && String(m.text ?? '').trim() === output
+        })
+        if (mirrored) return undefined
+        return { text: `执行输出：${output.length > 400 ? `${output.slice(0, 400)}…` : output}`, tone: 'neutral' }
+      }
+      if (event.kind !== 'tool') return undefined
       let label = event.text
       try {
         const value = JSON.parse(event.text)
@@ -229,6 +253,20 @@ function eventLine(project, thread, event) {
       } catch { /* plain tool text */ }
       return { text: `外部执行：${String(label).slice(0, 180)}`, tone: 'neutral' }
     }
+    case 'gitlab.issue.linked':
+      return event.threadId === thread.id ? { text: `关联了 GitLab Issue #${event.issue.iid}「${event.issue.title}」`, tone: 'neutral' } : undefined
+    case 'gitlab.issue.changed':
+      return event.threadId === thread.id ? { text: `GitLab Issue #${event.issue.iid} 状态变为「${({ opened: '打开', closed: '已关闭' })[event.issue.state] ?? event.issue.state}」`, tone: 'neutral' } : undefined
+    case 'gitlab.mr.changed':
+      return event.threadId === thread.id ? { text: `GitLab MR !${event.remote.iid} 状态变为「${({ opened: '打开', closed: '已关闭', merged: '已合并', locked: '已锁定' })[event.remote.state] ?? event.remote.state}」`, tone: 'neutral' } : undefined
+    case 'gitlab.note.received':
+      return event.threadId === thread.id ? { text: `GitLab 评论（${event.note.author?.name ?? 'GitLab 用户'}）：${event.note.body}`, tone: 'neutral' } : undefined
+    case 'gitlab.note.posted':
+      return event.threadId === thread.id ? { text: `你评论了 GitLab ${event.target === 'issue' ? 'Issue' : 'MR'} #${event.iid}：${event.note.body}`, tone: 'neutral' } : undefined
+    case 'gitlab.sync.failed':
+      return event.threadId === thread.id ? { text: `GitLab 同步失败：${event.error}`, tone: 'error' } : undefined
+    case 'gitlab.synced':
+      return event.threadId === thread.id ? { text: 'GitLab 同步已恢复', tone: 'neutral' } : undefined
     case 'wake.scheduled':
       return event.threadId === thread.id ? { text: `定了提醒：${new Date(event.dueAt).toLocaleString('zh-CN', { hour12: false })}，${event.note}`, tone: 'neutral' } : undefined
     case 'wake.fired':
@@ -375,8 +413,10 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
       if (!files) throw new Error('项目文件服务尚未就绪')
       const query = new URL(request.url).searchParams, projectId = query.get('projectId')
       const { file, bytes } = await files.read(projectId, { file_id: query.get('fileId'), ...(query.has('revision') ? { revision: Number(query.get('revision')) } : {}) })
-      return new Response(bytes, { headers: { 'content-type': 'application/octet-stream', 'content-length': String(bytes.length),
-        'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(file.path.split('/').at(-1)),
+      const inline = query.get('inline') === '1' ? previewMime(file) : null
+      const type = inline ? inline + (inline.startsWith('text/') || inline === 'application/json' || inline === 'image/svg+xml' ? '; charset=utf-8' : '') : 'application/octet-stream'
+      return new Response(bytes, { headers: { 'content-type': type, 'content-length': String(bytes.length),
+        'content-disposition': (inline ? 'inline' : 'attachment') + "; filename*=UTF-8''" + encodeURIComponent(file.path.split('/').at(-1)),
         'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'" } })
     } catch (error) { return json({ error: String(error?.message ?? error) }, 400) }
   } })
@@ -468,6 +508,11 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
     return hub.look
   }
 
+  const backgroundOnly = () => {
+    if (!hub?.background) throw new Error('个人助理没有启动')
+    return hub.background
+  }
+
   const personalOnly = () => {
     if (!hub?.personal) throw new Error('当前环境未开启个人助理')
     return hub.personal
@@ -519,11 +564,11 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
         // Opening the board is the moment for the morning or evening recap when the host slept through it.
         if (!waiting) { hub?.service.maybeMorning(); hub?.service.maybeEvening() }
         const deviceExecutions = await devices?.executionStates([...store.projects.values()]) ?? new Map()
-        const todayData = todayView(store, hub?.store, { day: url.searchParams.get('day') || undefined, status: (p, k) => driver.status(p, k),
+        const todayData = todayView(store, hub?.store, { day: url.searchParams.get('day') || undefined, followupGraceMs: hub?.followups?.graceMs, status: (p, k) => driver.status(p, k),
           execution: (p, t) => taskExperience(t, { status: driver.status(p.id, workerKey(t.id)),
             children: sessionHistory(p, workerKey(t.id)).flatMap(s => executionChildren(driver, s.id)),
             devices: deviceExecutions.get(p.id + '|' + workerKey(t.id)) }, p.decisions).execution })
-        return view(request, { rev: rev(), hubStatus: hub ? hub.driver.status(HUB_ID, MIRA) : 'off', ...todayData, ...(hub?.history ? { computer: { live: hub.history.live() } } : {}), ...(hub?.dream ? { dream: hub.dream.view() } : {}) })
+        return view(request, { rev: rev(), hubStatus: hub ? hub.driver.status(HUB_ID, MIRA) : 'off', ...todayData, ...(hub?.history ? { computer: { live: hub.history.live() } } : {}), ...(hub?.dream ? { dream: hub.dream.view() } : {}), ...(hub?.background ? { background: hub.background.list() } : {}) })
       } catch (error) {
         return json({ error: String(error?.message ?? error) }, 500)
       }
@@ -547,7 +592,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
       const q = new URL(request.url).searchParams, log = hub.store.get(HUB_ID), parts = { history: hub.history, followups: hub.followups, observations: hub.observations, autoMemory: hub.autoMemory }
       if (q.has('window')) return json(historyWindowDetail(log, parts, q.get('window')))
       if (q.has('conversation')) return json(conversationDetail(log, parts, q.get('conversation')))
-      return json(workersView(log, parts, { day: q.get('day') || undefined }))
+      return json({ ...workersView(log, parts, { day: q.get('day') || undefined }), jobs: hub.background?.list?.() ?? [] })
     } catch (error) { return json({ error: String(error?.message ?? error) }, 400) }
   } })
   const disposeWorkersView = ctx.connection.fetch.register({ path: WORKERS_VIEW_PATH, methods: ['GET'], requestBody: 'buffered',
@@ -622,6 +667,8 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'computerJoin':
           case 'ownerHere':
           case 'computerAsk': {
+            // The page reports owner activity on every pointer/key press; without the optional computers service there is nothing to record, so accept the heartbeat as a silent no-op instead of surfacing a failed request.
+            if (body.op === 'ownerHere' && !computers) return json({ ok: false })
             if (!computers) throw new Error('当前环境没有开启电脑')
             if (body.op === 'computerPair') {
               const { code, expiresAt } = computers.createPairing(), commands = computers.program?.commands(code, '127.0.0.1:18199')
@@ -639,7 +686,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
             return json({ computers: computers.view(), joins: computers.joinsView(), program: computers.program?.version ?? null })
           }
           case 'setTaskRunner': return json(actions.setTaskRunner({ projectId: body.projectId, threadId: body.threadId, provider: body.provider }))
-          case 'setTaskModel': return json(await actions.setTaskModel({ projectId: body.projectId, threadId: body.threadId, provider: body.provider, model: body.model }))
+          case 'setTaskModel': return json(await actions.setTaskModel({ projectId: body.projectId, threadId: body.threadId, provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort }))
           case 'setTaskRunnerModel': return json(actions.setTaskRunnerModel({ projectId: body.projectId, threadId: body.threadId, runner: body.runner, model: body.model }))
           case 'holdTask': return json(actions.holdTask({ projectId: body.projectId, threadId: body.threadId }))
           case 'releaseTask': return json(actions.releaseTask({ projectId: body.projectId, threadId: body.threadId }))
@@ -648,7 +695,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'personalHandoff': return json(personalOnly().handoff(body))
           // v4: Mira's conversation is her own DSH Session; opening it makes one when needed.
           case 'openMiraChat': personalOnly(); return json({ sessionId: await hub.driver.openChat(hub.store.get(HUB_ID), MIRA) })
-          case 'setModel': return json(await personalOnly().setModel({ projectId: body.projectId, member: body.member, provider: body.provider, model: body.model }))
+          case 'setModel': return json(await personalOnly().setModel({ projectId: body.projectId, member: body.member, provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort }))
           case 'setModelStrategy': return json(personalOnly().setModelStrategy({ projectId: body.projectId || null, text: body.text }))
           case 'importRepository': {
             if (!repositories) throw new Error('仓库导入服务尚未就绪')
@@ -697,6 +744,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           }
           case 'answerDecision': return json(actions.answerDecision(body))
           case 'cancelWake': return json(actions.ownerCancelWake(body))
+          case 'openThread': return json(actions.ownerOpenThread(body))
           case 'updateThread': {
             if (body.state === 'done' && store.get(body.projectId).gitlab) {
               if (!gitlab) throw new Error('GitLab 服务尚未就绪')
@@ -707,6 +755,18 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'publishThread': {
             if (!gitlab) throw new Error('GitLab 服务尚未就绪')
             return json(await gitlab.publish(body.projectId, body.threadId))
+          }
+          case 'linkIssue': {
+            if (!gitlab) throw new Error('GitLab 服务尚未就绪')
+            return json(await gitlab.linkIssue(body.projectId, body.threadId, body.iid))
+          }
+          case 'commentThread': {
+            if (!gitlab) throw new Error('GitLab 服务尚未就绪')
+            return json(await gitlab.comment(body.projectId, body.threadId, body.text))
+          }
+          case 'syncGitlab': {
+            if (!gitlab) throw new Error('GitLab 服务尚未就绪')
+            return json(await gitlab.syncNow(body.projectId, body.threadId))
           }
           case 'miraRun': return json(actions.miraRun(body))
           case 'cardAction': return json(body.projectId === HUB_ID ? hubOnly().cardAction(body) : actions.cardAction(body))
@@ -727,6 +787,10 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           case 'aboutAck': return json(hubOnly().aboutAck(body))
           case 'assistantLook': return json(lookOnly().save(body.look))
           case 'assistantLookDraft': return json(await lookOnly().draft(body.sentence))
+          // 后台作业: run one worker now with a recorded job, list the ledger, or cancel a running job.
+          case 'backgroundRun': return json({ ok: true, job: backgroundOnly().run(String(body.kind ?? ''), { input: body.input ?? null, trigger: 'owner' }) })
+          case 'backgroundCancel': return json({ ok: true, job: await backgroundOnly().cancel(String(body.jobId ?? '')) })
+          case 'backgroundJobs': return json(body.jobId ? { ok: true, job: backgroundOnly().get(String(body.jobId)) ?? null } : { ok: true, jobs: backgroundOnly().list() })
           case 'buttonSent': return json(hubOnly().cannedText(body))
           case 'hubMemoryForget': return json(hubOnly().memoryForget(body))
           case 'hubMemoryRestore': return json(hubOnly().memoryRestore(body))

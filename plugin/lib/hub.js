@@ -19,6 +19,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import { isAbsolute, relative, sep } from 'node:path'
 import { MIRA, MIRA_MEMBER, PERSONAL_NAME, dayKey } from './store.js'
 import { escapeText, CARD_KIND_LABEL, STATE_LABEL } from './protocol.js'
 import { buildDay } from './today.js'
@@ -421,7 +422,7 @@ export class HubActions {
   ingest(events) {
     if (!Array.isArray(events) || events.length === 0) throw new Error('events 要是非空数组')
     if (events.length > 50) throw new Error('一次最多 50 条')
-    const folders = [...this.projects.projects.values()].filter(p => !p.hub && p.cwd).map(p => ({ id: p.id, cwd: p.cwd.replace(/\/+$/, '') }))
+    const folders = [...this.projects.projects.values()].filter(p => !p.hub && p.cwd).map(p => ({ id: p.id, cwd: p.cwd }))
     // Validate the complete batch before appending; network retries may replay any prefix.
     const fields = new Set(['type', 'deviceId', 'deviceName', 'eventId', 'occurredAt', 'startedAt', 'minutes', 'app', 'title', 'path', 'projectId', 'summary', 'kind', 'text'])
     for (const raw of events) {
@@ -445,7 +446,8 @@ export class HubActions {
       const occurredAt = raw.occurredAt ?? raw.startedAt
 
       const path = typeof raw?.path === 'string' ? raw.path.slice(0, 400) : undefined
-      const bound = path ? folders.filter(f => path === f.cwd || path.startsWith(`${f.cwd}/`)).sort((a, b) => b.cwd.length - a.cwd.length)[0] : undefined
+      const inside = (root, target) => { const rel = relative(root, target);return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`)) }
+      const bound = path ? folders.filter(f => inside(f.cwd, path)).sort((a, b) => b.cwd.length - a.cwd.length)[0] : undefined
       const projectRef = typeof raw?.projectId === 'string' && this.projects.projects.has(raw.projectId) ? raw.projectId : bound?.id
       this.hubStore.append(HUB_ID, type === 'pc.window'
         ? {

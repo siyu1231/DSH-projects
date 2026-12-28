@@ -156,8 +156,24 @@ a{color:inherit;text-decoration:none}a:hover{text-decoration:underline;text-unde
     document.getElementById('day').textContent=v.day+(v.isToday?'，今天':'');
     document.getElementById('next').disabled=v.isToday;
     document.getElementById('hub').textContent=v.hubStatus==='running'?'个人助理在整理…':'';
-    [waiting(v),recap(v),cards(v),projects(v),devices(v),timeline(v)].forEach(function(x){main.appendChild(x)});
+    [waiting(v),recap(v),cards(v),jobs(v),projects(v),devices(v),timeline(v)].forEach(function(x){main.appendChild(x)});
     var n=v.waiting.decisions.length+v.waiting.review.length;document.title=(n?'('+n+') ':'')+'今天，个人助理';
+  }
+  var JOBKIND={autoMemory:'自动记忆',dream:'梦境日记',nextSteps:'下一步建议',boardDigest:'待决定摘要',threadProgress:'任务进展摘要',projectIcons:'项目图标',assistantLook:'助理外观',followups:'未回复跟进'};
+  var JOBSTATE={running:['进行中','cyan'],succeeded:['成功','lime'],failed:['失败','orange'],cancelled:['已取消','yellow'],timeout:['超时','pink'],interrupted:['中断（进程退出）','orange']};
+  function jobs(v){
+    var list=(v.background||[]).slice(0,8), s=sec('后台作业',list.length,'wide');
+    if(!list.length){s.appendChild(h('div',{class:'empty',text:'还没有后台作业记录。'}));return s}
+    list.forEach(function(j){
+      var st=JOBSTATE[j.status]||[j.status,'yellow'];
+      var detail=j.error?j.error:(j.result?JSON.stringify(j.result):'');
+      if(detail.length>200)detail=detail.slice(0,200)+'…';
+      s.appendChild(h('div',{class:'card'},[
+        h('div',{class:'top'},[h('span',{class:'kind '+st[1],text:st[0]}),h('span',{class:'proj',text:(JOBKIND[j.kind]||j.kind)+' · '+hm(j.startedAt)+(j.trigger==='owner'?'':' · 定时')})]),
+        detail?h('div',{class:'body',text:detail}):null
+      ]));
+    });
+    return s;
   }
   function loop(my){
     if(my!==gen)return;

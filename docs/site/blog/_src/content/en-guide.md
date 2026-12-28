@@ -5,7 +5,7 @@ In DSH-projects you mostly deal with two things: the personal assistant, Tacit, 
 
 ## 1. Install
 
-You need DeepSeek Harness 0.2.x and Node 24 or later. If you don't have DeepSeek Harness yet: `npm install -g @deepseek-ai/dsh`.
+You need DeepSeek Harness 0.3.x (tested with 0.3.0-rc.5) and Node 24.22.3 or later (or 26.13.1 or later). If you don't have DeepSeek Harness yet: `npm install -g @deepseek-ai/dsh`.
 
 ```
 git clone https://github.com/hovocope135-tech/DSH-projects

@@ -342,7 +342,7 @@ code { font-family: var(--f-mono); font-size: .92em }
 <section class="sec" id="start"><div class="wrap">
   <span class="eyebrow"><i class="ring wait"></i><span data-en="Get started">上手</span></span>
   <h2 data-en="Three commands, then one sentence">三条命令，然后说一句话</h2>
-  <pre><span class="c"># 需要 DeepSeek Harness 0.2.x 和 Node 24 以上</span>
+  <pre><span class="c"># 需要 DeepSeek Harness 0.3.x（已用 0.3.0-rc.5 验证）和 Node 24.22.3 以上（或 26.13.1 以上）</span>
 git clone https://github.com/hovocope135-tech/DSH-projects
 dsh plugin --profile web add "$(pwd)/DSH-projects/plugin"
 dsh --profile web</pre>
@@ -358,7 +358,7 @@ dsh --profile web</pre>
   <h2 data-en="Before you install">装之前想知道的</h2>
   <div class="faq">
     <details open><summary data-en="What is DSH-projects?">DSH-projects 是什么？</summary><p data-en="A plugin for DeepSeek Harness. It adds projects, tasks, one decisions board and a personal assistant, so that work you hand over is split, tracked and brought back to you finished.">DeepSeek Harness 的一个插件。它加上项目、任务、一块「待你决定」看板和一个个人助理，让你交代出去的事被拆开、被跟住、做完再回到你面前。</p></details>
-    <details><summary data-en="What do I need?">需要什么才能用？</summary><p data-en="DeepSeek Harness 0.2.x with the web profile, and Node 24 or later. Models follow your DeepSeek Harness settings. Claude Code and Codex are optional.">DeepSeek Harness 0.2.x 的 Web profile，Node 24 以上。模型跟着你 DeepSeek Harness 的配置走。Claude Code 和 Codex 是可选的。</p></details>
+    <details><summary data-en="What do I need?">需要什么才能用？</summary><p data-en="DeepSeek Harness 0.3.x (tested with 0.3.0-rc.5) with the web profile, and Node 24.22.3 or later (or 26.13.1 or later). Models follow your DeepSeek Harness settings. Claude Code and Codex are optional.">DeepSeek Harness 0.3.x（已用 0.3.0-rc.5 验证）的 Web profile，Node 24.22.3 以上（或 26.13.1 以上）。模型跟着你 DeepSeek Harness 的配置走。Claude Code 和 Codex 是可选的。</p></details>
     <details><summary data-en="Where does my data live?">我的数据在哪？</summary><p data-en="On the machine that runs it, as one event log. Feishu and your Mac folders are read-only, limited to what you allow, and can be switched off at any time. Model keys stay on that machine and never enter the repository.">在运行它的那台机器上，是一条事件日志。飞书和 Mac 文件夹都是只读，只读你允许的，随时能关。模型的 key 只放在那台机器上，不进仓库。</p></details>
     <details><summary data-en="How is it different from Raft or other multi-agent workspaces?">和 Raft 这类多 agent 协作工具有什么不同？</summary><p data-en="Those put agents in a room with you; the unit is the agent and the channel. DSH-projects’s unit is the task. Agents stay behind it, and you see one board of things that need you. We learned our message delivery from Raft and say so above.">它们把 agent 请进房间，和你一起聊，单位是 agent 和频道。DSH-projects 的单位是任务，agent 收在任务后面，你看到的是一块等你决定的看板。消息投递的做法我们学自 Raft，上面写了。</p></details>
     <details><summary data-en="How is it different from Manus or Genspark?">和 Manus、Genspark 这类通用 agent 有什么不同？</summary><p data-en="They are hosted general agents that do the work for you in the cloud. DSH-projects is a way of organising context on your own DeepSeek Harness. The executor can be swapped, and the files stay in your folders.">它们是云端的通用 agent，替你把活干了。DSH-projects 是你自己 DeepSeek Harness 上的一种上下文组织方式：执行者可以换，文件留在你的文件夹里。</p></details>

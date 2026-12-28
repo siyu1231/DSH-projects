@@ -36,6 +36,7 @@ export const OBSERVABLE = new Set([
   'feishu.attention',
   'mr.published', 'mr.publish.failed', 'mr.merge.failed', 'mr.merged',
   'mr.close.failed', 'mr.closed',
+  'gitlab.issue.changed', 'gitlab.mr.changed', 'gitlab.note.received',
   'project.configured',
   'automation.triggered',
   'external.received',
@@ -272,6 +273,14 @@ export class ProjectStore {
     return [...project.decisions.values()].filter(d => d.chosen === null && !d.withdrawn && (threadId === undefined || d.threadId === threadId))
   }
 
+  /** Ticket #8: a settled cursor proves the steered words that were handed in before it were taken up. */
+  markSteers(project, key, cursor, at) {
+    if (project.steers === undefined || !Number.isSafeInteger(cursor) || cursor <= 0) return
+    for (const [id, receipt] of project.steers) {
+      if ((receipt.state === 'delivered' || receipt.state === 'discarded') && receipt.key === key && receipt.seq <= cursor) project.steers.set(id, { ...receipt, state: 'processed', at })
+    }
+  }
+
   // ---------------------------------------------------------------- projection
 
   apply(event) {
@@ -311,6 +320,10 @@ export class ProjectStore {
         sessions: new Map(),
         cursors: new Map(),
         turns: new Map(),
+        // Ticket #8: owner messages handed into a running turn, messageId → { state, at, key, seq, sessionId }.
+        steers: new Map(),
+        // Ticket #6: the woken turn a session is in the middle of (key → { key, sessionId, through, at, replied }), persisted so a restart can adopt or resume it.
+        inflight: new Map(),
         activity: new Map(),
         toolCalls: new Map(),
         memory: emptyMemory(),
@@ -520,7 +533,7 @@ export class ProjectStore {
         if (event.patch?.state !== undefined && event.patch.state !== 'review_ready' && thread.state === 'review_ready') thread.leftReviewAt = event.at
         // Remember what a thread was doing before it blocked, so a dropped question can put it back there (bug 14).
         if (event.patch?.state !== undefined && event.patch.state !== thread.state) thread.blockedFrom = event.patch.state === 'blocked' ? thread.state : null
-        for (const field of ['title', 'summary', 'state', 'priority', 'checklist', 'resolved', 'assignee']) {
+        for (const field of ['title', 'brief', 'summary', 'state', 'priority', 'checklist', 'resolved', 'assignee']) {
           if (event.patch?.[field] !== undefined) thread[field] = event.patch[field]
         }
         if (thread.gitlab && thread.gitlab.status !== 'merged' && (event.patch?.resolved === true || (event.patch?.state !== undefined && !['review_ready', 'done'].includes(event.patch.state)))) {
@@ -642,13 +655,62 @@ export class ProjectStore {
         for (const field of ['sha', 'iid', 'url', 'branch', 'targetBranch']) if (event[field] !== undefined) thread.gitlab[field] = event[field]
         if (event.type === 'mr.accept.requested') { thread.gitlab.approvedSha = event.sha; thread.gitlab.approvalSeq = event.seq; thread.gitlab.approvalResolved = event.resolved ?? true }
         if (event.type === 'mr.published' && previous.approvedSha !== event.sha) { thread.gitlab.approvedSha = null; thread.gitlab.approvalSeq = null }
+        if (event.type === 'mr.published' || event.type === 'mr.merged') {
+          const state = event.type === 'mr.merged' ? 'merged' : event.state ?? 'opened'
+          thread.gitlab.remote = { ...(previous.remote ?? {}), iid: event.iid ?? previous.iid, state, sha: event.sha ?? thread.gitlab.sha, checkedAt: event.at }
+        }
         break
       }
       case 'mr.close.requested':
       case 'mr.close.failed':
       case 'mr.closed': {
         const thread = project.threads.get(event.threadId)
-        if (thread) thread.gitlab = { ...thread.gitlab, status: event.type === 'mr.closed' ? event.notCreated ? 'cancelled' : 'closed' : event.type === 'mr.close.failed' ? 'close_error' : 'closing', error: event.error ?? null, approvedSha: null, approvalSeq: null, updatedAt: event.at }
+        if (thread) {
+          const closed = event.type === 'mr.closed' && !event.notCreated
+          const remote = closed && thread.gitlab?.remote ? { ...thread.gitlab.remote, state: 'closed', checkedAt: event.at } : thread.gitlab?.remote
+          thread.gitlab = { ...thread.gitlab, status: event.type === 'mr.closed' ? event.notCreated ? 'cancelled' : 'closed' : event.type === 'mr.close.failed' ? 'close_error' : 'closing', error: event.error ?? null, approvedSha: null, approvalSeq: null, updatedAt: event.at, ...(remote ? { remote } : {}) }
+        }
+        break
+      }
+      case 'gitlab.issue.linked': {
+        const thread = project.threads.get(event.threadId)
+        if (!thread) break
+        const previous = thread.gitlab ?? {}
+        const key = 'issue:' + event.issue.iid
+        thread.gitlab = { ...previous, issue: { ...event.issue, linkedAt: event.at }, notes: { ...(previous.notes ?? {}), [key]: Math.max(previous.notes?.[key] ?? 0, Number(event.cursor) || 0) }, updatedAt: event.at }
+        break
+      }
+      case 'gitlab.issue.changed': {
+        const thread = project.threads.get(event.threadId)
+        const previous = thread?.gitlab
+        if (!previous?.issue) break
+        thread.gitlab = { ...previous, issue: { ...previous.issue, ...event.issue, linkedAt: previous.issue.linkedAt ?? event.at }, updatedAt: event.at }
+        break
+      }
+      case 'gitlab.mr.changed': {
+        const thread = project.threads.get(event.threadId)
+        const previous = thread?.gitlab
+        if (!previous) break
+        thread.gitlab = { ...previous, remote: { ...event.remote, checkedAt: event.at }, updatedAt: event.at }
+        break
+      }
+      case 'gitlab.note.received':
+      case 'gitlab.note.posted': {
+        const thread = project.threads.get(event.threadId)
+        const previous = thread?.gitlab
+        if (!previous) break
+        const key = event.target + ':' + event.iid
+        thread.gitlab = { ...previous, notes: { ...(previous.notes ?? {}), [key]: Math.max(previous.notes?.[key] ?? 0, Number(event.note?.id) || 0) }, updatedAt: event.at }
+        break
+      }
+      case 'gitlab.sync.failed': {
+        const thread = project.threads.get(event.threadId)
+        if (thread?.gitlab) thread.gitlab = { ...thread.gitlab, sync: { error: event.error, at: event.at } }
+        break
+      }
+      case 'gitlab.synced': {
+        const thread = project.threads.get(event.threadId)
+        if (thread?.gitlab?.sync) thread.gitlab = { ...thread.gitlab, sync: null }
         break
       }
       case 'decision.requested': {
@@ -739,6 +801,16 @@ export class ProjectStore {
       case 'inbox.acked': {
         const current = project.cursors.get(event.key) ?? 0
         project.cursors.set(event.key, Math.max(current, event.cursor))
+        this.markSteers(project, event.key, event.cursor, event.at)
+        break
+      }
+      case 'steer.delivered':
+      case 'steer.processed':
+      case 'steer.discarded': {
+        // Ticket #8: a steer's receipt. delivered = handed to the running session, processed = DSH claimed the step
+        // that carried it, discarded = DSH dropped it from the inbox (it is given back to the wake loop).
+        const receipt = project.steers.get(event.messageId) ?? {}
+        project.steers.set(event.messageId, { ...receipt, state: event.type.slice(6), at: event.at, key: event.key, seq: event.seq, sessionId: event.sessionId })
         break
       }
       case 'tool.called': {
@@ -748,21 +820,43 @@ export class ProjectStore {
         project.toolCalls.set(event.key, count)
         break
       }
+      case 'turn.started': {
+        // Ticket #6: a woken turn is in flight for this key. It survives a restart until turn.ended / turn.failed / turn.cut.
+        project.inflight.set(event.key, {
+          key: event.key, sessionId: event.sessionId, through: Number.isSafeInteger(event.through) ? event.through : 0,
+          addressed: event.addressed === true, adopted: event.adopted === true, replied: event.replied === true,
+          workspace: event.workspace, at: event.at,
+        })
+        break
+      }
+      case 'turn.replied': {
+        const flight = project.inflight.get(event.key)
+        if (flight !== undefined && (event.sessionId === undefined || flight.sessionId === event.sessionId)) flight.replied = true
+        break
+      }
       case 'turn.ended': {
         project.turns.set(event.key, {
           at: event.at, silent: event.silent === true, nudged: event.nudged === true, unanswered: event.unanswered === true,
-          failed: event.failed === true, error: event.error,
+          failed: event.failed === true, error: event.error, ...(event.cursor > 0 ? { cursor: event.cursor } : {}),
         })
+        // One event both acknowledges what the answered turn saw and closes it: a crash can no longer leave items acked with no ending.
+        if (Number.isSafeInteger(event.cursor) && event.cursor > 0) {
+          project.cursors.set(event.key, Math.max(project.cursors.get(event.key) ?? 0, event.cursor))
+          this.markSteers(project, event.key, event.cursor, event.at)
+        }
+        project.inflight.delete(event.key)
         break
       }
       case 'turn.failed': {
         // A failed wake, recorded separately so Mira can see it as an observation.
         project.turns.set(event.key, { at: event.at, silent: false, nudged: false, failed: true, error: event.error })
+        project.inflight.delete(event.key)
         break
       }
       case 'turn.cut': {
         // Ended by its computer (paused, asleep, its program restarted), not by the work: it is taken up again.
         project.turns.set(event.key, { at: event.at, silent: false, nudged: false, failed: false, cut: true, error: event.error })
+        project.inflight.delete(event.key)
         break
       }
       case 'memory.updated': {

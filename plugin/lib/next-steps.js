@@ -255,10 +255,10 @@ export class NextSteps {
     return { items, text: lines.join('\n'), open, setAside }
   }
 
-  /** One look-over if one is due. Never throws: a failure is logged and retried later. */
-  async tick() {
+  /** One look-over if one is due. `force` (an owner-triggered run) skips the quiet-hours, interval, fingerprint and backoff gates and rethrows a failure so the background job records it; the timer path never throws. */
+  async tick({ force = false } = {}) {
     if (this.busy) return { added: 0 }
-    const due = this.due()
+    const due = force ? { ok: true, room: Math.max(0, Math.min(MAX_NEW_PER_RUN, MAX_OPEN - this.mine().length)) } : this.due()
     if (!due.ok) return { added: 0, why: due.why }
     this.busy = true
     const fingerprint = this.fingerprint()
@@ -287,6 +287,7 @@ export class NextSteps {
     } catch (error) {
       this.failedAt = this.now()
       this.logger?.warn?.('mira-projects: 巡看没有写成', error)
+      if (force) throw error
       return { added: 0, error: String(error?.message ?? error) }
     } finally { this.busy = false }
   }

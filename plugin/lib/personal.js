@@ -6,7 +6,7 @@ import { HUB_ID } from './hub.js'
 import { MIRA, STARTER_MEMBERS } from './store.js'
 import { STATE_LABEL } from './protocol.js'
 import { PersonalSearchIndex, searchText } from './personal-search-index.js'
-import { findAssistant, modelLabel, pickModel } from './members.js'
+import { findAssistant, modelLabel, pickModel, sameSelection } from './members.js'
 import { landingNote } from './worktrees.js'
 import { feishuConversations, own as ownWords, speakerOf } from './followups.js'
 
@@ -26,9 +26,9 @@ const time = value => {
 }
 
 export class PersonalMira {
-  constructor(hubStore, driver, projects, projectActions, { observations, connectors, retention, gitlab } = {}) {
+  constructor(hubStore, driver, projects, projectActions, { observations, connectors, retention, gitlab, shots } = {}) {
     this.hubStore = hubStore;this.driver = driver;this.projects = projects;this.projectActions = projectActions;this.gitlab = gitlab
-    this.observations = observations;this.connectors = connectors
+    this.observations = observations;this.connectors = connectors;this.shots = shots
     if (this.hub.personalVersion !== 2) hubStore.append(HUB_ID, { type: 'personal.protocol', version: 2 })
     this.index = new PersonalSearchIndex(this)
     this.retention = retention;retention?.attach(this)
@@ -96,6 +96,12 @@ export class PersonalMira {
         text = event.text;trust = event.trust;title = event.title || event.app || '设备观察';break
       case 'observation.summary':
         text = event.text;trust = event.trust;title = event.title;break
+      case 'shot.matched': {
+        // The text read from a screenshot lives beside the picture, is searchable only while kept, and clears with it.
+        // The match record itself stays as history in the log (app and time, no screen text).
+        const read = this.shots?.read(event.shotId) ?? {}
+        text = read.text || '';trust = 'external';title = `截图：${read.title || event.app || event.shotId}`;break
+      }
       case 'message.posted':
         if (project.hub && event.author?.kind !== 'human') return null
         text = event.text;trust = event.trust ?? 'relay';title = event.author?.kind === 'human' ? '用户消息' : '项目回复';break
@@ -127,6 +133,7 @@ export class PersonalMira {
     const newer = event.type === 'observation.summary' ? this.observations?.summaries.get(event.windowId) : null
     const retention = project.hub ? this.retention?.sourceStatus(event) : null
     return { ref: `${project.id}#${event.seq}`, kind: event.type, source: event.source ?? null, title, text: (text || '').slice(0, 20000), truncated: (text || '').length > 20000, trust,
+      ...(event.type === 'shot.matched' && this.shots?.read(event.shotId) ? { media: { url: `/api/mira-projects/shot/image?id=${event.shotId}`, mime: event.mime } } : {}),
       ...(observation ? { media: observation.media, mediaState: observation.mediaState, mediaExpiresAt: observation.mediaExpiresAt, source: observation.source, clockSkewMs: observation.clockSkewMs, localSeq: observation.localSeq, sourceRefs: event.refs ?? [], summaryVersion: event.version ?? null } : {}),
       ...(event.type === 'pc.activity' ? { sourceRefs: [...new Set(event.activities.flatMap(a => a.refs))], summaryVersion: event.version } : {}),
       ...(event.type === 'connector.record' && this.connectors ? { sourceState: this.connectors.isCurrent(event) ? 'current' : this.connectors.records.get(event.connectorId + '|' + event.externalId)?.deleted ? 'deleted' : 'historical' } : {}),
@@ -417,7 +424,8 @@ export class PersonalMira {
       configured: member.modelSelection ?? null, running: driver.memberModel(project, member.id) })
     return {
       default: catalog.default ?? null,
-      groups: (catalog.groups ?? []).map(g => ({ id: g.id, name: g.name ?? g.id, models: g.models.map(m => ({ id: m.id, name: m.name ?? m.id })) })),
+      groups: (catalog.groups ?? []).map(g => ({ id: g.id, name: g.name ?? g.id, models: g.models.map(m => ({ id: m.id, name: m.name ?? m.id,
+        ...(m.description !== undefined ? { description: m.description } : {}), ...(m.badge !== undefined ? { badge: m.badge } : {}), ...(m.reasoning ? { reasoning: m.reasoning } : {}) })) })),
       agents: [row(this.hub, this.hub.members.find(m => m.id === MIRA), this.driver, null),
         ...[...this.projects.projects.values()].filter(p => !p.hub).flatMap(p => p.members.filter(m => m.kind === 'assistant' && m.active !== false).map(m => row(p, m, this.projectActions.driver, p.id)))],
       // The owner's model strategy in their own words: '' for the personal assistant, then each project by id.
@@ -429,19 +437,20 @@ export class PersonalMira {
    * Point one assistant at a model DSH offers, or back to DSH's default; no project means Mira herself. Running sessions
    * switch on their next step. From Mira's tool it cites the owner's own words and shows as 「已执行」; from the page it is the owner's own act.
    */
-  async setModel({ projectId, member: ref, provider, model }, { messageId } = {}) {
+  async setModel({ projectId, member: ref, provider, model, reasoningEffort }, { messageId } = {}) {
     if (messageId !== undefined) messageId = this.ownerWords(messageId).id
     if (!projectId && ref && String(ref).trim().toLowerCase() !== MIRA) throw new Error('改项目里助理的模型要给 project_id；不给 project_id 只改你自己')
     const project = projectId ? this.projects.projects.get(projectId) : this.hub
     if (!project || (projectId && project.hub)) throw new Error('没有这个项目')
     const member = projectId ? findAssistant(project, ref) : project.members.find(m => m.id === MIRA)
     const catalog = await this.projectActions.driver.modelCatalog()
-    const selection = pickModel(catalog, { provider, model })
-    const label = modelLabel(catalog, selection), who = projectId ? `「${project.name}」的${member.name}` : '个人助理（你自己）'
+    const selection = pickModel(catalog, { provider, model, reasoningEffort })
+    const label = modelLabel(catalog, selection) + (selection?.reasoningEffort ? `（推理强度 ${selection.reasoningEffort}）` : ''), who = projectId ? `「${project.name}」的${member.name}` : '个人助理（你自己）'
     const current = member.modelSelection ?? null
-    if (current?.provider === selection?.provider && current?.model === selection?.model) return { ok: true, unchanged: true, text: `${who}已经配置为 ${label}` }
+    if (sameSelection(current, selection)) return { ok: true, unchanged: true, text: `${who}已经配置为 ${label}` }
     ;(projectId ? this.projects : this.hubStore).append(project.id, { type: 'member.model', memberId: member.id, modelSelection: selection,
       by: messageId !== undefined ? { kind: 'assistant', id: MIRA } : { kind: 'human', id: 'owner' }, ...(messageId !== undefined ? { sourceMessageId: messageId } : {}) })
+    ;(projectId ? this.projectActions.driver : this.driver).syncModel?.(project.id, member.id)
     if (messageId === undefined) return { ok: true, memberId: member.id, modelSelection: selection }
     return { ...this.recordAction({ kind: 'model', text: projectId ? `把${who}换成了 ${label}` : `把我自己的模型换成了 ${label}`, sub: '下一步起生效，不换会话；正在跑的这一步会先跑完', projectId: projectId ?? null, messageId }),
       effect: `${who}已开着的会话（包括进行中的任务）下一步就用 ${label}，不需要新任务或新会话；正在跑的这一步先跑完。` }
@@ -505,8 +514,22 @@ function listed(projects) {
 /**
  * DSH's own tools personal Mira may use besides hers: look things up on the web and arrange her own later turns.
  * Commands and file writes stay with project executors, since she reads untrusted Feishu and screen text.
+ * Names follow DSH 0.3's catalog (schedule_view / schedule_edit).
  */
-export const PERSONAL_NATIVE_TOOLS = ['web_search', 'web_fetch', 'schedule_list', 'schedule_create', 'schedule_update', 'schedule_delete']
+export const PERSONAL_NATIVE_TOOLS = ['web_search', 'web_fetch', 'schedule_list', 'schedule_create', 'schedule_view', 'schedule_edit']
+
+/**
+ * DSH's own tools personal Mira must never see. Listed explicitly because under DSH 0.3's PTC root
+ * `ctx.tools.getAll()` only lists the reserved `run_code` program entry, so diffing offered tools misses all of them;
+ * `run_code` itself must never be named to `restrict()` (DSH throws and the guard would never install). The guard below
+ * stays the final allow-list for offered-but-unlisted tools and for tools called from a PTC program.
+ */
+export const PERSONAL_DENIED_NATIVE_TOOLS = [
+  'apply_patch', 'ask_user_question', 'bash', 'cancel_wake', 'cordis_inspect', 'create_goal', 'edit', 'get_goal', 'glob', 'grep',
+  'inbox_read', 'job_kill', 'job_list', 'job_output', 'list_agents', 'list_subagent_models', 'memory_note', 'memory_read',
+  'memory_write', 'message_thread', 'open_thread', 'plugin_manager', 'present', 'react', 'read', 'read_image', 'read_thread',
+  'schedule_wake', 'send_message', 'skill', 'subagent', 'subagent_fork', 'todo_write', 'update_goal', 'wait_agent', 'workflow', 'write',
+]
 
 /** True when `filePath` is an absolute path to an existing file inside `root`, after resolving `..` and symlinks. */
 function insideRoot(filePath, root) {
@@ -524,10 +547,13 @@ function insideRoot(filePath, root) {
  */
 export function restrictPersonalAgent(agent, hubTools, attachmentRoot) {
   const allowed = new Set([...hubTools, ...PERSONAL_NATIVE_TOOLS, ...(attachmentRoot ? ['read'] : [])])
-  agent.ctx.tools.presentAs('native')
-  const denied = agent.ctx.tools.schemas().map(t => t.name).filter(name => !allowed.has(name))
-  if (denied.length) agent.ctx.tools.restrict({ deny: denied })
+  // Offered tools the diff can see (plugin project tools, any future native tool on the native root) plus the explicit list.
+  const offered = agent.ctx.tools.getAll().map(t => t.name).filter(name => name !== 'run_code' && !allowed.has(name))
+  const denied = [...new Set([...offered, ...PERSONAL_DENIED_NATIVE_TOOLS.filter(name => !allowed.has(name))])]
+  agent.ctx.tools.restrict({ deny: denied })
   agent.ctx.tools.guard(exec => {
+    // `run_code` is the PTC program entry, not a tool Mira chose; the tools the program calls are guarded on their own names.
+    if (exec.name === 'run_code') return
     if (!allowed.has(exec.name)) return '个人助理不直接跑命令或改文件；要动手的事用 hub_task_open 交给项目，或由用户操作'
     if (exec.name === 'read' && !insideRoot(exec.arguments?.file_path, attachmentRoot)) return `个人助理只能读用户发给她的附件（消息里给出的保存路径，绝对路径）；${hubTools.has('hub_mac_files') ? '用户自己电脑上的文件用 hub_mac_files 读，' : ''}别的文件交给项目执行者去读`
   })

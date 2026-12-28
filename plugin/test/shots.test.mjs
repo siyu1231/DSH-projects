@@ -53,7 +53,7 @@ test('a shot is kept, matched once, and the match records only checked places', 
   assert.match(f.calls[0].input, /定价：基础版 49 元/)
   const files = readdirSync(join(f.root, 'shots'))
   assert.deepEqual(files.sort(), [out.id + '.json', out.id + '.png'], 'the picture, and the text read from it for a later question')
-  for (const file of files) assert.equal(statSync(join(f.root, 'shots', file)).mode & 0o777, 0o600)
+  if (process.platform !== 'win32') for (const file of files) assert.equal(statSync(join(f.root, 'shots', file)).mode & 0o777, 0o600)
   const ev = f.hub().events.findLast(e => e.type === 'shot.matched')
   assert.equal(ev.why, '同一篇文章')
   assert.equal(ev.text, undefined, 'the text read from the screen is not kept in the log')

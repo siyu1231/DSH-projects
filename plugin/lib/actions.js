@@ -14,7 +14,7 @@ import { ownerIcon } from './project-icons.js'
 import { EXTERNAL_PROVIDERS, RUNTIME_LABELS, runnerSlot } from './external-runtime.js'
 import { COMPUTER_PLATFORMS, HOST, placeOf } from './computers.js'
 import { normalizeGitlab } from './gitlab.js'
-import { normalizeMembers } from './members.js'
+import { normalizeMembers, reasoningEffortOf, sameSelection, selectionOf } from './members.js'
 
 const MAX_TEXT = 20_000
 const NOTIFY_COORDINATOR = new Set(['review_ready', 'failed', 'done', 'blocked'])
@@ -193,7 +193,11 @@ export class Actions {
     const selected = members.filter(m => m.active !== false && m.modelSelection).map(m => m.modelSelection)
     if (selected.length) {
       const catalog = await this.driver.modelCatalog()
-      for (const route of selected) if (!catalog.groups?.some(g => g.id === route.provider && g.models.some(m => m.id === route.model))) throw new Error(`模型不可用：${route.provider}/${route.model}；请从当前模型列表选择`)
+      for (const route of selected) {
+        const model = catalog.groups?.find(g => g.id === route.provider)?.models.find(m => m.id === route.model)
+        if (!model) throw new Error(`模型不可用：${route.provider}/${route.model}；请从当前模型列表选择`)
+        reasoningEffortOf(model, route.reasoningEffort)
+      }
     }
     checkRevision()
     const removed = project.members.filter(m => m.active !== false && !members.some(next => next.id === m.id && next.active !== false))
@@ -204,6 +208,8 @@ export class Actions {
     }
     const keys = [...project.threads.values()].filter(t => !t.resolved && t.state !== 'done').map(t => workerKey(t.id))
     const event = this.commit(project.id, { type: 'project.configured', name: title, instructions, members, by: { kind: 'human', id: 'owner' }, to: ['coordinator', MIRA, ...keys] }, 'configuration')
+    // A changed member model or reasoning level reaches the live sessions from their next step.
+    for (const thread of project.threads.values()) this.driver.syncModel?.(project.id, workerKey(thread.id))
     return { ok: true, configRevision: event.seq }
   }
 
@@ -279,18 +285,21 @@ export class Actions {
     if (fresh.length) this.store.append(projectId, { type: 'thread.read', threadId, paths: fresh })
   }
 
-  async setTaskModel({ projectId, threadId, provider, model }) {
+  async setTaskModel({ projectId, threadId, provider, model, reasoningEffort }) {
     const { thread } = this.ownedTask(projectId, threadId)
     let selection = null
     if (model !== 'default') {
       if (typeof provider !== 'string' || typeof model !== 'string' || !provider || !model) throw new Error('要选一个模型')
       const catalog = await this.driver.modelCatalog()
-      if (!catalog.groups?.some(g => g.id === provider && g.models.some(m => m.id === model))) throw new Error(`模型不可用：${provider}/${model}；请从当前模型列表选择`)
-      selection = { provider, model }
+      const offered = catalog.groups?.find(g => g.id === provider)?.models.find(m => m.id === model)
+      if (!offered) throw new Error(`模型不可用：${provider}/${model}；请从当前模型列表选择`)
+      const effort = reasoningEffortOf(offered, reasoningEffort)
+      selection = selectionOf({ provider, model, reasoningEffort: effort })
     }
     const before = thread.modelSelection ?? null
-    if (before?.provider === selection?.provider && before?.model === selection?.model) return { ok: true, unchanged: true, modelSelection: before }
+    if (sameSelection(before, selection)) return { ok: true, unchanged: true, modelSelection: before }
     this.store.append(projectId, { type: 'thread.model', threadId, modelSelection: selection, by: { kind: 'human', id: 'owner' } })
+    this.driver.syncModel?.(projectId, workerKey(threadId))
     return { ok: true, modelSelection: selection }
   }
 
@@ -590,7 +599,7 @@ export class Actions {
       author: { kind: 'human', id: 'owner' }, trust: 'principal', text: content, mentions: [], to: [], native: true, digest: true,
       ...(attachments.length ? { attachments } : {}),
     }, 'message')
-    return { messageId: event.messageId }
+    return { messageId: event.messageId, seq: event.seq }
   }
 
   /**
@@ -728,13 +737,10 @@ export class Actions {
     return { ok: true, projectId, name: project.name, pausedAutomations: [...project.automations.values()].filter(task => task.status === 'paused').length }
   }
 
-  ownerUpdateThread({ projectId, threadId, resolved, state, title }) {
+  ownerUpdateThread({ projectId, threadId, resolved, state, title, brief, priority, assignee }) {
     const project = this.store.get(projectId)
     if (!project.threads.has(threadId)) throw new Error('没有这个线程')
     const thread = project.threads.get(threadId)
-    if (project.members.find(m => m.id === thread.assignee)?.active === false && (
-      (state !== undefined && !['done', 'failed'].includes(state)) || (resolved === false && thread.state !== 'done')
-    )) throw new Error('这位成员已移出项目；需要继续工作请新开线程交给在职成员')
     const patch = {}
     if (typeof resolved === 'boolean') patch.resolved = resolved
     // The owner may rename a task (Claude Projects: rename a thread). One line, at most 80 characters.
@@ -743,6 +749,25 @@ export class Actions {
       if (!name || name.length > 80) throw new Error('任务名要写一行字，最多 80 个字')
       if (name !== thread.title) patch.title = name
     }
+    if (brief !== undefined) {
+      if (typeof brief !== 'string') throw new Error('任务说明最多 20000 字')
+      const clean = brief.trim()
+      if (clean.length > MAX_TEXT) throw new Error('任务说明最多 20000 字')
+      if (clean !== (thread.brief ?? '')) patch.brief = clean
+    }
+    if (priority !== undefined) {
+      if (!PRIORITIES.includes(priority)) throw new Error('priority 只能是 P0 到 P3')
+      if (priority !== thread.priority) patch.priority = priority
+    }
+    if (assignee !== undefined) {
+      const member = typeof assignee === 'string' && assignee.trim() !== '' ? this.store.memberByName(project, assignee.trim()) : undefined
+      if (member === undefined || member.role !== 'worker') throw new Error('只能把任务交给项目里的执行者成员')
+      if (member.id !== thread.assignee) patch.assignee = member.id
+    }
+    const effectiveAssignee = patch.assignee ?? thread.assignee
+    if (project.members.find(m => m.id === effectiveAssignee)?.active === false && (
+      (state !== undefined && !['done', 'failed'].includes(state)) || (resolved === false && thread.state !== 'done')
+    )) throw new Error('这位成员已移出项目；需要继续工作请新开线程交给在职成员')
     if (state !== undefined) {
       if (!THREAD_STATES.includes(state)) throw new Error('状态无效')
       patch.state = state
@@ -757,6 +782,32 @@ export class Actions {
     // Without GitLab, acceptance commits the task's worktree on its own branch (worktrees.js land).
     if (accepting) this.workspaces.land(project, thread)
     return { ok: true }
+  }
+
+  /** The owner opens a task from the web UI. Recorded as theirs and never wakes a worker: the project persists it and the board, list and editor all read the same thread. */
+  ownerOpenThread({ projectId, title, brief, priority, assignee }) {
+    const project = this.store.get(projectId)
+    const name = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : ''
+    if (!name || name.length > 80) throw new Error('任务名要写一行字，最多 80 个字')
+    if (brief !== undefined && typeof brief !== 'string') throw new Error('任务说明最多 20000 字')
+    const cleanBrief = (brief ?? '').trim()
+    if (cleanBrief.length > MAX_TEXT) throw new Error('任务说明最多 20000 字')
+    const level = priority ?? 'P2'
+    if (!PRIORITIES.includes(level)) throw new Error('priority 只能是 P0 到 P3')
+    let member
+    if (typeof assignee === 'string' && assignee.trim() !== '') {
+      member = this.store.memberByName(project, assignee.trim())
+      if (member === undefined || member.role !== 'worker') throw new Error('只能把任务交给项目里的执行者成员')
+    } else {
+      member = this.executorOf(project)
+    }
+    const threadId = this.store.newThreadId()
+    // No recipients and no chat card: an owner-made task is a record to track, not a prompt for an assistant.
+    this.store.append(project.id, {
+      type: 'thread.opened', threadId, title: name, brief: cleanBrief, assignee: member.id, priority: level,
+      openedBy: { kind: 'human', id: 'owner' }, cited: [], repository: project.repository ?? null, repositoryBound: true, to: [],
+    })
+    return { threadId, assignee: member.id, assigneeName: member.name }
   }
 
   /** The owner asks Mira to tidy up now (or the host asks for the morning card). */
