@@ -41,8 +41,11 @@ run's own npm cache; a warm host Docker layer cache only speeds up image creatio
 # lane self-test: pure Node built-ins, Docker not touched, only os.tmpdir() temp fixtures
 E:\code\tools\node-v24.22.3-win-x64\node.exe --test scripts/verify/verify.test.mjs
 
+# retentive archive (manifest + SHA-256, excludes regenerable installs; original kept)
+E:\code\tools\node-v24.22.3-win-x64\node.exe scripts/archive-evidence.mjs <run-id>
 # explicit cleanup of one retained run directory (never runs automatically)
-E:\code\tools\node-v24.22.3-win-x64\node.exe scripts/verify/cleanup.mjs <run-id>
+E:\code\tools\node-v24.22.3-win-x64\node.exe scripts/cleanup.mjs run <run-id>
+# see docs/agents/guardrails.md for worktree/evidence/archive/temp targets and safety rules
 ```
 
 The committed baseline record of the first passing run is in
@@ -253,6 +256,45 @@ The record for the final fresh run contains, at minimum:
   proves it (inspect/mountinfo/teardown evidence, diff scope, or host-write audit), not just a claim.
 - **Residual risk**: the real DSH Desktop shell was not launched; desktop coverage is shared code
   plus unit tests only.
+
+## Debug replay of one retained step (not acceptance)
+
+`scripts/verify/debug.mjs` is a restricted debugging aid for a finished run that still has its
+retained install, plugin, harness, config and profile. It never replaces a fresh full
+`verify.mjs` run: its output is marked `debug:true`, `acceptance:false`, status only
+`debug-passed` or `debug-failed`.
+
+```powershell
+E:\code\tools\node-v24.22.3-win-x64\node.exe scripts/verify/debug.mjs --help
+E:\code\tools\node-v24.22.3-win-x64\node.exe scripts/verify/debug.mjs --list
+E:\code\tools\node-v24.22.3-win-x64\node.exe scripts/verify/debug.mjs <run-id> <step>
+```
+
+Each invocation creates a fresh `.verify/debug/<debug-id>/run`, clones the retained installation,
+plugin, harness, config and DSH_HOME profile configuration, and resets product runtime data
+(projects, sessions, storages, logs, evidence, control and mock state). It builds its own
+labelled image and starts its own labelled, unprivileged, read-only container with only that
+debug run mounted at `/verify`. The original run is only read; the original run.json and evidence
+are not modified. On exit, only this invocation's labelled container and image are removed; the
+debug output stays in `.verify/debug/<debug-id>/debug.json`, `evidence/` and `logs/`. Launch
+tokens and session cookies are redacted from persisted debug records.
+
+Supported standalone steps: `http-route-roundtrip`, `web-restart`, `gitlab-integration`,
+`device-observation-computers`, `external-runners`, `startup-log-check`, `isolation-evidence`.
+The browser scenarios create their own fresh projects/tasks and may take as long as their normal
+run counterparts; `external-runners` performs two real Web restarts. Every other verify step is
+explicitly rejected with a reason (non-zero exit): bootstrap/install steps cannot be replayed
+standalone, most earlier steps need in-process shared state or ids from preceding steps, and
+after-restart/file/connector/model snapshots depend on scenario snapshots that are not
+reconstructable. There is no silent fallback or fake success.
+
+Limits: debug runs the retained snapshot, not uncommitted edits in the current worktree;
+archives that exclude the install cannot be replayed; debug output is not evidence for
+acceptance. Use `scripts/cleanup.mjs` only for owned regenerable data. The replay self-tests
+(`scripts/verify/debug.test.mjs`) use temporary fixtures and fake Docker only. A real smoke on
+Node 24.22.3 / DSH 0.3.0-rc.5 covered `http-route-roundtrip` and `web-restart`; the browser-based
+supported steps reuse the full-lane scenarios but were not separately smoke-run through this
+restricted entry point.
 
 ## Baseline for later tickets
 
