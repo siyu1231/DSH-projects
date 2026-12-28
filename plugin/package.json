@@ -44,7 +44,9 @@
     }
   },
   "scripts": {
-    "test": "node --experimental-sqlite --import ./test/setup.mjs --test test/*.test.mjs"
+    "test": "npm run test:unit",
+    "test:unit": "node ../scripts/run-plugin-tests.mjs",
+    "test:legacy-device-bridge": "node --experimental-sqlite --import ./test/setup.mjs --test test/device-bridge.test.mjs test/device-driver.test.mjs"
   },
   "dependencies": {
     "@botiverse/oar": "0.131.0",

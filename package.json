@@ -1,0 +1,20 @@
+{
+  "name": "dsh-projects-repo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "check:verify": "node scripts/check.mjs verify",
+    "check:plugin": "node scripts/check.mjs plugin",
+    "check:lint": "node scripts/check.mjs lint",
+    "check:diff": "node scripts/check.mjs diff",
+    "lint": "eslint plugin/lib plugin/test scripts eslint.config.js"
+  },
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1"
+  },
+  "devDependencies": {
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1"
+  }
+}
