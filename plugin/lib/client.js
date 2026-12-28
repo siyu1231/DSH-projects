@@ -2508,6 +2508,21 @@ window.__ModuleLoader__.load({
 
 		// ---------------------------------------------------------------- left column (every screen)
 
+		/** Footer button: swaps the workspace list between Mira's projects and DSH's native browser. */
+		function WorkspaceSwitch({ wide }) {
+			const [native, setNative] = useState(false);
+			const label = native ? "项目视图" : "DSH 工作区";
+			const switchLabel = native ? "切换到项目列表" : "切换到 DSH 原生工作区";
+			const toggle = () => {
+				const next = !native;
+				setNative(next);
+				if (next) shell.showNative?.(); else shell.showNav?.();
+			};
+			return h("button", { type: "button", className: "mp-ws-switch" + (wide ? "" : " mp-ws-switch-rail"), "data-mira-workspace-switch": "", "aria-label": switchLabel, title: switchLabel, onClick: toggle },
+				h(Icon, { name: native ? "spark" : "folder", size: wide ? 16 : 18 }),
+				wide ? h("span", { className: "mp-ws-switch-label" }, label) : null);
+		}
+
 		function WorkspaceProjects({ wide }) {
 			// A sub-agent counts as the Session that sent it out, so the place it belongs to stays marked.
 			const snap = useSnapshot(), hash = useRoute(), onScreen = useOnScreenSession(), here = useRootSession(onScreen);
@@ -5676,6 +5691,11 @@ body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.m
 .mp-nav-scrim{position:absolute;inset:0;border:0;background:rgba(0,0,0,.16);z-index:11;cursor:pointer}
 .mp-nav-toggle:focus-visible,.mp-workspaces button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,var(--rx-blue-9));outline-offset:1px}
 /* Scoped workspace browser uses DSH tokens, with no vertical divider or rail. */
+.mp-ws-switch{all:unset;box-sizing:border-box;display:inline-flex;align-items:center;gap:8px;flex:none;width:100%;height:42px;margin:8px 0 0;padding:0 8px;border-radius:12px;color:var(--dsw-alias-label-primary);font-family:inherit;font-size:14px;cursor:pointer;overflow:hidden}
+.mp-ws-switch:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.mp-ws-switch:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,var(--rx-blue-9));outline-offset:1px}
+.mp-ws-switch-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-ws-switch-rail{width:36px;height:36px;margin:0;padding:0;justify-content:center;border-radius:50%}
 .mp-workspaces{padding:8px 12px;overflow:auto;min-height:0;flex:1;font-size:14px;color:var(--dsw-alias-label-primary);font-family:var(--dsw-font-family,inherit);line-height:24px}
 .mp-workspaces button{all:unset;box-sizing:border-box;cursor:pointer;border-radius:8px;display:flex;align-items:center;gap:8px;min-height:32px;min-width:0}
 .mp-workspaces button:hover{background:var(--dsw-alias-interactive-bg-hover)}
@@ -6690,6 +6710,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 				shell.showNav();
 				return () => { shell.showNative(); shell.showNav = null; shell.showNative = null; };
 			}), "mira-projects: left column");
+			ctx.effect(() => ctx.slots.inject("sidebar.footer.action", () => ctx.slots.register({ name: "sidebar.footer.action", id: "mira-workspace-switch" }, WorkspaceSwitch)), "mira-projects: workspace switch");
 
 			ctx.effect(() => ctx.slots.inject("main", () => {
 				const dispose = ctx.slots.register({ name: "main", key: PANEL_ID, locale: NS }, ProjectsPage);
