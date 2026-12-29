@@ -898,10 +898,17 @@ window.__ModuleLoader__.load({
 
 		// ------------------------------------------------------------------ project list + dock
 
+		// DSH's own directory picker: the desktop preload bridge first, then uiWorkspace (same order as DSH's native flow).
+		async function pickProjectDirectory(workspace) {
+			const desktop = globalThis.__DSH_DIRECTORY_PICKER__;
+			return desktop ? desktop.pick() : workspace.pickDirectory();
+		}
+
 		function CreateProject({ onCreated, onCancel }) {
 			const [name, setName] = useState("");
 			const [instructions, setInstructions] = useState("");
 			const [cwd, setCwd] = useState("");
+			const [picking, setPicking] = useState(false);
 			const [isolated, setIsolated] = useState(true);
 			const [gitlabEnabled, setGitlabEnabled] = useState(false);
 			const [gitlabUrl, setGitlabUrl] = useState("");
@@ -912,16 +919,29 @@ window.__ModuleLoader__.load({
 			const [error, setError] = useState(null);
 			const submit = async (event) => {
 				event.preventDefault();
-				if (!name.trim()) return;
+				if (!name.trim() || picking) return;
 				setBusy(true); setError(null);
 				try { const res = await act("createProject", { name: name.trim(), instructions, cwd, workspaceMode: gitlabEnabled ? "worktree" : isolated ? "auto" : "shared", ...(gitlabEnabled ? { gitlab: { url: gitlabUrl, project: gitlabProject, targetBranch, tokenEnv } } : {}) }); onCreated(res.projectId); }
 				catch (e) { setError(e.message); }
 				finally { setBusy(false); }
 			};
+			const pickDirectory = async () => {
+				setPicking(true); setError(null);
+				try {
+					const picked = await pickProjectDirectory(shell.workspace);
+					if (picked) setCwd(picked);
+				} catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+				finally { setPicking(false); }
+			};
 			return h("form", { className: "mp-create", onSubmit: submit, style: { maxHeight: "78vh", overflowY: "auto" } },
 				h("label", null, "项目名", h("input", { value: name, autoFocus: true, maxLength: 80, onChange: (e) => setName(e.target.value), placeholder: "例如：官网改版" })),
 				h("label", null, "项目说明（可选）", h("textarea", { value: instructions, rows: 3, onChange: (e) => setInstructions(e.target.value), placeholder: "所有助理都会读到：目标、约束、代码在哪" })),
-				h("label", null, "项目目录（可选）", h("input", { value: cwd, onChange: (e) => setCwd(e.target.value), placeholder: "执行者在这个文件夹里干活，例如 ~/Projects/官网", spellCheck: false })),
+				h("div", { className: "mp-field" },
+					h("span", null, "项目目录（可选）"),
+					h("div", { className: "mp-dir-pick" },
+						h("span", { className: "mp-dir-path" + (cwd ? "" : " mp-dir-empty"), title: cwd || undefined }, cwd || "未选择目录"),
+						h(Btn, { disabled: busy || picking, onClick: pickDirectory }, picking ? "选择中…" : cwd ? "重新选择" : "选择目录"),
+						cwd ? h(Btn, { quiet: true, disabled: busy || picking, onClick: () => setCwd("") }, "清除") : null)),
 				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: isolated, disabled: gitlabEnabled, onChange: e => setIsolated(e.target.checked) }), "每个任务用自己的工作副本（Git 项目）"),
 				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: gitlabEnabled, onChange: e => { setGitlabEnabled(e.target.checked); if (e.target.checked) setIsolated(true); } }), "交付时在 GitLab 提合并请求，验收后合并"),
 				gitlabEnabled ? h("div", { className: "mp-gitlab-setup" },
@@ -930,11 +950,11 @@ window.__ModuleLoader__.load({
 					h("label", null, "目标分支", h("input", { required: true, value: targetBranch, onChange: e => setTargetBranch(e.target.value) })),
 					h("label", null, "服务端凭据变量名", h("input", { required: true, value: tokenEnv, onChange: e => setTokenEnv(e.target.value), spellCheck: false })),
 					h("p", { className: "mp-create-note" }, "填服务端环境变量的名字，密钥本身不进页面。交付时提交并推送这个任务的分支，验收认的是那一次提交。")) : null,
-				h("p", { className: "mp-create-note" }, "建好后，在项目里说一句要做什么：项目助理先问清楚，再开任务交给执行者。执行用的模型可以在任务里换。不填目录时，会新建一个同名工作区。"),
+				h("p", { className: "mp-create-note" }, "建好后，在项目里说一句要做什么：项目助理先问清楚，再开任务交给执行者。执行用的模型可以在任务里换。不选目录时，会新建一个同名工作区。"),
 				error ? h("div", { className: "mp-error" }, error) : null,
 				h("div", { className: "mp-create-bar" },
 					onCancel ? h(Btn, { quiet: true, onClick: onCancel }, "取消") : null,
-					h("button", { type: "submit", className: "mp-btn mp-btn-primary", disabled: busy || !name.trim() }, busy ? "创建中" : "创建项目")));
+					h("button", { type: "submit", className: "mp-btn mp-btn-primary", disabled: busy || picking || !name.trim() }, busy ? "创建中" : "创建项目")));
 		}
 
 		function ProjectSettings({ project, onClose }) {
@@ -5998,6 +6018,10 @@ body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.m
 .mp-create input,.mp-create textarea,.mp-create select{font:inherit;font-weight:400;color:var(--fg);background:var(--card);border:.5px solid var(--hair);border-radius:8px;padding:8px 12px;outline:none;resize:vertical}
 .mp-create input:focus,.mp-create textarea:focus{box-shadow:0 0 0 3px var(--fill-medium)}
 .mp-create-note{margin:0;font-size:14px;color:var(--fg-hint);line-height:24px}
+.mp-create .mp-field{display:flex;flex-direction:column;gap:8px;font-size:14px;font-weight:500;color:var(--fg-muted);line-height:24px}
+.mp-create .mp-dir-pick{display:flex;align-items:center;gap:8px;min-width:0}
+.mp-create .mp-dir-path{flex:1;min-width:0;box-sizing:border-box;min-height:32px;line-height:24px;font-weight:400;color:var(--fg);background:var(--card);border:.5px solid var(--hair);border-radius:8px;padding:4px 12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-create .mp-dir-path.mp-dir-empty{color:var(--fg-hint)}
 .mp-create-bar{display:flex;justify-content:flex-end;gap:8px}
 .mp-error{color:var(--danger-strong);font-size:14px;padding:0 12px 8px;line-height:24px}
 .mp-composer .mp-error{padding:0}
@@ -6777,6 +6801,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.quietTurnRule = quietTurnRule;
 		exports.agentChildState = agentChildState; exports.agentChildOwner = agentChildOwner; exports.steerReceiptLabel = steerReceiptLabel;
 		exports.openNativeSession = openNativeSession;
+		exports.pickProjectDirectory = pickProjectDirectory;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		exports.AskMira = AskMira;
