@@ -363,9 +363,12 @@ export class PersonalMira {
     const title = required(name, '项目名', 80)
     const earlier = this.hub.events.findLast(e => e.type === 'personal.action' && e.actionKind === 'project' && e.sourceMessageId === messageId && this.projects.projects.get(e.projectRef)?.name === title)
     if (earlier) return { ok: true, existing: true, projectId: earlier.projectRef }
-    const { projectId } = this.projectActions.createProject({ name: title, instructions, cwd, workspaceMode: 'auto', members: STARTER_MEMBERS })
-    const folder = this.projects.get(projectId).cwd
-    return { ...this.recordAction({ kind: 'project', text: `新建了项目「${title}」`, sub: folder ? `目录 ${folder}` : '没指定目录，用平台给的默认目录', projectId, messageId }), projectId }
+    const finish = ({ projectId }) => {
+      const folder = this.projects.get(projectId).cwd
+      return { ...this.recordAction({ kind: 'project', text: `新建了项目「${title}」`, sub: folder ? `目录 ${folder}` : '没指定目录，用平台给的默认目录', projectId, messageId }), projectId }
+    }
+    const created = this.projectActions.createProject({ name: title, instructions, cwd, workspaceMode: 'auto', members: STARTER_MEMBERS })
+    return created && typeof created.then === 'function' ? created.then(finish) : finish(created)
   }
 
   /**

@@ -343,7 +343,8 @@ function dock(store, driver, hubStore, deviceExecutions) {
   return { cards, waiting, review, working, headline }
 }
 
-export function snapshot(store, driver, projectId, hubStore, devices, deviceExecutions = new Map()) {
+export function snapshot(store, driver, projectId, hubStore, devices, deviceExecutions = new Map(), remotes = new Map()) {
+  const remoteOf = cwd => (typeof cwd === 'string' ? remotes.get(cwd) ?? null : null)
   const projects = [...store.projects.values()]
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map((p) => {
@@ -361,6 +362,7 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
       }))
       return {
         id: p.id, name: p.name, icon: p.icon ?? null, color: p.color ?? null, updatedAt: p.updatedAt, desc: String(p.instructions ?? '').split('\n')[0].slice(0, 120),
+        cwd: p.cwd ?? null, remote: remoteOf(p.cwd),
         chatSessionId: p.sessions.get(COORDINATOR)?.sessionId ?? null,
         working: navigation.filter(t => t.experience.group === 'executing').length,
         waiting: threads.filter(t => t.state === 'blocked').length,
@@ -378,7 +380,7 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
   return {
     ...base,
     project: {
-      id: p.id, name: p.name, icon: p.icon ?? null, color: p.color ?? null, instructions: p.instructions, configRevision: p.configRevision ?? 0, cwd: p.cwd ?? null, workspace: p.workspace, gitlab: p.gitlab,
+      id: p.id, name: p.name, icon: p.icon ?? null, color: p.color ?? null, instructions: p.instructions, configRevision: p.configRevision ?? 0, cwd: p.cwd ?? null, remote: remoteOf(p.cwd), workspace: p.workspace, gitlab: p.gitlab,
       // Keep configured next-wake selection separate from the model actually observed on a request.
       members: p.members.filter(m => m.active !== false).map(m => m.kind === 'assistant'
         ? { ...m, model: driver.memberModel?.(p, m.id) ?? null }
@@ -401,6 +403,20 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
       cards: p.cardOrder.map(id => miraCard(p, p.cards.get(id))),
     },
   }
+}
+
+/** Snapshot with remote mirror display info resolved live at read time; never stored on projects. */
+export async function liveSnapshot(store, driver, projectId, hubStore, devices, deviceExecutions = new Map(), remoteDirectory) {
+  let remotes = new Map()
+  if (remoteDirectory && typeof remoteDirectory.remotesFor === 'function') {
+    try {
+      const resolved = await remoteDirectory.remotesFor([...store.projects.values()].map(p => p.cwd))
+      if (resolved instanceof Map) remotes = resolved
+    } catch {
+      // Remote display is optional: any adapter failure falls back to local paths.
+    }
+  }
+  return snapshot(store, driver, projectId, hubStore, devices, deviceExecutions, remotes)
 }
 
 /**
@@ -486,7 +502,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           if (!waiting) mira?.maybeMorning(project)
         }
         const deviceExecutions = await devices?.executionStates([...store.projects.values()])
-        return view(request, snapshot(store, driver, projectId, hub?.store, devices, deviceExecutions))
+        return view(request, await liveSnapshot(store, driver, projectId, hub?.store, devices, deviceExecutions, actions?.remoteDirectory))
       } catch (error) {
         return json({ error: String(error?.message ?? error) }, 500)
       }
@@ -721,7 +737,10 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
             return json(op === 'grantDevice' ? devices.grant(projectId, input) : devices.revoke(projectId, input))
           }
           // v4: a project from the page starts with the project assistant and Mira only; executors are added per task.
-          case 'createProject': return json(actions.createProject({ ...body, members: STARTER_MEMBERS }))
+          case 'createProject': return json(await actions.createProject({ ...body, members: STARTER_MEMBERS }))
+          case 'remoteDirectoryOverview': return json(await actions.remoteDirectoryOverview())
+          case 'remoteDirectoryBrowse': return json(await actions.remoteDirectoryBrowse({ machineId: body.machineId, path: body.path }))
+          case 'remoteDirectoryChoose': return json(await actions.remoteDirectoryChoose({ machineId: body.machineId, remotePath: body.remotePath }))
           case 'configureProject': return json(await actions.configureProject(body))
           case 'deleteProject': return json(await actions.deleteProject(body))
           case 'restoreProject': return json(actions.restoreProject(body))

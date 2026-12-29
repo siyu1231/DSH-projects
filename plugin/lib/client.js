@@ -898,10 +898,244 @@ window.__ModuleLoader__.load({
 
 		// ------------------------------------------------------------------ project list + dock
 
+		// DSH's own directory picker: the desktop preload bridge first, then uiWorkspace (same order as DSH's native flow).
+		async function pickProjectDirectory(workspace) {
+			const desktop = globalThis.__DSH_DIRECTORY_PICKER__;
+			return desktop ? desktop.pick() : workspace.pickDirectory();
+		}
+
+		function remoteBaseName(value) {
+			const cleaned = String(value || "").replace(/\\/g, "/").replace(/\/+$/, "");
+			const slash = cleaned.lastIndexOf("/");
+			return slash >= 0 ? cleaned.slice(slash + 1) : cleaned;
+		}
+
+		function remoteTabVisible(overview) {
+			return !!(overview && overview.available === true);
+		}
+
+		function filterRemoteOverview(overview, query) {
+			const machines = overview && Array.isArray(overview.machines) ? overview.machines : [];
+			const recentProjects = overview && Array.isArray(overview.recentProjects) ? overview.recentProjects : [];
+			const needle = typeof query === "string" ? query.trim().toLowerCase() : "";
+			if (!needle) return { machines, recentProjects };
+			const byId = new Map(machines.map(machine => [String(machine.id), machine]));
+			const matches = values => values.some(value => typeof value === "string" && value.toLowerCase().includes(needle));
+			return {
+				machines: machines.filter(machine => matches([machine.name, machine.host, machine.username, machine.id])),
+				recentProjects: recentProjects.filter(project => {
+					const machine = project.machineId != null ? byId.get(String(project.machineId)) : null;
+					return matches([project.name, project.alias, remoteBaseName(project.remotePath), project.host, project.username, project.remotePath, project.machineName, machine && machine.name, machine && machine.host, machine && machine.username]);
+				}),
+			};
+		}
+
+		function createProjectPayload({ name, instructions, cwd, isolated, gitlabEnabled, gitlabUrl, gitlabProject, targetBranch, tokenEnv, remote }) {
+			const base = { name: String(name == null ? "" : name).trim(), instructions: instructions == null ? "" : instructions, cwd: cwd == null ? "" : cwd };
+			if (remote) return { ...base, workspaceMode: "shared" };
+			return { ...base, workspaceMode: gitlabEnabled ? "worktree" : isolated ? "auto" : "shared", ...(gitlabEnabled ? { gitlab: { url: gitlabUrl, project: gitlabProject, targetBranch, tokenEnv } } : {}) };
+		}
+
+		function remoteDirectoryText(remote) {
+			if (!remote) return null;
+			return { remote: (remote.machineName || remote.machineId) + "：" + remote.remotePath, mirror: "本机镜像：" + remote.localMirror };
+		}
+
+		function projectDirectoryText(project) {
+			if (!project || typeof project.cwd !== "string" || !project.cwd.trim()) return null;
+			const remote = project.remote;
+			if (remote && typeof remote.remotePath === "string" && remote.remotePath.trim()) {
+				return { primary: (remote.machineName || remote.host || remote.machineId || "远程") + "：" + remote.remotePath, mirror: "本机镜像：" + project.cwd, remote: true };
+			}
+			return { primary: project.cwd, mirror: null, remote: false };
+		}
+
+		function remotePathSuggestions(listing, input) {
+			const items = listing && Array.isArray(listing.items) ? listing.items.filter(item => item && item.type === "dir" && typeof item.path === "string" && item.path) : [];
+			if (!items.length) return [];
+			const raw = String(input == null ? "" : input).trim();
+			const sep = raw.includes("\\") || /^[a-zA-Z]:/.test(raw) ? "\\" : "/";
+			const cut = raw.lastIndexOf(sep);
+			const parent = cut >= 0 ? raw.slice(0, cut + 1) : null;
+			const segment = cut >= 0 ? raw.slice(cut + 1) : raw;
+			const normalize = value => String(value == null ? "" : value).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+			const windowsPath = value => /^[a-zA-Z]:/.test(value) || String(value).includes("\\");
+			const sameParent = (a, b) => {
+				const left = normalize(a), right = normalize(b);
+				return windowsPath(a) || windowsPath(b) ? left.toLowerCase() === right.toLowerCase() : left === right;
+			};
+			if (parent != null && !sameParent(parent, listing.path || "")) return [];
+			const needle = segment.toLowerCase();
+			return items
+				.filter(item => String(item.name || remoteBaseName(item.path)).toLowerCase().startsWith(needle))
+				.sort((a, b) => String(a.name || a.path).localeCompare(String(b.name || b.path)))
+				.slice(0, 40);
+		}
+
+		function remoteBrowseStatus(phase) {
+			if (phase === "connecting") return "正在连接远程主机…";
+			if (phase === "loading") return "加载中…";
+			if (phase === "mirroring") return "镜像中…";
+			return "";
+		}
+
+		function createSingleFlight() {
+			let running = false;
+			const run = async task => {
+				if (running) return { skipped: true };
+				running = true;
+				try { return { skipped: false, value: await task() }; }
+				catch (error) { return { skipped: false, error }; }
+				finally { running = false; }
+			};
+			run.active = () => running;
+			return run;
+		}
+
+		function ProjectDirectoryPicker({ cwd, remote, busy, picking, overview, onPickLocal, onChooseRemote, onClear }) {
+			const [tab, setTab] = useState("local");
+			const [query, setQuery] = useState("");
+			const [machine, setMachine] = useState(null);
+			const [remotePath, setRemotePath] = useState("");
+			const [listing, setListing] = useState(null);
+			const [phase, setPhase] = useState("idle");
+			const [browseError, setBrowseError] = useState(null);
+			const [suggestOpen, setSuggestOpen] = useState(false);
+			const browseSeq = useRef(0);
+			const browseFlight = useRef(null);
+			if (!browseFlight.current) browseFlight.current = createSingleFlight();
+			const alive = useRef(true);
+			useEffect(() => { alive.current = true; return () => { alive.current = false; browseSeq.current += 1; }; }, []);
+			const showTabs = remoteTabVisible(overview);
+			const summary = remoteDirectoryText(remote);
+			const machines = overview && Array.isArray(overview.machines) ? overview.machines : [];
+			const machineForProject = project => project.machineId != null ? machines.find(m => String(m.id) === String(project.machineId)) : machines.find(m => m.host === project.host && (!project.username || m.username === project.username));
+			const browse = (targetMachine, targetPath, initialPhase) => {
+				if (browseFlight.current.active()) return;
+				const seq = ++browseSeq.current;
+				browseFlight.current(async () => {
+					setBrowseError(null);
+					setPhase(initialPhase || "loading");
+					const data = await act("remoteDirectoryBrowse", { machineId: targetMachine.id, path: targetPath });
+					if (!alive.current || seq !== browseSeq.current) return;
+					if (!data || !Array.isArray(data.items)) throw new Error("远程目录列表格式不正确");
+					const nextPath = typeof data.path === "string" ? data.path : targetPath;
+					setListing({ path: nextPath, parent: typeof data.parent === "string" ? data.parent : null, platform: data.platform || "", items: data.items });
+					setRemotePath(nextPath);
+					setSuggestOpen(false);
+				}).then(result => {
+					if (!alive.current || seq !== browseSeq.current) return;
+					setPhase("idle");
+					if (!result.skipped && "error" in result) setBrowseError(result.error instanceof Error ? result.error.message : String(result.error));
+				});
+			};
+			const navigate = path => {
+				if (!machine || busy || picking || phase !== "idle" || browseFlight.current.active()) return;
+				browse(machine, path, "loading");
+			};
+			const selectTab = next => {
+				if (!showTabs || busy || picking || phase !== "idle" || next === tab) return;
+				if (next === "local") { if (remote) onClear(); browseSeq.current += 1; setMachine(null); setRemotePath(""); setQuery(""); setListing(null); setBrowseError(null); setSuggestOpen(false); }
+				setTab(next);
+			};
+			const choose = () => {
+				if (!machine || busy || picking || phase !== "idle" || browseFlight.current.active() || !remotePath.trim()) return;
+				onChooseRemote({ machineId: machine.id, remotePath: remotePath.trim() });
+			};
+			const selectHost = host => {
+				if (busy || picking || browseFlight.current.active()) return;
+				browseSeq.current += 1;
+				setMachine(host); setRemotePath(""); setQuery(""); setListing(null); setBrowseError(null); setSuggestOpen(false);
+				browse(host, "", "connecting");
+			};
+			const openRecent = project => {
+				if (busy || picking || browseFlight.current.active()) return;
+				const host = machineForProject(project) || { id: project.machineId || project.host, name: project.name || project.host || project.machineId, host: project.host, username: project.username };
+				browseSeq.current += 1;
+				setMachine(host); setRemotePath(project.remotePath || ""); setQuery(""); setListing(null); setBrowseError(null); setSuggestOpen(false);
+				browse(host, project.remotePath || "", "connecting");
+			};
+			const switchMachine = () => {
+				if (busy || picking || phase !== "idle" || browseFlight.current.active()) return;
+				browseSeq.current += 1;
+				setMachine(null); setRemotePath(""); setQuery(""); setListing(null); setBrowseError(null); setSuggestOpen(false);
+			};
+			const tabs = h("div", { className: "mp-dir-tabs", role: "tablist" },
+				h(Btn, { quiet: tab !== "local", disabled: busy || picking || phase !== "idle", role: "tab", "aria-selected": tab === "local", onClick: () => selectTab("local") }, "本机"),
+				h(Btn, { quiet: tab !== "remote", disabled: busy || picking || phase !== "idle", role: "tab", "aria-selected": tab === "remote", onClick: () => selectTab("remote") }, "远程"));
+			if (!showTabs || tab === "local") {
+				return h("div", { className: "mp-field" },
+					h("span", null, "项目目录（可选）"),
+					showTabs ? tabs : null,
+					h("div", { className: "mp-dir-pick" },
+						h("span", { className: "mp-dir-path" + (cwd ? "" : " mp-dir-empty"), title: cwd || undefined }, cwd || "未选择目录"),
+						h(Btn, { disabled: busy || picking, onClick: onPickLocal }, picking ? "选择中…" : cwd ? "重新选择" : "选择目录"),
+						cwd ? h(Btn, { quiet: true, disabled: busy || picking, onClick: onClear }, "清除") : null));
+			}
+			const filtered = filterRemoteOverview(overview || {}, query);
+			const recentRows = filtered.recentProjects.map((project, index) => {
+				const resolved = machineForProject(project);
+				return h("button", { key: "recent-" + index, type: "button", className: "mp-remote-row", disabled: busy || picking || phase !== "idle", onClick: () => openRecent(project) },
+					h("span", { className: "mp-remote-row-title" }, project.name || project.alias || remoteBaseName(project.remotePath) || project.host || project.remotePath),
+					h("span", { className: "mp-remote-row-sub" }, (project.machineName || (resolved && (resolved.name || resolved.host)) || project.host || project.machineId || "") + "：" + (project.remotePath || "")));
+			});
+			const hostRows = filtered.machines.map((host, index) => h("button", { key: "host-" + index, type: "button", className: "mp-remote-row", disabled: busy || picking || phase !== "idle", onClick: () => selectHost(host) },
+				h("span", { className: "mp-remote-row-title" }, host.name || host.host || host.id),
+				h("span", { className: "mp-remote-row-sub" }, (host.username ? host.username + "@" : "") + (host.host || ""))));
+			const empty = filtered.recentProjects.length === 0 && filtered.machines.length === 0;
+			const suggestions = machine ? remotePathSuggestions(listing, remotePath) : [];
+			const statusText = picking ? remoteBrowseStatus("mirroring") : (machine ? remoteBrowseStatus(phase) : "");
+			const currentPath = listing ? (listing.path || "驱动器根") : (remotePath || "根目录");
+			const listingItems = listing ? listing.items : [];
+			const busyRemote = busy || picking || phase !== "idle";
+			return h("div", { className: "mp-field" },
+				h("span", null, "项目目录（可选）"),
+				tabs,
+				summary ? h("div", { className: "mp-remote-chosen" },
+					h("div", { className: "mp-dir-pick" },
+						h("span", { className: "mp-dir-path", title: summary.remote }, summary.remote),
+						h(Btn, { quiet: true, disabled: busyRemote, onClick: onClear }, "清除")),
+					h("p", { className: "mp-create-note" }, summary.mirror)) : null,
+				machine ? h("div", { className: "mp-remote-pane" },
+					h("div", { className: "mp-dir-pick" },
+						h(Btn, { quiet: true, disabled: busyRemote, onClick: switchMachine }, "切换主机或项目"),
+						h("span", { className: "mp-remote-machine" }, "远程机器：" + (machine.name || machine.host || machine.id))),
+					h("div", { className: "mp-dir-pick" },
+						h(Btn, { quiet: true, disabled: busyRemote || !listing || listing.parent == null, onClick: () => { if (listing && listing.parent != null) navigate(listing.parent); } }, "上一级"),
+						h(Btn, { quiet: true, disabled: busyRemote, onClick: () => navigate("") }, "主目录"),
+						h("span", { className: "mp-dir-path", title: currentPath }, currentPath)),
+					h("div", { className: "mp-remote-path" },
+						h("input", { type: "text", value: remotePath, onChange: e => { setRemotePath(e.target.value); setSuggestOpen(true); }, onFocus: () => setSuggestOpen(true), placeholder: "输入远程路径（自动补全）", "aria-label": "远程路径", disabled: busyRemote, onKeyDown: e => { if (e.key === "Enter") { e.preventDefault(); choose(); } } }),
+						suggestOpen && suggestions.length ? h("div", { className: "mp-remote-suggest", role: "listbox", "aria-label": "路径建议" },
+							suggestions.map(item => h("button", { key: item.path, type: "button", role: "option", className: "mp-remote-row", disabled: busyRemote, onMouseDown: e => e.preventDefault(), onClick: () => { setRemotePath(item.path); setSuggestOpen(false); } },
+								h("span", { className: "mp-remote-row-title" }, item.name || remoteBaseName(item.path)),
+								h("span", { className: "mp-remote-row-sub" }, item.path)))) : null),
+					statusText ? h(Loading, { text: statusText }) : null,
+					browseError ? h("div", { className: "mp-error", role: "alert" }, browseError.replace(/[。！？.!?]+$/, "") + "。请检查主机连接或目录权限后重试") : null,
+					listing && listingItems.length ? h("div", { className: "mp-remote-browse", role: "list", "aria-label": "远程目录" },
+						listingItems.map((item, index) => {
+							const isDir = !!item && item.type === "dir";
+							return h("button", { key: (item && item.path) || ("item-" + index), type: "button", className: "mp-remote-row", disabled: busyRemote || !isDir, title: isDir ? "进入 " + (item.name || item.path) : "文件", onClick: () => { if (isDir) navigate(item.path); } },
+								h("span", { className: "mp-remote-row-title" }, (item && (item.name || item.path)) || ""),
+								h("span", { className: "mp-remote-row-sub" }, isDir ? "目录" : "文件"));
+						})) : null,
+					listing && listingItems.length === 0 ? h("p", { className: "mp-create-note" }, listing.path ? "（空目录）" : "（没有可用的驱动器）") : null,
+					h("div", { className: "mp-dir-pick" },
+						h(Btn, { disabled: busy || picking || phase !== "idle" || !remotePath.trim(), onClick: choose }, picking ? "镜像中…" : "选择远程目录"))) :
+				h("div", { className: "mp-remote-pane" },
+					h("input", { type: "search", value: query, onChange: e => setQuery(e.target.value), placeholder: "搜索项目、主机或路径…", "aria-label": "搜索项目、主机或路径", disabled: busy || picking }),
+					filtered.recentProjects.length ? h("div", { className: "mp-remote-section" }, h("div", { className: "mp-remote-heading" }, "最近打开的项目"), recentRows) : null,
+					filtered.machines.length ? h("div", { className: "mp-remote-section" }, h("div", { className: "mp-remote-heading" }, "SSH 主机"), hostRows) : null,
+					empty ? h("p", { className: "mp-create-note" }, query.trim() ? "没有匹配的项目或主机" : "尚无 SSH 主机") : null));
+		}
+
 		function CreateProject({ onCreated, onCancel }) {
 			const [name, setName] = useState("");
 			const [instructions, setInstructions] = useState("");
 			const [cwd, setCwd] = useState("");
+			const [remoteOverview, setRemoteOverview] = useState(null);
+			const [remote, setRemote] = useState(null);
+			const [picking, setPicking] = useState(false);
 			const [isolated, setIsolated] = useState(true);
 			const [gitlabEnabled, setGitlabEnabled] = useState(false);
 			const [gitlabUrl, setGitlabUrl] = useState("");
@@ -910,31 +1144,62 @@ window.__ModuleLoader__.load({
 			const [tokenEnv, setTokenEnv] = useState("GITLAB_TOKEN");
 			const [busy, setBusy] = useState(false);
 			const [error, setError] = useState(null);
-			const submit = async (event) => {
+			useEffect(() => {
+				let alive = true;
+				act("remoteDirectoryOverview").then(data => { if (alive) setRemoteOverview(data); }).catch(() => { if (alive) setRemoteOverview({ available: false }); });
+				return () => { alive = false; };
+			}, []);
+			const pickerFlight = useRef(null);
+			if (!pickerFlight.current) pickerFlight.current = createSingleFlight();
+			const submitFlight = useRef(null);
+			if (!submitFlight.current) submitFlight.current = createSingleFlight();
+			const showError = e => setError(e instanceof Error ? e.message : String(e));
+			const submit = (event) => {
 				event.preventDefault();
-				if (!name.trim()) return;
-				setBusy(true); setError(null);
-				try { const res = await act("createProject", { name: name.trim(), instructions, cwd, workspaceMode: gitlabEnabled ? "worktree" : isolated ? "auto" : "shared", ...(gitlabEnabled ? { gitlab: { url: gitlabUrl, project: gitlabProject, targetBranch, tokenEnv } } : {}) }); onCreated(res.projectId); }
-				catch (e) { setError(e.message); }
-				finally { setBusy(false); }
+				if (!name.trim() || pickerFlight.current.active() || submitFlight.current.active()) return;
+				return submitFlight.current(async () => {
+					setBusy(true); setError(null);
+					try { const res = await act("createProject", createProjectPayload({ name, instructions, cwd, isolated, gitlabEnabled, gitlabUrl, gitlabProject, targetBranch, tokenEnv, remote })); onCreated(res.projectId); }
+					finally { setBusy(false); }
+				}).then(result => { if (!result.skipped && "error" in result) showError(result.error); });
 			};
+			const runPicker = task => {
+				if (submitFlight.current.active() || pickerFlight.current.active()) return;
+				return pickerFlight.current(async () => {
+					setPicking(true); setError(null);
+					try { await task(); }
+					finally { setPicking(false); }
+				}).then(result => { if (!result.skipped && "error" in result) showError(result.error); });
+			};
+			const pickDirectory = () => runPicker(async () => {
+				const picked = await pickProjectDirectory(shell.workspace);
+				if (picked) { setCwd(picked); setRemote(null); }
+			});
+			const chooseRemote = ({ machineId, remotePath }) => runPicker(async () => {
+				const chosen = await act("remoteDirectoryChoose", { machineId, remotePath });
+				if (!chosen || typeof chosen.localMirror !== "string" || !chosen.localMirror) throw new Error("远程目录选择失败：未返回本机镜像路径");
+				setCwd(chosen.localMirror);
+				setRemote({ machineId: chosen.machineId, machineName: chosen.machineName, remotePath: chosen.remotePath, localMirror: chosen.localMirror });
+			});
+			const clearDirectory = () => { if (busy || picking || pickerFlight.current.active() || submitFlight.current.active()) return; setCwd(""); setRemote(null); setError(null); };
 			return h("form", { className: "mp-create", onSubmit: submit, style: { maxHeight: "78vh", overflowY: "auto" } },
 				h("label", null, "项目名", h("input", { value: name, autoFocus: true, maxLength: 80, onChange: (e) => setName(e.target.value), placeholder: "例如：官网改版" })),
 				h("label", null, "项目说明（可选）", h("textarea", { value: instructions, rows: 3, onChange: (e) => setInstructions(e.target.value), placeholder: "所有助理都会读到：目标、约束、代码在哪" })),
-				h("label", null, "项目目录（可选）", h("input", { value: cwd, onChange: (e) => setCwd(e.target.value), placeholder: "执行者在这个文件夹里干活，例如 ~/Projects/官网", spellCheck: false })),
-				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: isolated, disabled: gitlabEnabled, onChange: e => setIsolated(e.target.checked) }), "每个任务用自己的工作副本（Git 项目）"),
-				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: gitlabEnabled, onChange: e => { setGitlabEnabled(e.target.checked); if (e.target.checked) setIsolated(true); } }), "交付时在 GitLab 提合并请求，验收后合并"),
-				gitlabEnabled ? h("div", { className: "mp-gitlab-setup" },
+				h(ProjectDirectoryPicker, { cwd, remote, busy, picking, overview: remoteOverview, onPickLocal: pickDirectory, onChooseRemote: chooseRemote, onClear: clearDirectory }),
+				remote ? h("p", { className: "mp-create-note mp-remote-hint" }, "远程项目暂不支持，需先切回本地") : null,
+				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: isolated, disabled: !!remote || gitlabEnabled, onChange: e => setIsolated(e.target.checked) }), "每个任务用自己的工作副本（Git 项目）"),
+				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: gitlabEnabled, disabled: !!remote, onChange: e => { setGitlabEnabled(e.target.checked); if (e.target.checked) setIsolated(true); } }), "交付时在 GitLab 提合并请求，验收后合并"),
+				gitlabEnabled && !remote ? h("div", { className: "mp-gitlab-setup" },
 					h("label", null, "GitLab 地址", h("input", { type: "url", required: true, value: gitlabUrl, onChange: e => setGitlabUrl(e.target.value), placeholder: "https://gitlab.example.com" })),
 					h("label", null, "GitLab 项目", h("input", { required: true, value: gitlabProject, onChange: e => setGitlabProject(e.target.value), placeholder: "group/project 或数字项目 id" })),
 					h("label", null, "目标分支", h("input", { required: true, value: targetBranch, onChange: e => setTargetBranch(e.target.value) })),
 					h("label", null, "服务端凭据变量名", h("input", { required: true, value: tokenEnv, onChange: e => setTokenEnv(e.target.value), spellCheck: false })),
 					h("p", { className: "mp-create-note" }, "填服务端环境变量的名字，密钥本身不进页面。交付时提交并推送这个任务的分支，验收认的是那一次提交。")) : null,
-				h("p", { className: "mp-create-note" }, "建好后，在项目里说一句要做什么：项目助理先问清楚，再开任务交给执行者。执行用的模型可以在任务里换。不填目录时，会新建一个同名工作区。"),
+				h("p", { className: "mp-create-note" }, "建好后，在项目里说一句要做什么：项目助理先问清楚，再开任务交给执行者。执行用的模型可以在任务里换。不选目录时，会新建一个同名工作区。"),
 				error ? h("div", { className: "mp-error" }, error) : null,
 				h("div", { className: "mp-create-bar" },
 					onCancel ? h(Btn, { quiet: true, onClick: onCancel }, "取消") : null,
-					h("button", { type: "submit", className: "mp-btn mp-btn-primary", disabled: busy || !name.trim() }, busy ? "创建中" : "创建项目")));
+					h("button", { type: "submit", className: "mp-btn mp-btn-primary", disabled: busy || picking || !name.trim() }, busy ? "创建中" : "创建项目")));
 		}
 
 		function ProjectSettings({ project, onClose }) {
@@ -2003,7 +2268,8 @@ window.__ModuleLoader__.load({
 						
 						items.map(item => h("button", { key: item.ref, type: "button", className: "mp-observation-item", "aria-label": "查看活动：" + (item.title || item.app), onClick: () => onSource(item.ref, frames) }, item.media ? h("img", { src: item.media.url, alt: item.title || "关键画面", loading: "lazy" }) : h("span", { className: "mp-observation-no-image" }, item.sourceState === "expired" ? (item.sourceCleanupPending ? "清理待完成" : "原文已清理") : item.mediaState === "expired" ? "图片已清理" : "仅文字"), h("span", { className: "mp-observation-item-main" }, h("span", { className: "mp-hint" }, new Date(item.happenedAt).toLocaleString(), "，", item.deviceName, "，", observationSourceLabel[item.source]), h("strong", null, item.title || item.app || "设备活动"), h("span", null, item.text), item.clockSkewMs ? h("small", { className: "mp-hint" }, "设备时钟存在偏差，请对照收到时间") : null))),
 						!data.loaded && !error ? h("p", { role: "status" }, "正在读取活动…") : data.loaded && !items.length ? h("p", { className: "mp-hint" }, "这个范围还没有可靠收到的活动记录。") : null,
-						cursor ? h(Btn, { disabled: loading, onClick: more }, loading ? "正在加载…" : "加载更早活动") : null)));
+						cursor ? h(Btn, { disabled: loading, onClick: more }, loading ? "正在加载…" : "加载更早活动") : null)),
+				h("div", { className: "mp4-setup mp-observation-foot" }, h(AskMira, { text: "帮我接入并配置活动采集设备：", dismiss: onClose })));
 		}
 
 		const connectorStateLabel = { paused: "已暂停", waiting: "等待首次同步", ready: "最近同步成功", "rate-limited": "等待来源恢复", "authentication-required": "需要更新连接", "resync-required": "需要重新同步", error: "等待重试", unavailable: "账号配置不可用" };
@@ -2508,6 +2774,21 @@ window.__ModuleLoader__.load({
 
 		// ---------------------------------------------------------------- left column (every screen)
 
+		/** Footer button: swaps the workspace list between Mira's projects and DSH's native browser. */
+		function WorkspaceSwitch({ wide }) {
+			const [native, setNative] = useState(false);
+			const label = native ? "项目视图" : "DSH 工作区";
+			const switchLabel = native ? "切换到项目列表" : "切换到 DSH 原生工作区";
+			const toggle = () => {
+				const next = !native;
+				setNative(next);
+				if (next) shell.showNative?.(); else shell.showNav?.();
+			};
+			return h("button", { type: "button", className: "mp-ws-switch" + (wide ? "" : " mp-ws-switch-rail"), "data-mira-workspace-switch": "", "aria-label": switchLabel, title: switchLabel, onClick: toggle },
+				h(Icon, { name: native ? "spark" : "folder", size: wide ? 16 : 18 }),
+				wide ? h("span", { className: "mp-ws-switch-label" }, label) : null);
+		}
+
 		function WorkspaceProjects({ wide }) {
 			// A sub-agent counts as the Session that sent it out, so the place it belongs to stays marked.
 			const snap = useSnapshot(), hash = useRoute(), onScreen = useOnScreenSession(), here = useRootSession(onScreen);
@@ -2603,14 +2884,15 @@ window.__ModuleLoader__.load({
 			return h("div", { className: "mp4-index" }, h("div", { className: "mp4-index-col" },
 				h("div", { className: "mp4-index-head" }, h("h1", null, "项目"),
 					h("button", { type: "button", className: "mp4-btn", onClick: onCreate }, h(Icon, { name: "plus", size: 14 }), "新项目")),
-				rows.length === 0 ? h("p", { className: "mp4-muted" }, "还没有项目。") : h("div", { className: "mp4-plist" }, rows.map(r => h("button", { key: r.p.id, type: "button", className: "mp4-prow", title: r.p.desc ? r.p.desc.replace(/^目标[:：]\s*/, "") : undefined, onClick: () => openProject(r.p.id) },
+				rows.length === 0 ? h("p", { className: "mp4-muted" }, "还没有项目。") : h("div", { className: "mp4-plist" }, rows.map(r => { const dir = projectDirectoryText(r.p); return h("button", { key: r.p.id, type: "button", className: "mp4-prow", title: r.p.desc ? r.p.desc.replace(/^目标[:：]\s*/, "") : undefined, onClick: () => openProject(r.p.id) },
 					h(ProjectMark, { p: r.p, size: 16, plain: true }),
 					h("span", { className: "mp4-prow-main" }, h("span", { className: "mp4-prow-name" }, r.p.name),
-						h("span", { className: "mp4-prow-desc" }, r.last ? [h(StatusIcon, { key: "s", status: taskStatus(r.last), size: 12 }), h("span", { key: "t", className: "mp4-ell" }, r.last.title), h("span", { key: "w", className: "mp4-prow-state" }, taskPill(r.last)[0])] : "还没有任务")),
+						h("span", { className: "mp4-prow-desc" }, r.last ? [h(StatusIcon, { key: "s", status: taskStatus(r.last), size: 12 }), h("span", { key: "t", className: "mp4-ell" }, r.last.title), h("span", { key: "w", className: "mp4-prow-state" }, taskPill(r.last)[0])] : "还没有任务"),
+						dir ? h("span", { className: "mp4-prow-dir", title: dir.primary + (dir.mirror ? "（" + dir.mirror + "）" : "") }, h("span", { className: "mp4-ell" }, dir.primary), dir.mirror ? h("span", { className: "mp4-prow-mirror" }, dir.mirror) : null) : null),
 					h("span", { className: "mp4-prow-meta" },
 						r.waiting ? h("span", { className: "mp4-prow-wait" }, h(StatusIcon, { status: "decision", size: 12 }), `${r.waiting} 待处理`) : null,
 						r.running ? h("span", null, h(StatusIcon, { status: "working", size: 12 }), `${r.running} 进行中`) : null,
-						h("span", { className: "mp4-time" }, r.time)))))));
+						h("span", { className: "mp4-time" }, r.time))); }))));
 		}
 
 		/** On, but no turn running and none queued: Claude Projects lists these as Idle. Only when the server says so. */
@@ -2906,7 +3188,8 @@ window.__ModuleLoader__.load({
 		function ProjectMemory({ project }) {
 			const memory = project.memory || {};
 			const list = items => (items || []).length ? (items || []).map((item, i) => h("div", { key: i, className: "mp4-li" }, item.text)) : h("p", { className: "mp4-muted" }, "没有");
-			const repo = project.gitlab ? `GitLab ${project.gitlab.project || project.gitlab.projectPath || ""}，${project.gitlab.targetBranch || project.gitlab.branch || "main"}` : project.repository ? `仓库快照 v${project.repository.revision}，${String(project.repository.commit || "").slice(0, 12)}` : project.cwd || "没有绑定仓库";
+			const directory = projectDirectoryText(project);
+			const repo = project.gitlab ? `GitLab ${project.gitlab.project || project.gitlab.projectPath || ""}，${project.gitlab.targetBranch || project.gitlab.branch || "main"}` : project.repository ? `仓库快照 v${project.repository.revision}，${String(project.repository.commit || "").slice(0, 12)}` : directory ? (directory.mirror ? directory.primary + "（" + directory.mirror + "）" : directory.primary) : "没有绑定仓库";
 			const notes = project.memoryNotes || [];
 			const empty = !(memory.decisions || []).length && !(memory.open_loops || []).length && !(memory.facts || []).length && !notes.length;
 			return h(React.Fragment, null,
@@ -3136,9 +3419,12 @@ window.__ModuleLoader__.load({
 			if (isHtmlPath(path, mime)) return h("iframe", { className: "mp4-dfile-frame", title: name, sandbox: "allow-scripts", srcDoc: text });
 			return h("pre", null, text);
 		}
+		function visibleEditor() {
+			return [...document.querySelectorAll('[contenteditable="true"]')].find(e => e.getClientRects().length);
+		}
 		/** 请求修改 from a panel that is not inside the conversation: the composer on screen beside it. */
 		function draftIntoVisible(text) {
-			const editor = [...document.querySelectorAll('[contenteditable="true"]')].find(e => e.getClientRects().length);
+			const editor = visibleEditor();
 			return editor ? draftInto(editor, text) : false;
 		}
 		/** The document tab: the file at the version that was clicked, with download and 请求修改, in a full-height reading pane. */
@@ -3359,12 +3645,14 @@ window.__ModuleLoader__.load({
 				: active === "automations" ? h(AutomationPanel, { key: project.id, project, onClose: () => tabs.close("automations") })
 				: null;
 			const waiting = project.threads.filter(isWaiting).length, running = project.threads.filter(isRunning).length;
+			const directory = projectDirectoryText(project);
 			return h(SessionFrame, {
 				crumb: { label: "项目", onClick: navigateIndex }, title: project.name,
 				where: [waiting ? `${waiting} 待处理` : null, running ? `${running} 进行中` : null].filter(Boolean).join("，") || "项目对话",
 				menu: [["项目设置", () => { tabs.open("settings"); setPanelOpen(true); }], ["自动任务", () => { tabs.open("automations"); setPanelOpen(true); }], Array.isArray(project.files) ? ["共享文件", () => { tabs.open("files"); setPanelOpen(true); }] : null, ["新建项目", onCreate]],
 				scroll: reading, panelOpen, onShowPanel: () => setPanelOpen(true),
 				body: h(React.Fragment, null,
+					directory ? h("div", { className: "mp4-dir-line", title: directory.primary + (directory.mirror ? "（" + directory.mirror + "）" : "") }, h("span", { className: "mp4-mono mp4-ell" }, directory.primary), directory.mirror ? h("span", { className: "mp4-muted mp4-dir-mirror" }, directory.mirror) : null) : null,
 					project.workspace?.reason ? h("div", { className: "mp-notice" }, `本项目使用共享目录：${project.workspace.reason}`) : null,
 					project.chat.length === 0 ? h("div", { className: "mp4-empty" }, h("b", null, project.name), h("p", null, "在这里说需求、问进展。需要动手的事会开成任务，之后在任务里继续聊。")) : null,
 					h(Timeline, { rows: project.chat, project, onOpenThread: openThread, activeThreadId: peek, onAnswer: answer, showThreadLabel: true }),
@@ -3446,10 +3734,17 @@ window.__ModuleLoader__.load({
 
 		// Which model each assistant runs on, picked from the models DSH offers. Mira makes the same change when asked.
 		/** A button that puts a sentence into the personal assistant's input box for the owner to finish and send. */
-		function AskMira({ text, label = "让助理帮我改", strong = false, quiet = false }) {
-			const [error, setError] = useState(null);
+		function AskMira({ text, label = "让助理帮我改", strong = false, quiet = false, dismiss }) {
+			const [error, setError] = useState(null), missing = "没找到个人助理的输入框，先打开个人助理的对话";
+			// Inside a modal dialog the composer is inert: close the dialog first, then fill the editor that is back in reach.
+			const ask = e => {
+				if (!dismiss) { setError(draftInto(e.currentTarget, text) ? null : missing); return; }
+				if (!visibleEditor()) { setError(missing); return; }
+				dismiss();
+				setTimeout(() => { if (!draftIntoVisible(text)) setError(missing); }, 0);
+			};
 			return h(React.Fragment, null,
-				h("button", { type: "button", className: strong ? "mp4-btn mp4-btn-strong mp4-askmira" : quiet ? "mp4-link-btn mp4-askmira" : "mp4-btn mp4-askmira", onClick: e => { setError(draftInto(e.currentTarget, text) ? null : "没找到个人助理的输入框，先打开个人助理的对话"); } }, h(Icon, { name: "spark", size: 14 }), label),
+				h("button", { type: "button", className: strong ? "mp4-btn mp4-btn-strong mp4-askmira" : quiet ? "mp4-link-btn mp4-askmira" : "mp4-btn mp4-askmira", onClick: ask }, h(Icon, { name: "spark", size: 14 }), label),
 				error ? h("p", { className: "mp4-err" }, error) : null);
 		}
 
@@ -5622,8 +5917,8 @@ body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.m
 .mp-welcome p{color:var(--fg-muted);margin:0 0 16px}
 /* Personal Mira keeps the conversation primary and its context available on demand. */
 .mp-home{display:flex;flex-direction:column;position:relative;min-width:0;min-height:0}.mp-home-head{gap:12px}.mp-home-head h1,.mp-home-head p{margin:0}.mp-home-loading{padding:28px}.mp-home-context{flex:none;padding:12px 24px;border-bottom:.5px solid var(--hair);font-size:14px;line-height:24px}.mp-home-context>summary{cursor:pointer;color:var(--fg-muted)}.mp-home-context-body{max-height:250px;overflow:auto;padding-top:12px}.mp-home-projects{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:8px;margin-bottom:8px}.mp-home-projects>button{all:unset;box-sizing:border-box;display:flex;flex-direction:column;gap:8px;padding:12px;border:.5px solid var(--hair);border-radius:8px;cursor:pointer}.mp-home-projects>button:hover{background:var(--fill-medium)}.mp-home-activity{all:unset;box-sizing:border-box;display:flex;gap:16px;padding:8px 0;width:100%;cursor:pointer}.mp-home-activity>span:last-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.mp-home-scroll{flex:1;min-height:0;overflow:auto;overflow-anchor:none}.mp-home-column{max-width:880px;margin:auto;padding:24px 24px 32px}.mp-personal-welcome{padding:40px 0}.mp-personal-welcome h2{font-size:16px;font-weight:600;line-height:1.4}.mp-personal-welcome p{color:var(--fg-hint);font-size:14px;margin:12px 0 24px;line-height:24px}.mp-personal-welcome .mp-btn{margin:0 8px 8px 0}.mp-personal-message{padding:12px 0 24px;line-height:1.65}.mp-personal-message-head{display:flex;gap:12px;align-items:center;margin-bottom:8px;font-size:14px;line-height:24px}.mp-personal-message-head time{font-size:14px;color:var(--fg-hint);line-height:24px}.mp-personal-owner>.mp-markdown{padding:12px 16px;border-radius:8px;background:var(--fill-muted)}.mp-personal-message-actions{display:flex;gap:12px;flex-wrap:wrap;padding-top:8px}.mp-source-link{all:unset;box-sizing:border-box;cursor:pointer;color:var(--accent);font-size:14px;line-height:24px;padding:4px 0}.mp-source-link:hover{text-decoration:underline}.mp-source-link:focus-visible,.mp-workspace-home:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.mp-home-composer{flex:none;width:min(100%,928px);box-sizing:border-box;padding:0 24px 20px;margin:0 auto}.mp-personal-status{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--fg-hint);line-height:24px}.mp-personal-jump{all:unset;cursor:pointer;align-self:center;background:var(--card);border:.5px solid var(--hair);border-radius:8px;padding:8px 16px;margin:0 0 8px;font-size:14px;color:var(--fg-muted);line-height:24px}.mp-home-error{margin:0;padding:8px 20px;font-size:14px;color:var(--danger-strong);line-height:24px}.mp-workspaces .mp-workspace-home{display:flex;align-items:center;gap:8px;padding:8px;width:100%;font-size:14px;line-height:24px}.mp-workspace-home[aria-current=page]{background:var(--dsw-alias-bg-secondary);border-radius:8px}.mp-handoff-receipt{all:unset;box-sizing:border-box;cursor:pointer;display:block;padding:8px 0;font-size:14px;color:var(--fg-muted);line-height:24px}.mp-handoff-receipt:hover{color:var(--accent)}.mp-source-body{overflow:auto;min-height:0;padding:20px 28px;font-size:14px;line-height:1.7}.mp-source-meta{font-weight:500}.mp-source-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:24px}.mp-handoff-dialog{box-sizing:border-box;width:min(620px,calc(100vw - 32px));max-width:none;max-height:calc(100dvh - 32px);padding:0;border:.5px solid var(--hair);border-radius:8px;background:var(--canvas);color:var(--fg);overflow:auto}.mp-handoff-dialog::backdrop{background:#0005}.mp-handoff-form{display:flex;flex-direction:column;gap:16px;padding:20px 24px}.mp-handoff-form label{display:flex;flex-direction:column;gap:8px;font-size:14px;line-height:24px}.mp-handoff-form select,.mp-handoff-form textarea{box-sizing:border-box;width:100%;padding:12px 12px;border:.5px solid var(--hair);border-radius:8px;background:var(--canvas);color:var(--fg);font:inherit;line-height:1.6}.mp-handoff-form p{margin:0;font-size:14px;line-height:1.65}.mp-handoff-form>.mp-btn{align-self:flex-end}
-.mp-observation-dialog{box-sizing:border-box;width:min(1080px,calc(100vw - 32px));height:min(90dvh,1000px);max-width:none;max-height:90dvh;padding:0;border:.5px solid var(--hair);border-radius:12px;background:var(--canvas);color:var(--fg);overflow:hidden}.mp-observation-dialog[open]{display:flex;flex-direction:column}.mp-observation-dialog::backdrop{background:#0005}.mp-observation-scroll{min-height:0;overflow:auto;padding:20px 24px;flex:1}.mp-observation-filters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.mp-observation-filters label,.mp-observation-policy-grid label,.mp-observation-exclude{display:flex;flex-direction:column;gap:8px;font-size:14px;line-height:24px}.mp-observation-filters select,.mp-observation-filters input,.mp-observation-policy input[type=number],.mp-observation-policy textarea{box-sizing:border-box;width:100%;min-width:0;border:.5px solid var(--hair);border-radius:8px;background:var(--canvas);color:var(--fg);padding:8px;font:inherit}.mp-observation-item{all:unset;box-sizing:border-box;width:100%;display:flex;align-items:center;gap:16px;padding:16px 0;cursor:pointer;border-bottom:.5px solid var(--hair)}.mp-observation-item:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.mp-observation-item>img,.mp-observation-no-image{width:128px;height:82px;flex:none;border-radius:8px;object-fit:contain;background:var(--fill-muted)}.mp-observation-no-image{display:flex;align-items:center;justify-content:center;color:var(--fg-hint);font-size:14px;line-height:24px}.mp-observation-item-main{display:flex;flex-direction:column;gap:8px;min-width:0;flex:1}.mp-observation-item-main>span:last-child{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:14px;line-height:1.6}.mp-observation-item-main strong{font-size:14px;line-height:24px}.mp-observation-device{padding:20px;border:.5px solid var(--hair);border-radius:12px;margin:16px 0}.mp-observation-device-head,.mp-observation-device-actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.mp-observation-device-head strong{margin-right:auto}.mp-observation-metrics{display:flex;gap:8px 20px;flex-wrap:wrap;font-size:14px;line-height:1.7;padding:12px 0;color:var(--fg-muted)}.mp-observation-policy{display:flex;flex-direction:column;gap:16px;margin-top:12px}.mp-observation-check{display:flex;align-items:center;gap:8px;font-size:14px;line-height:24px}.mp-observation-policy-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.mp-observation-picture{margin:20px 0}.mp-observation-picture img{display:block;max-width:100%;max-height:55dvh;object-fit:contain;margin:auto;border:.5px solid var(--hair);border-radius:8px}.mp-observation-picture figcaption{font-size:14px;color:var(--fg-hint);text-align:center;padding-top:12px;line-height:24px}.mp-observation-source-refs{font-size:14px;padding:12px 0;line-height:24px}.mp-observation-source-refs summary{cursor:pointer}.mp-observation-policy p{margin:0;line-height:1.6}
-@media(max-width:600px){.mp-observation-dialog{width:100vw;height:100dvh;max-height:100dvh;border-radius:0;border:0}.mp-observation-scroll{padding:16px}.mp-observation-filters,.mp-observation-policy-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.mp-observation-device{padding:12px}.mp-observation-item>img,.mp-observation-no-image{width:84px;height:64px}.mp-observation-item{gap:12px}.mp-home-head{gap:8px}.mp-home-head .mp-head-text{min-width:0}.mp-home-head .mp-head-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.mp-observation-dialog{box-sizing:border-box;width:min(1080px,calc(100vw - 32px));height:min(90dvh,1000px);max-width:none;max-height:90dvh;padding:0;border:.5px solid var(--hair);border-radius:12px;background:var(--canvas);color:var(--fg);overflow:hidden}.mp-observation-dialog[open]{display:flex;flex-direction:column}.mp-observation-dialog::backdrop{background:#0005}.mp-observation-scroll{min-height:0;overflow:auto;padding:20px 24px;flex:1}.mp-observation-foot{flex:none;padding:12px 24px;border-top:.5px solid var(--hair)}.mp-observation-filters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.mp-observation-filters label,.mp-observation-policy-grid label,.mp-observation-exclude{display:flex;flex-direction:column;gap:8px;font-size:14px;line-height:24px}.mp-observation-filters select,.mp-observation-filters input,.mp-observation-policy input[type=number],.mp-observation-policy textarea{box-sizing:border-box;width:100%;min-width:0;border:.5px solid var(--hair);border-radius:8px;background:var(--canvas);color:var(--fg);padding:8px;font:inherit}.mp-observation-item{all:unset;box-sizing:border-box;width:100%;display:flex;align-items:center;gap:16px;padding:16px 0;cursor:pointer;border-bottom:.5px solid var(--hair)}.mp-observation-item:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.mp-observation-item>img,.mp-observation-no-image{width:128px;height:82px;flex:none;border-radius:8px;object-fit:contain;background:var(--fill-muted)}.mp-observation-no-image{display:flex;align-items:center;justify-content:center;color:var(--fg-hint);font-size:14px;line-height:24px}.mp-observation-item-main{display:flex;flex-direction:column;gap:8px;min-width:0;flex:1}.mp-observation-item-main>span:last-child{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:14px;line-height:1.6}.mp-observation-item-main strong{font-size:14px;line-height:24px}.mp-observation-device{padding:20px;border:.5px solid var(--hair);border-radius:12px;margin:16px 0}.mp-observation-device-head,.mp-observation-device-actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.mp-observation-device-head strong{margin-right:auto}.mp-observation-metrics{display:flex;gap:8px 20px;flex-wrap:wrap;font-size:14px;line-height:1.7;padding:12px 0;color:var(--fg-muted)}.mp-observation-policy{display:flex;flex-direction:column;gap:16px;margin-top:12px}.mp-observation-check{display:flex;align-items:center;gap:8px;font-size:14px;line-height:24px}.mp-observation-policy-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.mp-observation-picture{margin:20px 0}.mp-observation-picture img{display:block;max-width:100%;max-height:55dvh;object-fit:contain;margin:auto;border:.5px solid var(--hair);border-radius:8px}.mp-observation-picture figcaption{font-size:14px;color:var(--fg-hint);text-align:center;padding-top:12px;line-height:24px}.mp-observation-source-refs{font-size:14px;padding:12px 0;line-height:24px}.mp-observation-source-refs summary{cursor:pointer}.mp-observation-policy p{margin:0;line-height:1.6}
+@media(max-width:600px){.mp-observation-dialog{width:100vw;height:100dvh;max-height:100dvh;border-radius:0;border:0}.mp-observation-scroll{padding:16px}.mp-observation-foot{padding:12px 16px}.mp-observation-filters,.mp-observation-policy-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.mp-observation-device{padding:12px}.mp-observation-item>img,.mp-observation-no-image{width:84px;height:64px}.mp-observation-item{gap:12px}.mp-home-head{gap:8px}.mp-home-head .mp-head-text{min-width:0}.mp-home-head .mp-head-meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
 @media(max-width:900px){.mp-home-column{padding:16px}.mp-home-composer{padding:0 12px 12px}.mp-home-context{padding:12px 16px}.mp-home-activity{flex-direction:column;gap:4px}.mp-source-body{padding:16px}.mp-handoff-dialog{width:calc(100vw - 24px)}}
 
 .mp-trace-dialog.mp-connectors-dialog{width:min(820px,calc(100vw - 32px));height:auto;max-height:calc(100dvh - 48px)}.mp-connector-sources{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:12px;margin-top:20px}.mp-connector-source{padding:16px;border:.5px solid var(--hair);border-radius:12px;min-width:0}.mp-connector-source-head{display:flex;gap:12px;align-items:center;justify-content:space-between}.mp-connector-source p{margin:8px 0}.mp-connector-source .mp-source-actions{margin-top:16px;justify-content:flex-start}.mp-connector-recent-title{font-size:14px;margin:28px 0 12px}.mp-connector-record{all:unset;box-sizing:border-box;display:flex;flex-direction:column;gap:4px;width:100%;padding:16px 0;border-bottom:.5px solid var(--hair);font-size:14px;cursor:pointer;overflow-wrap:anywhere;line-height:24px}.mp-connector-record:hover{color:var(--accent)}.mp-connector-record:focus-visible{outline:2px solid var(--accent);outline-offset:4px}.mp-head.mp-home-head{flex-wrap:wrap;height:auto;min-height:56px;box-sizing:border-box;padding-top:12px;padding-bottom:12px}
@@ -5676,6 +5971,11 @@ body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.m
 .mp-nav-scrim{position:absolute;inset:0;border:0;background:rgba(0,0,0,.16);z-index:11;cursor:pointer}
 .mp-nav-toggle:focus-visible,.mp-workspaces button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,var(--rx-blue-9));outline-offset:1px}
 /* Scoped workspace browser uses DSH tokens, with no vertical divider or rail. */
+.mp-ws-switch{all:unset;box-sizing:border-box;display:inline-flex;align-items:center;gap:8px;flex:none;width:100%;height:42px;margin:8px 0 0;padding:0 8px;border-radius:12px;color:var(--dsw-alias-label-primary);font-family:inherit;font-size:14px;cursor:pointer;overflow:hidden}
+.mp-ws-switch:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.mp-ws-switch:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,var(--rx-blue-9));outline-offset:1px}
+.mp-ws-switch-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-ws-switch-rail{width:36px;height:36px;margin:0;padding:0;justify-content:center;border-radius:50%}
 .mp-workspaces{padding:8px 12px;overflow:auto;min-height:0;flex:1;font-size:14px;color:var(--dsw-alias-label-primary);font-family:var(--dsw-font-family,inherit);line-height:24px}
 .mp-workspaces button{all:unset;box-sizing:border-box;cursor:pointer;border-radius:8px;display:flex;align-items:center;gap:8px;min-height:32px;min-width:0}
 .mp-workspaces button:hover{background:var(--dsw-alias-interactive-bg-hover)}
@@ -5967,6 +6267,25 @@ body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.m
 .mp-create input,.mp-create textarea,.mp-create select{font:inherit;font-weight:400;color:var(--fg);background:var(--card);border:.5px solid var(--hair);border-radius:8px;padding:8px 12px;outline:none;resize:vertical}
 .mp-create input:focus,.mp-create textarea:focus{box-shadow:0 0 0 3px var(--fill-medium)}
 .mp-create-note{margin:0;font-size:14px;color:var(--fg-hint);line-height:24px}
+.mp-create .mp-field{display:flex;flex-direction:column;gap:8px;font-size:14px;font-weight:500;color:var(--fg-muted);line-height:24px}
+.mp-create .mp-dir-pick{display:flex;align-items:center;gap:8px;min-width:0}
+.mp-create .mp-dir-path{flex:1;min-width:0;box-sizing:border-box;min-height:32px;line-height:24px;font-weight:400;color:var(--fg);background:var(--card);border:.5px solid var(--hair);border-radius:8px;padding:4px 12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-create .mp-dir-path.mp-dir-empty{color:var(--fg-hint)}
+.mp-create .mp-dir-tabs{display:flex;gap:8px}
+.mp-create .mp-remote-pane{display:flex;flex-direction:column;gap:8px;min-width:0}
+.mp-create .mp-remote-chosen{display:flex;flex-direction:column;gap:4px;min-width:0}
+.mp-create .mp-remote-section{display:flex;flex-direction:column;gap:4px}
+.mp-create .mp-remote-heading{font-size:14px;line-height:24px;font-weight:500;color:var(--fg-hint)}
+.mp-create .mp-remote-row{display:flex;flex-direction:column;align-items:flex-start;gap:4px;min-width:0;padding:8px 12px;font:inherit;font-weight:400;text-align:left;color:var(--fg);background:var(--card);border:.5px solid var(--hair);border-radius:8px;cursor:pointer}
+.mp-create .mp-remote-row:hover{border-color:var(--fg-muted)}
+.mp-create .mp-remote-row:disabled{opacity:.6;cursor:default}
+.mp-create .mp-remote-row-title{font-weight:500;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-create .mp-remote-row-sub{font-size:14px;line-height:24px;color:var(--fg-hint);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-create .mp-remote-machine{font-weight:400;color:var(--fg-muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-create .mp-remote-hint{color:var(--fg-muted)}
+.mp-create .mp-remote-path{display:flex;flex-direction:column;gap:4px;min-width:0}
+.mp-create .mp-remote-suggest{display:flex;flex-direction:column;gap:4px;padding:4px;max-height:180px;overflow-y:auto;border:.5px solid var(--hair);border-radius:8px;background:var(--card)}
+.mp-create .mp-remote-browse{display:flex;flex-direction:column;gap:4px;max-height:220px;overflow-y:auto}
 .mp-create-bar{display:flex;justify-content:flex-end;gap:8px}
 .mp-error{color:var(--danger-strong);font-size:14px;padding:0 12px 8px;line-height:24px}
 .mp-composer .mp-error{padding:0}
@@ -5974,7 +6293,7 @@ body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.m
 /* ---------------------------------------------------------------- v4: DSH-session frame */
 :root{--rx-gray-1:#fcfcfc;--rx-gray-2:#f9f9f9;--rx-gray-3:#f0f0f0;--rx-gray-4:#e8e8e8;--rx-gray-5:#e0e0e0;--rx-gray-6:#d9d9d9;--rx-gray-7:#cecece;--rx-gray-8:#bbbbbb;--rx-gray-9:#8d8d8d;--rx-gray-10:#838383;--rx-gray-11:#646464;--rx-gray-12:#202020;--rx-blue-3:#e6f4fe;--rx-blue-6:#acd8fc;--rx-blue-9:#0090ff;--rx-blue-11:#0d74ce;--rx-green-3:#e6f6eb;--rx-green-6:#adddc0;--rx-green-9:#30a46c;--rx-green-11:#218358;--rx-red-3:#feebec;--rx-red-6:#fdbdbe;--rx-red-9:#e5484d;--rx-red-11:#ce2c31;--rx-teal-3:#e0f8f3;--rx-teal-6:#a1ded2;--rx-teal-9:#12a594;--rx-teal-11:#008573;--rx-purple-3:#f7edfe;--rx-purple-6:#e0c4f4;--rx-purple-9:#8e4ec6;--rx-purple-11:#8145b5;--rx-pink-3:#fee9f5;--rx-pink-6:#efbfdd;--rx-pink-9:#d6409f;--rx-pink-11:#c2298a;--rx-violet-3:#f4f0fe;--rx-violet-6:#d4cafe;--rx-violet-9:#6e56cf;--rx-violet-11:#6550b9}
 body[data-ds-dark-theme]{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-gray-3:#222222;--rx-gray-4:#2a2a2a;--rx-gray-5:#313131;--rx-gray-6:#3a3a3a;--rx-gray-7:#484848;--rx-gray-8:#606060;--rx-gray-9:#6e6e6e;--rx-gray-10:#7b7b7b;--rx-gray-11:#b4b4b4;--rx-gray-12:#eeeeee;--rx-blue-3:#0d2847;--rx-blue-6:#104d87;--rx-blue-9:#0090ff;--rx-blue-11:#70b8ff;--rx-green-3:#132d21;--rx-green-6:#20573e;--rx-green-9:#30a46c;--rx-green-11:#3dd68c;--rx-red-3:#3b1219;--rx-red-6:#72232d;--rx-red-9:#e5484d;--rx-red-11:#ff9592;--rx-teal-3:#0d2d2a;--rx-teal-6:#145750;--rx-teal-9:#12a594;--rx-teal-11:#0bd8b6;--rx-purple-3:#301c3b;--rx-purple-6:#54346b;--rx-purple-9:#8e4ec6;--rx-purple-11:#d19dff;--rx-pink-3:#37172f;--rx-pink-6:#692955;--rx-pink-9:#d6409f;--rx-pink-11:#ff8dcc;--rx-violet-3:#291f43;--rx-violet-6:#473876;--rx-violet-9:#6e56cf;--rx-violet-11:#baa7ff}
-.mp4-frame,.mp4-index,.mp4-tabpane,.mp4-ask,.mp4-toolline,.mp4-inbox,.mp4-trig,.mp4-posted,.mp4-ball-wrap,.mp4-sugs,.mp4-dock-asks,.mp4-dock-notes,.mp4-filepane,.mp4-crumb,.mp4-studio-veil{--mp4-fg:var(--rx-gray-12);--mp4-fg2:var(--rx-gray-11);--mp4-fg3:var(--rx-gray-11);--mp4-hair:var(--mp4-t-line);--mp4-hair2:var(--mp4-t-border);--mp4-bg:var(--dsw-alias-bg-base,#FFFFFF);--mp4-fill:var(--dsw-alias-bg-secondary,var(--rx-gray-2));--mp4-hover:var(--mp4-t-hover);--mp4-on:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,.1));font-family:var(--dsw-font-family,-apple-system,"PingFang SC",sans-serif);color:var(--mp4-fg)}
+.mp-observation-dialog,.mp4-frame,.mp4-index,.mp4-tabpane,.mp4-ask,.mp4-toolline,.mp4-inbox,.mp4-trig,.mp4-posted,.mp4-ball-wrap,.mp4-sugs,.mp4-dock-asks,.mp4-dock-notes,.mp4-filepane,.mp4-crumb,.mp4-studio-veil{--mp4-fg:var(--rx-gray-12);--mp4-fg2:var(--rx-gray-11);--mp4-fg3:var(--rx-gray-11);--mp4-hair:var(--mp4-t-line);--mp4-hair2:var(--mp4-t-border);--mp4-bg:var(--dsw-alias-bg-base,#FFFFFF);--mp4-fill:var(--dsw-alias-bg-secondary,var(--rx-gray-2));--mp4-hover:var(--mp4-t-hover);--mp4-on:var(--dsw-alias-interactive-bg-active,rgba(38,49,72,.1));font-family:var(--dsw-font-family,-apple-system,"PingFang SC",sans-serif);color:var(--mp4-fg)}
 .mp4-frame{display:flex;flex-direction:row;width:100%;height:100%;min-height:0;background:var(--mp4-bg)}
 .mp4-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;min-height:0}
 .mp4-head{flex:none;height:52px;display:flex;align-items:center;gap:12px;padding:0 20px;border-bottom:.5px solid var(--mp4-hair)}
@@ -6343,6 +6662,8 @@ html[data-mira-ball] .mp4-panel-body{margin-bottom:var(--mira-pet-room,112px);-w
 .mp4-prow{all:unset;box-sizing:border-box;cursor:pointer;display:grid;grid-template-columns:16px minmax(0,1fr) auto;column-gap:12px;align-items:start;padding:12px 8px;border-bottom:.5px solid var(--mp4-hair)}.mp4-prow:hover{background:var(--mp4-hover)}.mp4-prow .mp4-pmark{margin-top:4px}
 .mp4-prow-main{display:flex;flex-direction:column;gap:4px;min-width:0}.mp4-prow-name{font-size:14px;line-height:24px;font-weight:500;color:var(--mp4-fg)}
 .mp4-prow-desc{font-size:14px;line-height:24px;color:var(--mp4-fg3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp4-prow-dir{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-prow-mirror,.mp4-dir-mirror{overflow-wrap:anywhere}
+.mp4-dir-line{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;min-width:0;padding:8px 12px;border:.5px solid var(--mp4-hair);border-radius:8px;color:var(--mp4-fg3)}.mp4-dir-line .mp4-ell{flex:1}
 .mp4-prow-meta{display:flex;align-items:center;gap:12px;font-size:14px;line-height:24px;color:var(--mp4-fg3);white-space:nowrap}.mp4-prow-meta>span{display:inline-flex;align-items:center;gap:4px}.mp4-prow-wait{color:var(--mp4-attn)}
 .mp4-time{font-variant-numeric:tabular-nums;font-size:14px;line-height:24px}
 .mp4-check-mark{display:inline-flex;align-items:center;justify-content:center;height:20px}.mp4-check-todo{width:8px;height:8px;border-radius:50%;box-shadow:inset 0 0 0 1px var(--mp4-fg3)}
@@ -6690,6 +7011,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 				shell.showNav();
 				return () => { shell.showNative(); shell.showNav = null; shell.showNative = null; };
 			}), "mira-projects: left column");
+			ctx.effect(() => ctx.slots.inject("sidebar.footer.action", () => ctx.slots.register({ name: "sidebar.footer.action", id: "mira-workspace-switch" }, WorkspaceSwitch)), "mira-projects: workspace switch");
 
 			ctx.effect(() => ctx.slots.inject("main", () => {
 				const dispose = ctx.slots.register({ name: "main", key: PANEL_ID, locale: NS }, ProjectsPage);
@@ -6745,8 +7067,18 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.quietTurnRule = quietTurnRule;
 		exports.agentChildState = agentChildState; exports.agentChildOwner = agentChildOwner; exports.steerReceiptLabel = steerReceiptLabel;
 		exports.openNativeSession = openNativeSession;
+		exports.pickProjectDirectory = pickProjectDirectory;
+		exports.remoteTabVisible = remoteTabVisible;
+		exports.filterRemoteOverview = filterRemoteOverview;
+		exports.createProjectPayload = createProjectPayload;
+		exports.remoteDirectoryText = remoteDirectoryText;
+		exports.projectDirectoryText = projectDirectoryText;
+		exports.remotePathSuggestions = remotePathSuggestions;
+		exports.remoteBrowseStatus = remoteBrowseStatus;
+		exports.createSingleFlight = createSingleFlight;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
+		exports.AskMira = AskMira;
 		return module.exports;
 	}
 });

@@ -18,3 +18,13 @@ test('the sidebar 最近 rows are one line, and an empty task list says how a ta
   assert.match(src, /function TasksEmpty\(\)/)
   assert.match(src, /groups\.length \+ archived\.length === 0 \? \(q\.trim\(\) \? h\(\"p\", \{ className: \"mp4-tsearch-none\" \}, `没有找到「\$\{q\.trim\(\)\}」`\) : h\(TasksEmpty\)\)/, 'a search with no match says so; an empty project shows how a task gets there')
 })
+
+test('the plugin only adds a switch between the original project sidebar and DSH native workspaces', () => {
+  assert.match(src, /ctx\.slots\.register\(\{ name: "sidebar\.workspaces", priority: -10 \}, WorkspaceProjects\)/)
+  assert.match(src, /ctx\.slots\.register\(\{ name: "sidebar\.footer\.action", id: "mira-workspace-switch" \}, WorkspaceSwitch\)/)
+  assert.match(src, /data-mira-workspace-switch/)
+  assert.match(src, /shell\.showNative\?\.\(\)/)
+  assert.match(src, /inject\("sidebar\.workspaces"[\s\S]*?inject\("main"/, 'the original sidebar registration stays before the main slots')
+  assert.match(src, /if \(active === HOME_ID \|\| active === PANEL_ID\) shell\.showNav\?\.\(\);/, 'Mira panels still bring the project sidebar back')
+  assert.match(src, /allTasks\(snap\)\.filter\(\(\{ t \}\) => !t\.resolved\)/, 'the original recent task list is unchanged')
+})
