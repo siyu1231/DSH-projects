@@ -950,32 +950,119 @@ window.__ModuleLoader__.load({
 			return { primary: project.cwd, mirror: null, remote: false };
 		}
 
+		function remotePathSuggestions(listing, input) {
+			const items = listing && Array.isArray(listing.items) ? listing.items.filter(item => item && item.type === "dir" && typeof item.path === "string" && item.path) : [];
+			if (!items.length) return [];
+			const raw = String(input == null ? "" : input).trim();
+			const sep = raw.includes("\\") || /^[a-zA-Z]:/.test(raw) ? "\\" : "/";
+			const cut = raw.lastIndexOf(sep);
+			const parent = cut >= 0 ? raw.slice(0, cut + 1) : null;
+			const segment = cut >= 0 ? raw.slice(cut + 1) : raw;
+			const normalize = value => String(value == null ? "" : value).replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+			const windowsPath = value => /^[a-zA-Z]:/.test(value) || String(value).includes("\\");
+			const sameParent = (a, b) => {
+				const left = normalize(a), right = normalize(b);
+				return windowsPath(a) || windowsPath(b) ? left.toLowerCase() === right.toLowerCase() : left === right;
+			};
+			if (parent != null && !sameParent(parent, listing.path || "")) return [];
+			const needle = segment.toLowerCase();
+			return items
+				.filter(item => String(item.name || remoteBaseName(item.path)).toLowerCase().startsWith(needle))
+				.sort((a, b) => String(a.name || a.path).localeCompare(String(b.name || b.path)))
+				.slice(0, 40);
+		}
+
+		function remoteBrowseStatus(phase) {
+			if (phase === "connecting") return "正在连接远程主机…";
+			if (phase === "loading") return "加载中…";
+			if (phase === "mirroring") return "镜像中…";
+			return "";
+		}
+
+		function createSingleFlight() {
+			let running = false;
+			const run = async task => {
+				if (running) return { skipped: true };
+				running = true;
+				try { return { skipped: false, value: await task() }; }
+				catch (error) { return { skipped: false, error }; }
+				finally { running = false; }
+			};
+			run.active = () => running;
+			return run;
+		}
+
 		function ProjectDirectoryPicker({ cwd, remote, busy, picking, overview, onPickLocal, onChooseRemote, onClear }) {
 			const [tab, setTab] = useState("local");
 			const [query, setQuery] = useState("");
 			const [machine, setMachine] = useState(null);
 			const [remotePath, setRemotePath] = useState("");
+			const [listing, setListing] = useState(null);
+			const [phase, setPhase] = useState("idle");
+			const [browseError, setBrowseError] = useState(null);
+			const [suggestOpen, setSuggestOpen] = useState(false);
+			const browseSeq = useRef(0);
+			const browseFlight = useRef(null);
+			if (!browseFlight.current) browseFlight.current = createSingleFlight();
+			const alive = useRef(true);
+			useEffect(() => { alive.current = true; return () => { alive.current = false; browseSeq.current += 1; }; }, []);
 			const showTabs = remoteTabVisible(overview);
 			const summary = remoteDirectoryText(remote);
 			const machines = overview && Array.isArray(overview.machines) ? overview.machines : [];
 			const machineForProject = project => project.machineId != null ? machines.find(m => String(m.id) === String(project.machineId)) : machines.find(m => m.host === project.host && (!project.username || m.username === project.username));
+			const browse = (targetMachine, targetPath, initialPhase) => {
+				if (browseFlight.current.active()) return;
+				const seq = ++browseSeq.current;
+				browseFlight.current(async () => {
+					setBrowseError(null);
+					setPhase(initialPhase || "loading");
+					const data = await act("remoteDirectoryBrowse", { machineId: targetMachine.id, path: targetPath });
+					if (!alive.current || seq !== browseSeq.current) return;
+					if (!data || !Array.isArray(data.items)) throw new Error("远程目录列表格式不正确");
+					const nextPath = typeof data.path === "string" ? data.path : targetPath;
+					setListing({ path: nextPath, parent: typeof data.parent === "string" ? data.parent : null, platform: data.platform || "", items: data.items });
+					setRemotePath(nextPath);
+					setSuggestOpen(false);
+				}).then(result => {
+					if (!alive.current || seq !== browseSeq.current) return;
+					setPhase("idle");
+					if (!result.skipped && "error" in result) setBrowseError(result.error instanceof Error ? result.error.message : String(result.error));
+				});
+			};
+			const navigate = path => {
+				if (!machine || busy || picking || phase !== "idle" || browseFlight.current.active()) return;
+				browse(machine, path, "loading");
+			};
 			const selectTab = next => {
-				if (!showTabs || busy || picking || next === tab) return;
-				if (next === "local") { if (remote) onClear(); setMachine(null); setRemotePath(""); setQuery(""); }
+				if (!showTabs || busy || picking || phase !== "idle" || next === tab) return;
+				if (next === "local") { if (remote) onClear(); browseSeq.current += 1; setMachine(null); setRemotePath(""); setQuery(""); setListing(null); setBrowseError(null); setSuggestOpen(false); }
 				setTab(next);
 			};
 			const choose = () => {
-				if (!machine || busy || picking || !remotePath.trim()) return;
+				if (!machine || busy || picking || phase !== "idle" || browseFlight.current.active() || !remotePath.trim()) return;
 				onChooseRemote({ machineId: machine.id, remotePath: remotePath.trim() });
 			};
+			const selectHost = host => {
+				if (busy || picking || browseFlight.current.active()) return;
+				browseSeq.current += 1;
+				setMachine(host); setRemotePath(""); setQuery(""); setListing(null); setBrowseError(null); setSuggestOpen(false);
+				browse(host, "", "connecting");
+			};
 			const openRecent = project => {
-				setMachine(machineForProject(project) || { id: project.machineId || project.host, name: project.name || project.host || project.machineId, host: project.host, username: project.username });
-				setRemotePath(project.remotePath || "");
-				setQuery("");
+				if (busy || picking || browseFlight.current.active()) return;
+				const host = machineForProject(project) || { id: project.machineId || project.host, name: project.name || project.host || project.machineId, host: project.host, username: project.username };
+				browseSeq.current += 1;
+				setMachine(host); setRemotePath(project.remotePath || ""); setQuery(""); setListing(null); setBrowseError(null); setSuggestOpen(false);
+				browse(host, project.remotePath || "", "connecting");
+			};
+			const switchMachine = () => {
+				if (busy || picking || phase !== "idle" || browseFlight.current.active()) return;
+				browseSeq.current += 1;
+				setMachine(null); setRemotePath(""); setQuery(""); setListing(null); setBrowseError(null); setSuggestOpen(false);
 			};
 			const tabs = h("div", { className: "mp-dir-tabs", role: "tablist" },
-				h(Btn, { quiet: tab !== "local", disabled: busy || picking, role: "tab", "aria-selected": tab === "local", onClick: () => selectTab("local") }, "本机"),
-				h(Btn, { quiet: tab !== "remote", disabled: busy || picking, role: "tab", "aria-selected": tab === "remote", onClick: () => selectTab("remote") }, "远程"));
+				h(Btn, { quiet: tab !== "local", disabled: busy || picking || phase !== "idle", role: "tab", "aria-selected": tab === "local", onClick: () => selectTab("local") }, "本机"),
+				h(Btn, { quiet: tab !== "remote", disabled: busy || picking || phase !== "idle", role: "tab", "aria-selected": tab === "remote", onClick: () => selectTab("remote") }, "远程"));
 			if (!showTabs || tab === "local") {
 				return h("div", { className: "mp-field" },
 					h("span", null, "项目目录（可选）"),
@@ -988,29 +1075,55 @@ window.__ModuleLoader__.load({
 			const filtered = filterRemoteOverview(overview || {}, query);
 			const recentRows = filtered.recentProjects.map((project, index) => {
 				const resolved = machineForProject(project);
-				return h("button", { key: "recent-" + index, type: "button", className: "mp-remote-row", disabled: busy || picking, onClick: () => openRecent(project) },
+				return h("button", { key: "recent-" + index, type: "button", className: "mp-remote-row", disabled: busy || picking || phase !== "idle", onClick: () => openRecent(project) },
 					h("span", { className: "mp-remote-row-title" }, project.name || project.alias || remoteBaseName(project.remotePath) || project.host || project.remotePath),
 					h("span", { className: "mp-remote-row-sub" }, (project.machineName || (resolved && (resolved.name || resolved.host)) || project.host || project.machineId || "") + " · " + (project.remotePath || "")));
 			});
-			const hostRows = filtered.machines.map((host, index) => h("button", { key: "host-" + index, type: "button", className: "mp-remote-row", disabled: busy || picking, onClick: () => { setMachine(host); setRemotePath(""); setQuery(""); } },
+			const hostRows = filtered.machines.map((host, index) => h("button", { key: "host-" + index, type: "button", className: "mp-remote-row", disabled: busy || picking || phase !== "idle", onClick: () => selectHost(host) },
 				h("span", { className: "mp-remote-row-title" }, host.name || host.host || host.id),
 				h("span", { className: "mp-remote-row-sub" }, (host.username ? host.username + "@" : "") + (host.host || ""))));
 			const empty = filtered.recentProjects.length === 0 && filtered.machines.length === 0;
+			const suggestions = machine ? remotePathSuggestions(listing, remotePath) : [];
+			const statusText = picking ? remoteBrowseStatus("mirroring") : (machine ? remoteBrowseStatus(phase) : "");
+			const currentPath = listing ? (listing.path || "驱动器根") : (remotePath || "根目录");
+			const listingItems = listing ? listing.items : [];
+			const hasDir = listingItems.some(item => item && item.type === "dir");
+			const busyRemote = busy || picking || phase !== "idle";
 			return h("div", { className: "mp-field" },
 				h("span", null, "项目目录（可选）"),
 				tabs,
 				summary ? h("div", { className: "mp-remote-chosen" },
 					h("div", { className: "mp-dir-pick" },
 						h("span", { className: "mp-dir-path", title: summary.remote }, summary.remote),
-						h(Btn, { quiet: true, disabled: busy || picking, onClick: onClear }, "清除")),
+						h(Btn, { quiet: true, disabled: busyRemote, onClick: onClear }, "清除")),
 					h("p", { className: "mp-create-note" }, summary.mirror)) : null,
 				machine ? h("div", { className: "mp-remote-pane" },
 					h("div", { className: "mp-dir-pick" },
-						h(Btn, { quiet: true, disabled: busy || picking, onClick: () => { setMachine(null); setRemotePath(""); setQuery(""); } }, "切换主机或项目"),
+						h(Btn, { quiet: true, disabled: busyRemote, onClick: switchMachine }, "切换主机或项目"),
 						h("span", { className: "mp-remote-machine" }, "远程机器：" + (machine.name || machine.host || machine.id))),
-					h("input", { type: "text", value: remotePath, onChange: e => setRemotePath(e.target.value), placeholder: "输入远程路径", "aria-label": "远程路径", disabled: busy || picking, onKeyDown: e => { if (e.key === "Enter") { e.preventDefault(); choose(); } } }),
 					h("div", { className: "mp-dir-pick" },
-						h(Btn, { disabled: busy || picking || !remotePath.trim(), onClick: choose }, picking ? "正在打开远程项目…" : "选择远程目录"))) :
+						h(Btn, { quiet: true, disabled: busyRemote || !listing || listing.parent == null, onClick: () => { if (listing && listing.parent != null) navigate(listing.parent); } }, "上一级"),
+						h(Btn, { quiet: true, disabled: busyRemote, onClick: () => navigate("") }, "主目录"),
+						h("span", { className: "mp-dir-path", title: currentPath }, currentPath)),
+					h("div", { className: "mp-remote-path" },
+						h("input", { type: "text", value: remotePath, onChange: e => { setRemotePath(e.target.value); setSuggestOpen(true); }, onFocus: () => setSuggestOpen(true), placeholder: "输入远程路径（自动补全）", "aria-label": "远程路径", disabled: busyRemote, onKeyDown: e => { if (e.key === "Enter") { e.preventDefault(); choose(); } } }),
+						suggestOpen && suggestions.length ? h("div", { className: "mp-remote-suggest", role: "listbox", "aria-label": "路径建议" },
+							suggestions.map(item => h("button", { key: item.path, type: "button", role: "option", className: "mp-remote-row", disabled: busyRemote, onMouseDown: e => e.preventDefault(), onClick: () => { setRemotePath(item.path); setSuggestOpen(false); } },
+								h("span", { className: "mp-remote-row-title" }, item.name || remoteBaseName(item.path)),
+								h("span", { className: "mp-remote-row-sub" }, item.path)))) : null),
+					statusText ? h("p", { className: "mp-create-note", role: "status" }, statusText) : null,
+					browseError ? h("div", { className: "mp-error", role: "alert" }, browseError) : null,
+					listing && listingItems.length ? h("div", { className: "mp-remote-browse", role: "list", "aria-label": "远程目录" },
+						listingItems.map((item, index) => {
+							const isDir = !!item && item.type === "dir";
+							return h("button", { key: (item && item.path) || ("item-" + index), type: "button", className: "mp-remote-row", disabled: busyRemote || !isDir, title: isDir ? "进入 " + (item.name || item.path) : "文件", onClick: () => { if (isDir) navigate(item.path); } },
+								h("span", { className: "mp-remote-row-title" }, (item && (item.name || item.path)) || ""),
+								h("span", { className: "mp-remote-row-sub" }, isDir ? "目录" : "文件"));
+						})) : null,
+					listing && listingItems.length === 0 ? h("p", { className: "mp-create-note" }, listing.path ? "（空目录）" : "（没有可用的驱动器）") : null,
+					listing && listingItems.length > 0 && !hasDir ? h("p", { className: "mp-create-note" }, "（没有子目录，可直接选用当前路径）") : null,
+					h("div", { className: "mp-dir-pick" },
+						h(Btn, { disabled: busy || picking || phase !== "idle" || !remotePath.trim(), onClick: choose }, picking ? "镜像中…" : "选择远程目录"))) :
 				h("div", { className: "mp-remote-pane" },
 					h("input", { type: "search", value: query, onChange: e => setQuery(e.target.value), placeholder: "搜索项目、主机或路径…", "aria-label": "搜索项目、主机或路径", disabled: busy || picking }),
 					filtered.recentProjects.length ? h("div", { className: "mp-remote-section" }, h("div", { className: "mp-remote-heading" }, "最近打开的项目"), recentRows) : null,
@@ -1039,33 +1152,39 @@ window.__ModuleLoader__.load({
 				act("remoteDirectoryOverview").then(data => { if (alive) setRemoteOverview(data); }).catch(() => { if (alive) setRemoteOverview({ available: false }); });
 				return () => { alive = false; };
 			}, []);
-			const submit = async (event) => {
+			const pickerFlight = useRef(null);
+			if (!pickerFlight.current) pickerFlight.current = createSingleFlight();
+			const submitFlight = useRef(null);
+			if (!submitFlight.current) submitFlight.current = createSingleFlight();
+			const showError = e => setError(e instanceof Error ? e.message : String(e));
+			const submit = (event) => {
 				event.preventDefault();
-				if (!name.trim() || picking) return;
-				setBusy(true); setError(null);
-				try { const res = await act("createProject", createProjectPayload({ name, instructions, cwd, isolated, gitlabEnabled, gitlabUrl, gitlabProject, targetBranch, tokenEnv, remote })); onCreated(res.projectId); }
-				catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-				finally { setBusy(false); }
+				if (!name.trim() || pickerFlight.current.active() || submitFlight.current.active()) return;
+				return submitFlight.current(async () => {
+					setBusy(true); setError(null);
+					try { const res = await act("createProject", createProjectPayload({ name, instructions, cwd, isolated, gitlabEnabled, gitlabUrl, gitlabProject, targetBranch, tokenEnv, remote })); onCreated(res.projectId); }
+					finally { setBusy(false); }
+				}).then(result => { if (!result.skipped && "error" in result) showError(result.error); });
 			};
-			const pickDirectory = async () => {
-				setPicking(true); setError(null);
-				try {
-					const picked = await pickProjectDirectory(shell.workspace);
-					if (picked) { setCwd(picked); setRemote(null); }
-				} catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-				finally { setPicking(false); }
+			const runPicker = task => {
+				if (submitFlight.current.active() || pickerFlight.current.active()) return;
+				return pickerFlight.current(async () => {
+					setPicking(true); setError(null);
+					try { await task(); }
+					finally { setPicking(false); }
+				}).then(result => { if (!result.skipped && "error" in result) showError(result.error); });
 			};
-			const chooseRemote = async ({ machineId, remotePath }) => {
-				setPicking(true); setError(null);
-				try {
-					const chosen = await act("remoteDirectoryChoose", { machineId, remotePath });
-					if (!chosen || typeof chosen.localMirror !== "string" || !chosen.localMirror) throw new Error("远程目录选择失败：未返回本机镜像路径");
-					setCwd(chosen.localMirror);
-					setRemote({ machineId: chosen.machineId, machineName: chosen.machineName, remotePath: chosen.remotePath, localMirror: chosen.localMirror });
-				} catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-				finally { setPicking(false); }
-			};
-			const clearDirectory = () => { setCwd(""); setRemote(null); setError(null); };
+			const pickDirectory = () => runPicker(async () => {
+				const picked = await pickProjectDirectory(shell.workspace);
+				if (picked) { setCwd(picked); setRemote(null); }
+			});
+			const chooseRemote = ({ machineId, remotePath }) => runPicker(async () => {
+				const chosen = await act("remoteDirectoryChoose", { machineId, remotePath });
+				if (!chosen || typeof chosen.localMirror !== "string" || !chosen.localMirror) throw new Error("远程目录选择失败：未返回本机镜像路径");
+				setCwd(chosen.localMirror);
+				setRemote({ machineId: chosen.machineId, machineName: chosen.machineName, remotePath: chosen.remotePath, localMirror: chosen.localMirror });
+			});
+			const clearDirectory = () => { if (busy || picking || pickerFlight.current.active() || submitFlight.current.active()) return; setCwd(""); setRemote(null); setError(null); };
 			return h("form", { className: "mp-create", onSubmit: submit, style: { maxHeight: "78vh", overflowY: "auto" } },
 				h("label", null, "项目名", h("input", { value: name, autoFocus: true, maxLength: 80, onChange: (e) => setName(e.target.value), placeholder: "例如：官网改版" })),
 				h("label", null, "项目说明（可选）", h("textarea", { value: instructions, rows: 3, onChange: (e) => setInstructions(e.target.value), placeholder: "所有助理都会读到：目标、约束、代码在哪" })),
@@ -6169,6 +6288,9 @@ body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.m
 .mp-create .mp-remote-row-sub{font-size:14px;line-height:24px;color:var(--fg-hint);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp-create .mp-remote-machine{font-weight:400;color:var(--fg-muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp-create .mp-remote-hint{color:var(--fg-muted)}
+.mp-create .mp-remote-path{display:flex;flex-direction:column;gap:4px;min-width:0}
+.mp-create .mp-remote-suggest{display:flex;flex-direction:column;gap:4px;padding:4px;max-height:180px;overflow-y:auto;border:.5px solid var(--hair);border-radius:8px;background:var(--card)}
+.mp-create .mp-remote-browse{display:flex;flex-direction:column;gap:4px;max-height:220px;overflow-y:auto}
 .mp-create-bar{display:flex;justify-content:flex-end;gap:8px}
 .mp-error{color:var(--danger-strong);font-size:14px;padding:0 12px 8px;line-height:24px}
 .mp-composer .mp-error{padding:0}
@@ -6956,6 +7078,9 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.createProjectPayload = createProjectPayload;
 		exports.remoteDirectoryText = remoteDirectoryText;
 		exports.projectDirectoryText = projectDirectoryText;
+		exports.remotePathSuggestions = remotePathSuggestions;
+		exports.remoteBrowseStatus = remoteBrowseStatus;
+		exports.createSingleFlight = createSingleFlight;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		exports.AskMira = AskMira;
