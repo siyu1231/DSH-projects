@@ -15,6 +15,7 @@ import { EXTERNAL_PROVIDERS, RUNTIME_LABELS, runnerSlot } from './external-runti
 import { COMPUTER_PLATFORMS, HOST, placeOf } from './computers.js'
 import { normalizeGitlab } from './gitlab.js'
 import { normalizeMembers, reasoningEffortOf, sameSelection, selectionOf } from './members.js'
+import { RemoteDirectory } from './remote-directory.js'
 
 const MAX_TEXT = 20_000
 const NOTIFY_COORDINATOR = new Set(['review_ready', 'failed', 'done', 'blocked'])
@@ -119,12 +120,19 @@ export class Actions {
    * @param {import('./store.js').ProjectStore} store
    * @param {import('./driver.js').Driver} driver
    */
-  constructor(store, driver, { files } = {}) {
+  constructor(store, driver, { files, remoteDirectory } = {}) {
     this.store = store
     this.driver = driver
     this.files = files
+    this.remoteDirectory = remoteDirectory ?? new RemoteDirectory(driver?.ctx)
     this.workspaces = new ThreadWorkspaces(store)
   }
+
+  remoteDirectoryOverview() { return this.remoteDirectory.overview() }
+
+  remoteDirectoryBrowse(input) { return this.remoteDirectory.browse(input) }
+
+  remoteDirectoryChoose(input) { return this.remoteDirectory.choose(input) }
 
   commit(projectId, event, reason) {
     const committed = this.store.append(projectId, event)
@@ -149,20 +157,29 @@ export class Actions {
       throw new Error('项目目录需要是 DSH 所在电脑上一个已存在文件夹的绝对路径')
     }
     if (!['auto', 'shared', 'worktree'].includes(workspaceMode)) throw new Error('workspaceMode 只能是 auto、shared 或 worktree')
-    const repository = folder && workspaceMode !== 'shared' ? repositoryAt(folder) : null
-    if (workspaceMode === 'worktree' && (!repository || repository.unavailable)) throw new Error(repository?.unavailable ?? '独立工作目录需要一个已有提交的 Git 仓库')
-    const workspace = repository?.root ? { mode: 'worktree', repository: repository.root, subdirectory: repository.subdirectory } : { mode: 'shared', ...(repository?.unavailable ? { reason: repository.unavailable } : {}) }
-    const gitlab = normalizeGitlab(gitlabConfig)
-    if (gitlab && workspace.mode !== 'worktree') throw new Error('GitLab 交付需要独立 worktree，请选择已有提交的 Git 项目')
-    const event = this.store.createProject({
-      name: text(name, '项目名', 80),
-      instructions: typeof instructions === 'string' ? instructions.slice(0, MAX_TEXT) : '',
-      cwd: folder,
-      workspace,
-      gitlab,
-      ...(members ? { members } : {}),
-    })
-    return { projectId: event.projectId }
+    const finish = mirror => {
+      // Remote projects have no ssh credentials or mount handling for worktrees/GitLab; they must stay shared local mirrors.
+      if (mirror && (workspaceMode !== 'shared' || (gitlabConfig != null && gitlabConfig !== false))) {
+        throw new Error('远程项目暂不支持，需先切回本地')
+      }
+      const repository = folder && workspaceMode !== 'shared' ? repositoryAt(folder) : null
+      if (workspaceMode === 'worktree' && (!repository || repository.unavailable)) throw new Error(repository?.unavailable ?? '独立工作目录需要一个已有提交的 Git 仓库')
+      const workspace = repository?.root ? { mode: 'worktree', repository: repository.root, subdirectory: repository.subdirectory } : { mode: 'shared', ...(repository?.unavailable ? { reason: repository.unavailable } : {}) }
+      const gitlab = normalizeGitlab(gitlabConfig)
+      if (gitlab && workspace.mode !== 'worktree') throw new Error('GitLab 交付需要独立 worktree，请选择已有提交的 Git 项目')
+      const event = this.store.createProject({
+        name: text(name, '项目名', 80),
+        instructions: typeof instructions === 'string' ? instructions.slice(0, MAX_TEXT) : '',
+        cwd: folder,
+        workspace,
+        gitlab,
+        ...(members ? { members } : {}),
+      })
+      return { projectId: event.projectId }
+    }
+    // Keep the synchronous return for callers without dshRemote; only available remote support needs a mirror lookup.
+    const lookup = folder === undefined ? null : this.remoteDirectory.mirrorFor(folder)
+    return lookup && typeof lookup.then === 'function' ? lookup.then(finish) : finish(lookup)
   }
 
   /**

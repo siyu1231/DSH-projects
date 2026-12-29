@@ -1,0 +1,165 @@
+/**
+ * Ticket #21: new projects can choose a remote directory through dsh-remote's host API.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Actions } from '../lib/actions.js'
+import { Driver } from '../lib/driver.js'
+import { ProjectStore } from '../lib/store.js'
+
+const MACHINE = { id: 'm1', name: '构建机', host: 'build.example', username: 'dev' }
+const GITLAB = { url: 'https://gitlab.example.com', project: 'group/app', targetBranch: 'main', tokenEnv: 'GITLAB_TOKEN' }
+
+async function fails(fn, pattern, message) {
+  let error
+  try { await fn() } catch (caught) { error = caught }
+  assert.ok(error, message ?? 'expected the call to fail')
+  assert.match(String(error?.message ?? error), pattern, message)
+}
+
+function fakeRemote(mirrorDir) {
+  const calls = []
+  const record = (method, args) => { calls.push({ method, args }) }
+  const api = {
+    apiVersion: 1,
+    async listMachines() { record('listMachines'); return { machines: [MACHINE], currentId: 'm1' } },
+    async listRemoteProjects() {
+      record('listRemoteProjects')
+      return [{ dir: 'C:/mirror/a', host: MACHINE.host, username: MACHINE.username, remotePath: '/srv/a', name: 'a', machineId: 'm1' }]
+    },
+    async listDir(args) {
+      record('listDir', args)
+      return { path: args.path, parent: '/', platform: 'posix', items: [{ name: 'a', path: '/srv/a', type: 'dir' }], machine: MACHINE }
+    },
+    async pickRemoteWorkspace(args) {
+      record('pickRemoteWorkspace', args)
+      return { machineId: args.machineId, remotePath: args.remotePath, localMirror: mirrorDir, title: '构建机 · /srv/a', workspace: { id: 'must-not-leak' }, status: { machineId: 'm1' } }
+    },
+    async listWorkspaceMirrors() {
+      record('listWorkspaceMirrors')
+      return [{ localMirror: mirrorDir, remotePath: '/srv/a', host: MACHINE.host, port: 22, username: MACHINE.username, machineId: MACHINE.id, machineName: MACHINE.name, title: '构建机 · /srv/a', registered: false }]
+    },
+  }
+  return { api, calls }
+}
+
+function world(t, makeRemote = () => undefined) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-remote-')))
+  const mirror = join(root, 'mirror', 'a')
+  mkdirSync(mirror, { recursive: true })
+  const logger = { warn() {}, info() {} }
+  const store = new ProjectStore(join(root, 'data'), logger)
+  store.load()
+  const remoteBox = { value: undefined }
+  const ctx = {
+    logger,
+    agents: { withoutInitiator: fn => fn(), get: () => undefined },
+    sessions: { flush: async () => {} },
+    get: name => name === 'dshRemote' ? remoteBox.value : undefined,
+  }
+  const remote = makeRemote(mirror, root)
+  remoteBox.value = remote && remote.api ? remote.api : remote
+  const driver = new Driver(ctx, store, content => ({ content }), { handoffMs: 30 })
+  const actions = new Actions(store, driver)
+  t.after(() => { driver.stop(); rmSync(root, { recursive: true, force: true }) })
+  return { root, mirror, store, actions, remote }
+}
+
+test('remote directory actions stay unavailable unless dshRemote matches apiVersion 1 and has every required method', async (t) => {
+  const cases = [
+    ['not installed', () => undefined],
+    ['wrong version', mirror => { const r = fakeRemote(mirror); r.api.apiVersion = 2; return r }],
+    ['missing choose', mirror => { const r = fakeRemote(mirror); delete r.api.pickRemoteWorkspace; return r }],
+    ['missing mirrors', mirror => { const r = fakeRemote(mirror); r.api.listWorkspaceMirrors = 'nope'; return r }],
+  ]
+  for (const [label, make] of cases) {
+    const w = world(t, make)
+    assert.deepEqual(await w.actions.remoteDirectoryOverview(), { available: false }, label)
+    await fails(() => w.actions.remoteDirectoryBrowse({ machineId: 'm1', path: '/srv' }), /远程目录选择不可用/, label)
+    await fails(() => w.actions.remoteDirectoryChoose({ machineId: 'm1', remotePath: '/srv/a' }), /远程目录选择不可用/, label)
+    if (w.remote?.calls) assert.deepEqual(w.remote.calls, [], label + ' must not touch dshRemote')
+  }
+})
+
+test('remote directory overview, browse and choose use explicit machine selection and never register or leak a workspace', async (t) => {
+  const w = world(t, mirror => fakeRemote(mirror))
+  assert.deepEqual(await w.actions.remoteDirectoryOverview(), {
+    available: true,
+    machines: [MACHINE],
+    recentProjects: [{ dir: 'C:/mirror/a', host: MACHINE.host, username: MACHINE.username, remotePath: '/srv/a', name: 'a', machineId: 'm1' }],
+  })
+  const dir = await w.actions.remoteDirectoryBrowse({ machineId: 'm1', path: '/home/dev' })
+  assert.equal(dir.path, '/home/dev')
+  assert.deepEqual(w.remote.calls.find(c => c.method === 'listDir'), { method: 'listDir', args: { machineId: 'm1', path: '/home/dev' } })
+  const chosen = await w.actions.remoteDirectoryChoose({ machineId: 'm1', remotePath: '/srv/a' })
+  assert.deepEqual(w.remote.calls.find(c => c.method === 'pickRemoteWorkspace'), {
+    method: 'pickRemoteWorkspace',
+    args: { machineId: 'm1', remotePath: '/srv/a', registerWorkspace: false },
+  })
+  assert.deepEqual(chosen, { machineId: 'm1', machineName: '构建机', remotePath: '/srv/a', localMirror: w.mirror })
+  assert.equal('workspace' in chosen, false)
+  assert.equal('status' in chosen, false)
+  assert.equal(JSON.stringify(chosen).includes('must-not-leak'), false)
+})
+
+test('a mirror cwd only creates shared projects without GitLab and the project record adds no remote fields', async (t) => {
+  const w = world(t, mirror => fakeRemote(mirror))
+  const rejected = [
+    ['auto', { workspaceMode: 'auto' }],
+    ['worktree', { workspaceMode: 'worktree' }],
+    ['auto without a mode', {}],
+    ['gitlab', { workspaceMode: 'shared', gitlab: GITLAB }],
+  ]
+  for (const [label, extra] of rejected) {
+    await fails(
+      () => w.actions.createProject({ name: '远程项目', cwd: w.mirror, ...extra }),
+      /远程项目暂不支持，需先切回本地/,
+      label,
+    )
+  }
+  const { projectId } = await w.actions.createProject({ name: '远程共享', instructions: '说明', cwd: w.mirror, workspaceMode: 'shared' })
+  const project = w.store.get(projectId)
+  assert.equal(project.cwd, w.mirror)
+  assert.equal(project.workspace.mode, 'shared')
+  assert.equal(project.gitlab, null)
+  const created = project.events.find(e => e.type === 'project.created')
+  assert.ok(created)
+  assert.equal(created.cwd, w.mirror)
+  assert.equal(Object.keys(created).some(k => /remote|machine|credential|password|passphrase/i.test(k)), false)
+  const serialized = JSON.stringify(created)
+  for (const leaked of [MACHINE.name, MACHINE.host, '/srv/a', 'password', 'passphrase']) {
+    assert.equal(serialized.includes(leaked), false, 'project record must not leak ' + leaked)
+  }
+})
+
+test('local creation stays synchronous without dshRemote and keeps its existing validation when remote support is available', async (t) => {
+  const plain = world(t)
+  const local = join(plain.root, 'local')
+  mkdirSync(local)
+  const sync = plain.actions.createProject({ name: '本地共享', cwd: local, workspaceMode: 'shared' })
+  assert.equal(sync instanceof Promise, false)
+  assert.equal(plain.store.get(sync.projectId).cwd, local)
+
+  const w = world(t, mirror => fakeRemote(mirror))
+  const availableLocal = join(w.root, 'local')
+  mkdirSync(availableLocal)
+  await fails(
+    () => w.actions.createProject({ name: '不存在', cwd: join(w.root, 'nope') }),
+    /项目目录需要是 DSH 所在电脑上一个已存在文件夹的绝对路径/,
+  )
+  await fails(
+    () => w.actions.createProject({ name: '共享 GitLab', cwd: availableLocal, workspaceMode: 'shared', gitlab: GITLAB }),
+    /GitLab 交付需要独立 worktree/,
+  )
+  await fails(
+    () => w.actions.createProject({ name: '非仓库', cwd: availableLocal, workspaceMode: 'worktree' }),
+    /独立工作目录需要一个已有提交的 Git 仓库/,
+  )
+  const { projectId } = await w.actions.createProject({ name: '本地目录', cwd: availableLocal, workspaceMode: 'auto' })
+  const project = w.store.get(projectId)
+  assert.equal(project.cwd, availableLocal)
+  assert.equal(project.workspace.mode, 'shared')
+})

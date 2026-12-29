@@ -904,10 +904,118 @@ window.__ModuleLoader__.load({
 			return desktop ? desktop.pick() : workspace.pickDirectory();
 		}
 
+		function remoteBaseName(value) {
+			const cleaned = String(value || "").replace(/\\/g, "/").replace(/\/+$/, "");
+			const slash = cleaned.lastIndexOf("/");
+			return slash >= 0 ? cleaned.slice(slash + 1) : cleaned;
+		}
+
+		function remoteTabVisible(overview) {
+			return !!(overview && overview.available === true);
+		}
+
+		function filterRemoteOverview(overview, query) {
+			const machines = overview && Array.isArray(overview.machines) ? overview.machines : [];
+			const recentProjects = overview && Array.isArray(overview.recentProjects) ? overview.recentProjects : [];
+			const needle = typeof query === "string" ? query.trim().toLowerCase() : "";
+			if (!needle) return { machines, recentProjects };
+			const byId = new Map(machines.map(machine => [String(machine.id), machine]));
+			const matches = values => values.some(value => typeof value === "string" && value.toLowerCase().includes(needle));
+			return {
+				machines: machines.filter(machine => matches([machine.name, machine.host, machine.username, machine.id])),
+				recentProjects: recentProjects.filter(project => {
+					const machine = project.machineId != null ? byId.get(String(project.machineId)) : null;
+					return matches([project.name, project.alias, remoteBaseName(project.remotePath), project.host, project.username, project.remotePath, project.machineName, machine && machine.name, machine && machine.host, machine && machine.username]);
+				}),
+			};
+		}
+
+		function createProjectPayload({ name, instructions, cwd, isolated, gitlabEnabled, gitlabUrl, gitlabProject, targetBranch, tokenEnv, remote }) {
+			const base = { name: String(name == null ? "" : name).trim(), instructions: instructions == null ? "" : instructions, cwd: cwd == null ? "" : cwd };
+			if (remote) return { ...base, workspaceMode: "shared" };
+			return { ...base, workspaceMode: gitlabEnabled ? "worktree" : isolated ? "auto" : "shared", ...(gitlabEnabled ? { gitlab: { url: gitlabUrl, project: gitlabProject, targetBranch, tokenEnv } } : {}) };
+		}
+
+		function remoteDirectoryText(remote) {
+			if (!remote) return null;
+			return { remote: (remote.machineName || remote.machineId) + " · " + remote.remotePath, mirror: "本机镜像：" + remote.localMirror };
+		}
+
+		function ProjectDirectoryPicker({ cwd, remote, busy, picking, overview, onPickLocal, onChooseRemote, onClear }) {
+			const [tab, setTab] = useState("local");
+			const [query, setQuery] = useState("");
+			const [machine, setMachine] = useState(null);
+			const [remotePath, setRemotePath] = useState("");
+			const showTabs = remoteTabVisible(overview);
+			const summary = remoteDirectoryText(remote);
+			const machines = overview && Array.isArray(overview.machines) ? overview.machines : [];
+			const machineForProject = project => project.machineId != null ? machines.find(m => String(m.id) === String(project.machineId)) : machines.find(m => m.host === project.host && (!project.username || m.username === project.username));
+			const selectTab = next => {
+				if (!showTabs || busy || picking || next === tab) return;
+				if (next === "local") { if (remote) onClear(); setMachine(null); setRemotePath(""); setQuery(""); }
+				setTab(next);
+			};
+			const choose = () => {
+				if (!machine || busy || picking || !remotePath.trim()) return;
+				onChooseRemote({ machineId: machine.id, remotePath: remotePath.trim() });
+			};
+			const openRecent = project => {
+				setMachine(machineForProject(project) || { id: project.machineId || project.host, name: project.name || project.host || project.machineId, host: project.host, username: project.username });
+				setRemotePath(project.remotePath || "");
+				setQuery("");
+			};
+			const tabs = h("div", { className: "mp-dir-tabs", role: "tablist" },
+				h(Btn, { quiet: tab !== "local", disabled: busy || picking, role: "tab", "aria-selected": tab === "local", onClick: () => selectTab("local") }, "本机"),
+				h(Btn, { quiet: tab !== "remote", disabled: busy || picking, role: "tab", "aria-selected": tab === "remote", onClick: () => selectTab("remote") }, "远程"));
+			if (!showTabs || tab === "local") {
+				return h("div", { className: "mp-field" },
+					h("span", null, "项目目录（可选）"),
+					showTabs ? tabs : null,
+					h("div", { className: "mp-dir-pick" },
+						h("span", { className: "mp-dir-path" + (cwd ? "" : " mp-dir-empty"), title: cwd || undefined }, cwd || "未选择目录"),
+						h(Btn, { disabled: busy || picking, onClick: onPickLocal }, picking ? "选择中…" : cwd ? "重新选择" : "选择目录"),
+						cwd ? h(Btn, { quiet: true, disabled: busy || picking, onClick: onClear }, "清除") : null));
+			}
+			const filtered = filterRemoteOverview(overview || {}, query);
+			const recentRows = filtered.recentProjects.map((project, index) => {
+				const resolved = machineForProject(project);
+				return h("button", { key: "recent-" + index, type: "button", className: "mp-remote-row", disabled: busy || picking, onClick: () => openRecent(project) },
+					h("span", { className: "mp-remote-row-title" }, project.name || project.alias || remoteBaseName(project.remotePath) || project.host || project.remotePath),
+					h("span", { className: "mp-remote-row-sub" }, (project.machineName || (resolved && (resolved.name || resolved.host)) || project.host || project.machineId || "") + " · " + (project.remotePath || "")));
+			});
+			const hostRows = filtered.machines.map((host, index) => h("button", { key: "host-" + index, type: "button", className: "mp-remote-row", disabled: busy || picking, onClick: () => { setMachine(host); setRemotePath(""); setQuery(""); } },
+				h("span", { className: "mp-remote-row-title" }, host.name || host.host || host.id),
+				h("span", { className: "mp-remote-row-sub" }, (host.username ? host.username + "@" : "") + (host.host || ""))));
+			const empty = filtered.recentProjects.length === 0 && filtered.machines.length === 0;
+			return h("div", { className: "mp-field" },
+				h("span", null, "项目目录（可选）"),
+				tabs,
+				summary ? h("div", { className: "mp-remote-chosen" },
+					h("div", { className: "mp-dir-pick" },
+						h("span", { className: "mp-dir-path", title: summary.remote }, summary.remote),
+						h(Btn, { quiet: true, disabled: busy || picking, onClick: onClear }, "清除")),
+					h("p", { className: "mp-create-note" }, summary.mirror)) : null,
+				machine ? h("div", { className: "mp-remote-pane" },
+					h("div", { className: "mp-dir-pick" },
+						h(Btn, { quiet: true, disabled: busy || picking, onClick: () => { setMachine(null); setRemotePath(""); setQuery(""); } }, "切换主机或项目"),
+						h("span", { className: "mp-remote-machine" }, "远程机器：" + (machine.name || machine.host || machine.id))),
+					h("input", { type: "text", value: remotePath, onChange: e => setRemotePath(e.target.value), placeholder: "输入远程路径", "aria-label": "远程路径", disabled: busy || picking, onKeyDown: e => { if (e.key === "Enter") { e.preventDefault(); choose(); } } }),
+					h("div", { className: "mp-dir-pick" },
+						h(Btn, { disabled: busy || picking || !remotePath.trim(), onClick: choose }, picking ? "正在打开远程项目…" : "选择远程目录"))) :
+				h("div", { className: "mp-remote-pane" },
+					h("input", { type: "search", value: query, onChange: e => setQuery(e.target.value), placeholder: "搜索项目、主机或路径…", "aria-label": "搜索项目、主机或路径", disabled: busy || picking }),
+					filtered.recentProjects.length ? h("div", { className: "mp-remote-section" }, h("div", { className: "mp-remote-heading" }, "最近打开的项目"), recentRows) : null,
+					filtered.machines.length ? h("div", { className: "mp-remote-section" }, h("div", { className: "mp-remote-heading" }, "SSH 主机"), hostRows) : null,
+					empty ? h("p", { className: "mp-create-note" }, query.trim() ? "没有匹配的项目或主机，试试其他关键词。" : "尚无主机。在运行 DSH 的机器上配置 ~/.ssh/config，然后重试。") : null,
+					h("p", { className: "mp-create-note" }, "选择最近项目可直接打开；选择主机后再选择目录。新主机来自 DSH 所在机器的 ~/.ssh/config。")));
+		}
+
 		function CreateProject({ onCreated, onCancel }) {
 			const [name, setName] = useState("");
 			const [instructions, setInstructions] = useState("");
 			const [cwd, setCwd] = useState("");
+			const [remoteOverview, setRemoteOverview] = useState(null);
+			const [remote, setRemote] = useState(null);
 			const [picking, setPicking] = useState(false);
 			const [isolated, setIsolated] = useState(true);
 			const [gitlabEnabled, setGitlabEnabled] = useState(false);
@@ -917,34 +1025,46 @@ window.__ModuleLoader__.load({
 			const [tokenEnv, setTokenEnv] = useState("GITLAB_TOKEN");
 			const [busy, setBusy] = useState(false);
 			const [error, setError] = useState(null);
+			useEffect(() => {
+				let alive = true;
+				act("remoteDirectoryOverview").then(data => { if (alive) setRemoteOverview(data); }).catch(() => { if (alive) setRemoteOverview({ available: false }); });
+				return () => { alive = false; };
+			}, []);
 			const submit = async (event) => {
 				event.preventDefault();
 				if (!name.trim() || picking) return;
 				setBusy(true); setError(null);
-				try { const res = await act("createProject", { name: name.trim(), instructions, cwd, workspaceMode: gitlabEnabled ? "worktree" : isolated ? "auto" : "shared", ...(gitlabEnabled ? { gitlab: { url: gitlabUrl, project: gitlabProject, targetBranch, tokenEnv } } : {}) }); onCreated(res.projectId); }
-				catch (e) { setError(e.message); }
+				try { const res = await act("createProject", createProjectPayload({ name, instructions, cwd, isolated, gitlabEnabled, gitlabUrl, gitlabProject, targetBranch, tokenEnv, remote })); onCreated(res.projectId); }
+				catch (e) { setError(e instanceof Error ? e.message : String(e)); }
 				finally { setBusy(false); }
 			};
 			const pickDirectory = async () => {
 				setPicking(true); setError(null);
 				try {
 					const picked = await pickProjectDirectory(shell.workspace);
-					if (picked) setCwd(picked);
+					if (picked) { setCwd(picked); setRemote(null); }
 				} catch (e) { setError(e instanceof Error ? e.message : String(e)); }
 				finally { setPicking(false); }
 			};
+			const chooseRemote = async ({ machineId, remotePath }) => {
+				setPicking(true); setError(null);
+				try {
+					const chosen = await act("remoteDirectoryChoose", { machineId, remotePath });
+					if (!chosen || typeof chosen.localMirror !== "string" || !chosen.localMirror) throw new Error("远程目录选择失败：未返回本机镜像路径");
+					setCwd(chosen.localMirror);
+					setRemote({ machineId: chosen.machineId, machineName: chosen.machineName, remotePath: chosen.remotePath, localMirror: chosen.localMirror });
+				} catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+				finally { setPicking(false); }
+			};
+			const clearDirectory = () => { setCwd(""); setRemote(null); setError(null); };
 			return h("form", { className: "mp-create", onSubmit: submit, style: { maxHeight: "78vh", overflowY: "auto" } },
 				h("label", null, "项目名", h("input", { value: name, autoFocus: true, maxLength: 80, onChange: (e) => setName(e.target.value), placeholder: "例如：官网改版" })),
 				h("label", null, "项目说明（可选）", h("textarea", { value: instructions, rows: 3, onChange: (e) => setInstructions(e.target.value), placeholder: "所有助理都会读到：目标、约束、代码在哪" })),
-				h("div", { className: "mp-field" },
-					h("span", null, "项目目录（可选）"),
-					h("div", { className: "mp-dir-pick" },
-						h("span", { className: "mp-dir-path" + (cwd ? "" : " mp-dir-empty"), title: cwd || undefined }, cwd || "未选择目录"),
-						h(Btn, { disabled: busy || picking, onClick: pickDirectory }, picking ? "选择中…" : cwd ? "重新选择" : "选择目录"),
-						cwd ? h(Btn, { quiet: true, disabled: busy || picking, onClick: () => setCwd("") }, "清除") : null)),
-				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: isolated, disabled: gitlabEnabled, onChange: e => setIsolated(e.target.checked) }), "每个任务用自己的工作副本（Git 项目）"),
-				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: gitlabEnabled, onChange: e => { setGitlabEnabled(e.target.checked); if (e.target.checked) setIsolated(true); } }), "交付时在 GitLab 提合并请求，验收后合并"),
-				gitlabEnabled ? h("div", { className: "mp-gitlab-setup" },
+				h(ProjectDirectoryPicker, { cwd, remote, busy, picking, overview: remoteOverview, onPickLocal: pickDirectory, onChooseRemote: chooseRemote, onClear: clearDirectory }),
+				remote ? h("p", { className: "mp-create-note mp-remote-hint" }, "远程项目暂不支持，需先切回本地") : null,
+				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: isolated, disabled: !!remote || gitlabEnabled, onChange: e => setIsolated(e.target.checked) }), "每个任务用自己的工作副本（Git 项目）"),
+				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: gitlabEnabled, disabled: !!remote, onChange: e => { setGitlabEnabled(e.target.checked); if (e.target.checked) setIsolated(true); } }), "交付时在 GitLab 提合并请求，验收后合并"),
+				gitlabEnabled && !remote ? h("div", { className: "mp-gitlab-setup" },
 					h("label", null, "GitLab 地址", h("input", { type: "url", required: true, value: gitlabUrl, onChange: e => setGitlabUrl(e.target.value), placeholder: "https://gitlab.example.com" })),
 					h("label", null, "GitLab 项目", h("input", { required: true, value: gitlabProject, onChange: e => setGitlabProject(e.target.value), placeholder: "group/project 或数字项目 id" })),
 					h("label", null, "目标分支", h("input", { required: true, value: targetBranch, onChange: e => setTargetBranch(e.target.value) })),
@@ -6022,6 +6142,18 @@ body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.m
 .mp-create .mp-dir-pick{display:flex;align-items:center;gap:8px;min-width:0}
 .mp-create .mp-dir-path{flex:1;min-width:0;box-sizing:border-box;min-height:32px;line-height:24px;font-weight:400;color:var(--fg);background:var(--card);border:.5px solid var(--hair);border-radius:8px;padding:4px 12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp-create .mp-dir-path.mp-dir-empty{color:var(--fg-hint)}
+.mp-create .mp-dir-tabs{display:flex;gap:8px}
+.mp-create .mp-remote-pane{display:flex;flex-direction:column;gap:8px;min-width:0}
+.mp-create .mp-remote-chosen{display:flex;flex-direction:column;gap:4px;min-width:0}
+.mp-create .mp-remote-section{display:flex;flex-direction:column;gap:4px}
+.mp-create .mp-remote-heading{font-size:14px;line-height:24px;font-weight:500;color:var(--fg-hint)}
+.mp-create .mp-remote-row{display:flex;flex-direction:column;align-items:flex-start;gap:4px;min-width:0;padding:8px 12px;font:inherit;font-weight:400;text-align:left;color:var(--fg);background:var(--card);border:.5px solid var(--hair);border-radius:8px;cursor:pointer}
+.mp-create .mp-remote-row:hover{border-color:var(--fg-muted)}
+.mp-create .mp-remote-row:disabled{opacity:.6;cursor:default}
+.mp-create .mp-remote-row-title{font-weight:500;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-create .mp-remote-row-sub{font-size:14px;line-height:24px;color:var(--fg-hint);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-create .mp-remote-machine{font-weight:400;color:var(--fg-muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-create .mp-remote-hint{color:var(--fg-muted)}
 .mp-create-bar{display:flex;justify-content:flex-end;gap:8px}
 .mp-error{color:var(--danger-strong);font-size:14px;padding:0 12px 8px;line-height:24px}
 .mp-composer .mp-error{padding:0}
@@ -6802,6 +6934,10 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.agentChildState = agentChildState; exports.agentChildOwner = agentChildOwner; exports.steerReceiptLabel = steerReceiptLabel;
 		exports.openNativeSession = openNativeSession;
 		exports.pickProjectDirectory = pickProjectDirectory;
+		exports.remoteTabVisible = remoteTabVisible;
+		exports.filterRemoteOverview = filterRemoteOverview;
+		exports.createProjectPayload = createProjectPayload;
+		exports.remoteDirectoryText = remoteDirectoryText;
 		exports.createRevisionFeed = createRevisionFeed;
 		exports.pickAsk = pickAsk; exports.inboxProjects = inboxProjects; exports.inboxNotes = inboxNotes; exports.noteAsks = noteAsks; exports.suggestionsFor = suggestionsFor; exports.panelFits = panelFits;
 		exports.AskMira = AskMira;

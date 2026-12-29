@@ -241,7 +241,7 @@ export function createHubTools({ defineTool, hubStore, hubDriver, hubActions, pr
     async execute(args, exec) { caller(exec); return done(exec, personal.openTask({ projectId: args.project_id, quote: args.quote, note: args.note, text: args.text, messageId: args.user_message_id, refs: args.refs ?? [] })) } })
   add({ name: 'hub_project_create', description: '用户在个人对话里明确要你新建一个项目时调用，和项目页的「新建项目」一样：建好后有项目助理（接话、开任务）和记忆助理，任务交给项目的执行者；项目图标和颜色会自动挑好，用户可以在项目设置里改。返回 project_id，之后可以用 hub_task_open 往里交任务。',
     parameters: { name: { type: 'string', required: true, description: '项目名，80 字以内' }, instructions: { type: 'string', description: '项目说明：项目里所有助理都会读到的长期背景、目标和约定' }, cwd: { type: 'string', description: '项目目录：DSH 所在电脑上已存在文件夹的绝对路径。用户没给就不填，平台会给一个默认目录' }, user_message_id: OWNER }, output: STRING_OUT,
-    async execute(args, exec) { caller(exec); return done(exec, personal.createProject({ name: args.name, instructions: args.instructions, cwd: args.cwd }, { messageId: args.user_message_id ?? '' })) } })
+    async execute(args, exec) { caller(exec); return done(exec, await personal.createProject({ name: args.name, instructions: args.instructions, cwd: args.cwd }, { messageId: args.user_message_id ?? '' })) } })
   add({ name: 'hub_project_delete', description: '用户在个人对话里明确要你删掉某个项目时调用：项目和它的任务移进回收站，从所有列表里消失，没有抹掉任何东西，用 hub_project_restore 随时能恢复。他点了几个就删几个，每个调用一次；项目里还有会话在跑时会被拒绝，告诉他等它停下。项目 id 见 today_read 的「各项目」。',
     parameters: { project_id: { type: 'string', required: true }, user_message_id: OWNER }, output: STRING_OUT,
     async execute(args, exec) { caller(exec); return done(exec, await personal.deleteProject({ projectId: args.project_id }, { messageId: args.user_message_id ?? '' })) } })
