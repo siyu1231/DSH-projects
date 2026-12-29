@@ -938,14 +938,14 @@ window.__ModuleLoader__.load({
 
 		function remoteDirectoryText(remote) {
 			if (!remote) return null;
-			return { remote: (remote.machineName || remote.machineId) + " · " + remote.remotePath, mirror: "本机镜像：" + remote.localMirror };
+			return { remote: (remote.machineName || remote.machineId) + "：" + remote.remotePath, mirror: "本机镜像：" + remote.localMirror };
 		}
 
 		function projectDirectoryText(project) {
 			if (!project || typeof project.cwd !== "string" || !project.cwd.trim()) return null;
 			const remote = project.remote;
 			if (remote && typeof remote.remotePath === "string" && remote.remotePath.trim()) {
-				return { primary: (remote.machineName || remote.host || remote.machineId || "远程") + " · " + remote.remotePath, mirror: "本机镜像：" + project.cwd, remote: true };
+				return { primary: (remote.machineName || remote.host || remote.machineId || "远程") + "：" + remote.remotePath, mirror: "本机镜像：" + project.cwd, remote: true };
 			}
 			return { primary: project.cwd, mirror: null, remote: false };
 		}
@@ -1077,7 +1077,7 @@ window.__ModuleLoader__.load({
 				const resolved = machineForProject(project);
 				return h("button", { key: "recent-" + index, type: "button", className: "mp-remote-row", disabled: busy || picking || phase !== "idle", onClick: () => openRecent(project) },
 					h("span", { className: "mp-remote-row-title" }, project.name || project.alias || remoteBaseName(project.remotePath) || project.host || project.remotePath),
-					h("span", { className: "mp-remote-row-sub" }, (project.machineName || (resolved && (resolved.name || resolved.host)) || project.host || project.machineId || "") + " · " + (project.remotePath || "")));
+					h("span", { className: "mp-remote-row-sub" }, (project.machineName || (resolved && (resolved.name || resolved.host)) || project.host || project.machineId || "") + "：" + (project.remotePath || "")));
 			});
 			const hostRows = filtered.machines.map((host, index) => h("button", { key: "host-" + index, type: "button", className: "mp-remote-row", disabled: busy || picking || phase !== "idle", onClick: () => selectHost(host) },
 				h("span", { className: "mp-remote-row-title" }, host.name || host.host || host.id),
@@ -1087,7 +1087,6 @@ window.__ModuleLoader__.load({
 			const statusText = picking ? remoteBrowseStatus("mirroring") : (machine ? remoteBrowseStatus(phase) : "");
 			const currentPath = listing ? (listing.path || "驱动器根") : (remotePath || "根目录");
 			const listingItems = listing ? listing.items : [];
-			const hasDir = listingItems.some(item => item && item.type === "dir");
 			const busyRemote = busy || picking || phase !== "idle";
 			return h("div", { className: "mp-field" },
 				h("span", null, "项目目录（可选）"),
@@ -1111,8 +1110,8 @@ window.__ModuleLoader__.load({
 							suggestions.map(item => h("button", { key: item.path, type: "button", role: "option", className: "mp-remote-row", disabled: busyRemote, onMouseDown: e => e.preventDefault(), onClick: () => { setRemotePath(item.path); setSuggestOpen(false); } },
 								h("span", { className: "mp-remote-row-title" }, item.name || remoteBaseName(item.path)),
 								h("span", { className: "mp-remote-row-sub" }, item.path)))) : null),
-					statusText ? h("p", { className: "mp-create-note", role: "status" }, statusText) : null,
-					browseError ? h("div", { className: "mp-error", role: "alert" }, browseError) : null,
+					statusText ? h(Loading, { text: statusText }) : null,
+					browseError ? h("div", { className: "mp-error", role: "alert" }, browseError.replace(/[。！？.!?]+$/, "") + "。请检查主机连接或目录权限后重试") : null,
 					listing && listingItems.length ? h("div", { className: "mp-remote-browse", role: "list", "aria-label": "远程目录" },
 						listingItems.map((item, index) => {
 							const isDir = !!item && item.type === "dir";
@@ -1121,15 +1120,13 @@ window.__ModuleLoader__.load({
 								h("span", { className: "mp-remote-row-sub" }, isDir ? "目录" : "文件"));
 						})) : null,
 					listing && listingItems.length === 0 ? h("p", { className: "mp-create-note" }, listing.path ? "（空目录）" : "（没有可用的驱动器）") : null,
-					listing && listingItems.length > 0 && !hasDir ? h("p", { className: "mp-create-note" }, "（没有子目录，可直接选用当前路径）") : null,
 					h("div", { className: "mp-dir-pick" },
 						h(Btn, { disabled: busy || picking || phase !== "idle" || !remotePath.trim(), onClick: choose }, picking ? "镜像中…" : "选择远程目录"))) :
 				h("div", { className: "mp-remote-pane" },
 					h("input", { type: "search", value: query, onChange: e => setQuery(e.target.value), placeholder: "搜索项目、主机或路径…", "aria-label": "搜索项目、主机或路径", disabled: busy || picking }),
 					filtered.recentProjects.length ? h("div", { className: "mp-remote-section" }, h("div", { className: "mp-remote-heading" }, "最近打开的项目"), recentRows) : null,
 					filtered.machines.length ? h("div", { className: "mp-remote-section" }, h("div", { className: "mp-remote-heading" }, "SSH 主机"), hostRows) : null,
-					empty ? h("p", { className: "mp-create-note" }, query.trim() ? "没有匹配的项目或主机，试试其他关键词。" : "尚无主机。在运行 DSH 的机器上配置 ~/.ssh/config，然后重试。") : null,
-					h("p", { className: "mp-create-note" }, "选择最近项目可直接打开；选择主机后再选择目录。新主机来自 DSH 所在机器的 ~/.ssh/config。")));
+					empty ? h("p", { className: "mp-create-note" }, query.trim() ? "没有匹配的项目或主机" : "尚无 SSH 主机") : null));
 		}
 
 		function CreateProject({ onCreated, onCancel }) {
@@ -2891,7 +2888,7 @@ window.__ModuleLoader__.load({
 					h(ProjectMark, { p: r.p, size: 16, plain: true }),
 					h("span", { className: "mp4-prow-main" }, h("span", { className: "mp4-prow-name" }, r.p.name),
 						h("span", { className: "mp4-prow-desc" }, r.last ? [h(StatusIcon, { key: "s", status: taskStatus(r.last), size: 12 }), h("span", { key: "t", className: "mp4-ell" }, r.last.title), h("span", { key: "w", className: "mp4-prow-state" }, taskPill(r.last)[0])] : "还没有任务"),
-						dir ? h("span", { className: "mp4-prow-dir", title: dir.primary + (dir.mirror ? " · " + dir.mirror : "") }, h("span", { className: "mp4-ell" }, dir.primary), dir.mirror ? h("span", { className: "mp4-prow-mirror" }, dir.mirror) : null) : null),
+						dir ? h("span", { className: "mp4-prow-dir", title: dir.primary + (dir.mirror ? "（" + dir.mirror + "）" : "") }, h("span", { className: "mp4-ell" }, dir.primary), dir.mirror ? h("span", { className: "mp4-prow-mirror" }, dir.mirror) : null) : null),
 					h("span", { className: "mp4-prow-meta" },
 						r.waiting ? h("span", { className: "mp4-prow-wait" }, h(StatusIcon, { status: "decision", size: 12 }), `${r.waiting} 待处理`) : null,
 						r.running ? h("span", null, h(StatusIcon, { status: "working", size: 12 }), `${r.running} 进行中`) : null,
@@ -3192,7 +3189,7 @@ window.__ModuleLoader__.load({
 			const memory = project.memory || {};
 			const list = items => (items || []).length ? (items || []).map((item, i) => h("div", { key: i, className: "mp4-li" }, item.text)) : h("p", { className: "mp4-muted" }, "没有");
 			const directory = projectDirectoryText(project);
-			const repo = project.gitlab ? `GitLab ${project.gitlab.project || project.gitlab.projectPath || ""}，${project.gitlab.targetBranch || project.gitlab.branch || "main"}` : project.repository ? `仓库快照 v${project.repository.revision}，${String(project.repository.commit || "").slice(0, 12)}` : directory ? (directory.mirror ? directory.primary + " · " + directory.mirror : directory.primary) : "没有绑定仓库";
+			const repo = project.gitlab ? `GitLab ${project.gitlab.project || project.gitlab.projectPath || ""}，${project.gitlab.targetBranch || project.gitlab.branch || "main"}` : project.repository ? `仓库快照 v${project.repository.revision}，${String(project.repository.commit || "").slice(0, 12)}` : directory ? (directory.mirror ? directory.primary + "（" + directory.mirror + "）" : directory.primary) : "没有绑定仓库";
 			const notes = project.memoryNotes || [];
 			const empty = !(memory.decisions || []).length && !(memory.open_loops || []).length && !(memory.facts || []).length && !notes.length;
 			return h(React.Fragment, null,
@@ -3655,7 +3652,7 @@ window.__ModuleLoader__.load({
 				menu: [["项目设置", () => { tabs.open("settings"); setPanelOpen(true); }], ["自动任务", () => { tabs.open("automations"); setPanelOpen(true); }], Array.isArray(project.files) ? ["共享文件", () => { tabs.open("files"); setPanelOpen(true); }] : null, ["新建项目", onCreate]],
 				scroll: reading, panelOpen, onShowPanel: () => setPanelOpen(true),
 				body: h(React.Fragment, null,
-					directory ? h("div", { className: "mp4-dir-line", title: directory.primary + (directory.mirror ? " · " + directory.mirror : "") }, h("span", { className: "mp4-mono mp4-ell" }, directory.primary), directory.mirror ? h("span", { className: "mp4-muted mp4-dir-mirror" }, directory.mirror) : null) : null,
+					directory ? h("div", { className: "mp4-dir-line", title: directory.primary + (directory.mirror ? "（" + directory.mirror + "）" : "") }, h("span", { className: "mp4-mono mp4-ell" }, directory.primary), directory.mirror ? h("span", { className: "mp4-muted mp4-dir-mirror" }, directory.mirror) : null) : null,
 					project.workspace?.reason ? h("div", { className: "mp-notice" }, `本项目使用共享目录：${project.workspace.reason}`) : null,
 					project.chat.length === 0 ? h("div", { className: "mp4-empty" }, h("b", null, project.name), h("p", null, "在这里说需求、问进展。需要动手的事会开成任务，之后在任务里继续聊。")) : null,
 					h(Timeline, { rows: project.chat, project, onOpenThread: openThread, activeThreadId: peek, onAnswer: answer, showThreadLabel: true }),
@@ -4965,9 +4962,7 @@ window.__ModuleLoader__.load({
 			const acceptLabel = project.gitlab ? (mr?.status === "merge_error" ? "重试合并" : "验收通过并合并") : "验收通过";
 			const after = mr ? "验收后合并这个提交。" : branchTask ? "验收后改动提交在任务分支上，不合入主目录。" : "";
 			const openFiles = () => { try { shell.sidebar?.openTab("files", { revealIfOpened: true }); } catch (_e) { /* the panel is not ready */ } };
-			const directory = projectDirectoryText(project);
-			const workspace = h("div", { className: "mp4-meta-row" }, h("span", { className: "mp4-k" }, "工作区"), h("span", { className: "mp4-mono mp4-ell" }, thread.workspace?.branch || (directory ? directory.primary : "共享目录")),
-				!thread.workspace?.branch && directory?.mirror ? h("span", { className: "mp4-muted mp4-dir-mirror" }, directory.mirror) : null,
+			const workspace = h("div", { className: "mp4-meta-row" }, h("span", { className: "mp4-k" }, "工作区"), h("span", { className: "mp4-mono mp4-ell" }, thread.workspace?.branch || project.cwd || "共享目录"),
 				h("button", { type: "button", className: "mp4-link-btn mp4-files-link", onClick: openFiles }, "查看文件", h(Icon, { name: "chevron", size: 12 })));
 			if (!delivered) return h("div", { className: "mp4-tabpane" }, h(TaskBanner, { project, thread }),
 				h("p", { className: "mp4-muted mp4-note" }, "交付后，交付的文件、执行者的说明和检查结果都在这里。每一轮的逐文件改动，在对话里那一轮结尾的「改动文件」卡里打开。"), workspace);

@@ -179,7 +179,14 @@ export class Actions {
     }
     // Keep the synchronous return for callers without dshRemote; only available remote support needs a mirror lookup.
     const lookup = folder === undefined ? null : this.remoteDirectory.mirrorFor(folder)
-    return lookup && typeof lookup.then === 'function' ? lookup.then(finish) : finish(lookup)
+    if (lookup && typeof lookup.then === 'function') {
+      const restricted = workspaceMode !== 'shared' || (gitlabConfig != null && gitlabConfig !== false)
+      return lookup.then(finish, () => {
+        if (restricted) throw new Error('无法确认项目目录是否为远程镜像，请稍后重试')
+        return finish(null)
+      })
+    }
+    return finish(lookup)
   }
 
   /**
