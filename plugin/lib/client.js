@@ -992,7 +992,9 @@ window.__ModuleLoader__.load({
 			return run;
 		}
 
-		function ProjectDirectoryPicker({ cwd, remote, busy, picking, overview, onPickLocal, onChooseRemote, onClear }) {
+		function ProjectDirectoryPicker({ cwd, remote, busy, picking, overview, onPickLocal, onChooseRemote, onClear, error, onOpen }) {
+			const [open, setOpen] = useState(false);
+			const dialogRef = useRef(null);
 			const [tab, setTab] = useState("local");
 			const [query, setQuery] = useState("");
 			const [machine, setMachine] = useState(null);
@@ -1006,6 +1008,13 @@ window.__ModuleLoader__.load({
 			if (!browseFlight.current) browseFlight.current = createSingleFlight();
 			const alive = useRef(true);
 			useEffect(() => { alive.current = true; return () => { alive.current = false; browseSeq.current += 1; }; }, []);
+			useEffect(() => {
+				if (!open) return;
+				const dialog = dialogRef.current;
+				const previous = document.activeElement;
+				if (dialog && !dialog.open) dialog.showModal();
+				return () => { if (dialog && dialog.open) dialog.close(); if (previous && previous.isConnected) previous.focus(); };
+			}, [open]);
 			const showTabs = remoteTabVisible(overview);
 			const summary = remoteDirectoryText(remote);
 			const machines = overview && Array.isArray(overview.machines) ? overview.machines : [];
@@ -1038,9 +1047,12 @@ window.__ModuleLoader__.load({
 				if (next === "local") { if (remote) onClear(); browseSeq.current += 1; setMachine(null); setRemotePath(""); setQuery(""); setListing(null); setBrowseError(null); setSuggestOpen(false); }
 				setTab(next);
 			};
+			const closePicker = () => { if (busy || picking) return; setOpen(false); };
+			const openPicker = () => { if (busy || picking) return; if (onOpen) onOpen(); setOpen(true); };
+			const pickLocal = () => { if (busy || picking) return; Promise.resolve(onPickLocal()).then(picked => { if (picked) setOpen(false); }); };
 			const choose = () => {
 				if (!machine || busy || picking || phase !== "idle" || browseFlight.current.active() || !remotePath.trim()) return;
-				onChooseRemote({ machineId: machine.id, remotePath: remotePath.trim() });
+				Promise.resolve(onChooseRemote({ machineId: machine.id, remotePath: remotePath.trim() })).then(chosen => { if (chosen) setOpen(false); });
 			};
 			const selectHost = host => {
 				if (busy || picking || browseFlight.current.active()) return;
@@ -1063,15 +1075,11 @@ window.__ModuleLoader__.load({
 			const tabs = h("div", { className: "mp-dir-tabs", role: "tablist" },
 				h(Btn, { quiet: tab !== "local", disabled: busy || picking || phase !== "idle", role: "tab", "aria-selected": tab === "local", onClick: () => selectTab("local") }, "本机"),
 				h(Btn, { quiet: tab !== "remote", disabled: busy || picking || phase !== "idle", role: "tab", "aria-selected": tab === "remote", onClick: () => selectTab("remote") }, "远程"));
-			if (!showTabs || tab === "local") {
-				return h("div", { className: "mp-field" },
-					h("span", null, "项目目录（可选）"),
-					showTabs ? tabs : null,
-					h("div", { className: "mp-dir-pick" },
-						h("span", { className: "mp-dir-path" + (cwd ? "" : " mp-dir-empty"), title: cwd || undefined }, cwd || "未选择目录"),
-						h(Btn, { disabled: busy || picking, onClick: onPickLocal }, picking ? "选择中…" : cwd ? "重新选择" : "选择目录"),
-						cwd ? h(Btn, { quiet: true, disabled: busy || picking, onClick: onClear }, "清除") : null));
-			}
+			const localContent = h("div", { className: "mp-dir-local" },
+				h("div", { className: "mp-dir-pick" },
+					h("span", { className: "mp-dir-path" + (cwd ? "" : " mp-dir-empty"), title: cwd || undefined }, cwd || "未选择目录"),
+					h(Btn, { disabled: busy || picking, onClick: pickLocal }, picking ? "选择中…" : cwd ? "重新选择" : "选择目录"),
+					cwd ? h(Btn, { quiet: true, disabled: busy || picking, onClick: onClear }, "清除") : null));
 			const filtered = filterRemoteOverview(overview || {}, query);
 			const recentRows = filtered.recentProjects.map((project, index) => {
 				const resolved = machineForProject(project);
@@ -1088,9 +1096,7 @@ window.__ModuleLoader__.load({
 			const currentPath = listing ? (listing.path || "驱动器根") : (remotePath || "根目录");
 			const listingItems = listing ? listing.items : [];
 			const busyRemote = busy || picking || phase !== "idle";
-			return h("div", { className: "mp-field" },
-				h("span", null, "项目目录（可选）"),
-				tabs,
+			const remoteContent = h("div", { className: "mp-remote-pane" },
 				summary ? h("div", { className: "mp-remote-chosen" },
 					h("div", { className: "mp-dir-pick" },
 						h("span", { className: "mp-dir-path", title: summary.remote }, summary.remote),
@@ -1123,10 +1129,28 @@ window.__ModuleLoader__.load({
 					h("div", { className: "mp-dir-pick" },
 						h(Btn, { disabled: busy || picking || phase !== "idle" || !remotePath.trim(), onClick: choose }, picking ? "镜像中…" : "选择远程目录"))) :
 				h("div", { className: "mp-remote-pane" },
-					h("input", { type: "search", value: query, onChange: e => setQuery(e.target.value), placeholder: "搜索项目、主机或路径…", "aria-label": "搜索项目、主机或路径", disabled: busy || picking }),
+					h("input", { type: "search", value: query, onChange: e => setQuery(e.target.value), placeholder: "搜索项目、主机或路径…", "aria-label": "搜索项目、主机或路径", disabled: busy || picking, onKeyDown: e => { if (e.key === "Enter") e.preventDefault(); } }),
 					filtered.recentProjects.length ? h("div", { className: "mp-remote-section" }, h("div", { className: "mp-remote-heading" }, "最近打开的项目"), recentRows) : null,
 					filtered.machines.length ? h("div", { className: "mp-remote-section" }, h("div", { className: "mp-remote-heading" }, "SSH 主机"), hostRows) : null,
 					empty ? h("p", { className: "mp-create-note" }, query.trim() ? "没有匹配的项目或主机" : "尚无 SSH 主机") : null));
+			const content = !showTabs || tab === "local" ? localContent : remoteContent;
+			const triggerText = summary ? summary.remote : cwd || "未选择目录";
+			const triggerTitle = summary ? summary.remote + "（" + summary.mirror + "）" : cwd || undefined;
+			return h("div", { className: "mp-field" },
+				h("span", null, "项目目录（可选）"),
+				h("button", { type: "button", className: "mp-dir-trigger", disabled: busy || picking, "aria-haspopup": "dialog", "aria-expanded": open, title: triggerTitle, onClick: openPicker },
+					h("span", { className: "mp-dir-trigger-value" + (cwd ? "" : " mp-dir-empty") }, triggerText),
+					h("span", { className: "mp-dir-trigger-action" }, cwd ? "更改" : "选择")),
+				open ? h("dialog", { ref: dialogRef, className: "mp-dir-dialog", "aria-label": "选择工作目录", onCancel: e => { e.preventDefault(); closePicker(); } },
+					h("header", { className: "mp-trace-header" },
+						h("strong", null, "选择工作目录"),
+						h(IconButton, { name: "close", label: "关闭目录选择", onClick: closePicker })),
+					h("div", { className: "mp-dir-dialog-body" },
+						showTabs ? tabs : null,
+						content,
+						error ? h("div", { className: "mp-error", role: "alert" }, error) : null),
+					h("div", { className: "mp-dir-dialog-foot" },
+						h(Btn, { quiet: true, disabled: busy || picking, onClick: closePicker }, "取消"))) : null);
 		}
 
 		function CreateProject({ onCreated, onCancel }) {
@@ -1164,16 +1188,21 @@ window.__ModuleLoader__.load({
 				}).then(result => { if (!result.skipped && "error" in result) showError(result.error); });
 			};
 			const runPicker = task => {
-				if (submitFlight.current.active() || pickerFlight.current.active()) return;
+				if (submitFlight.current.active() || pickerFlight.current.active()) return false;
 				return pickerFlight.current(async () => {
 					setPicking(true); setError(null);
-					try { await task(); }
+					try { return await task(); }
 					finally { setPicking(false); }
-				}).then(result => { if (!result.skipped && "error" in result) showError(result.error); });
+				}).then(result => {
+					if (!result.skipped && "error" in result) { showError(result.error); return false; }
+					return !result.skipped && result.value !== false;
+				});
 			};
 			const pickDirectory = () => runPicker(async () => {
 				const picked = await pickProjectDirectory(shell.workspace);
-				if (picked) { setCwd(picked); setRemote(null); }
+				if (!picked) return false;
+				setCwd(picked); setRemote(null);
+				return true;
 			});
 			const chooseRemote = ({ machineId, remotePath }) => runPicker(async () => {
 				const chosen = await act("remoteDirectoryChoose", { machineId, remotePath });
@@ -1185,7 +1214,7 @@ window.__ModuleLoader__.load({
 			return h("form", { className: "mp-create", onSubmit: submit, style: { maxHeight: "78vh", overflowY: "auto" } },
 				h("label", null, "项目名", h("input", { value: name, autoFocus: true, maxLength: 80, onChange: (e) => setName(e.target.value), placeholder: "例如：官网改版" })),
 				h("label", null, "项目说明（可选）", h("textarea", { value: instructions, rows: 3, onChange: (e) => setInstructions(e.target.value), placeholder: "所有助理都会读到：目标、约束、代码在哪" })),
-				h(ProjectDirectoryPicker, { cwd, remote, busy, picking, overview: remoteOverview, onPickLocal: pickDirectory, onChooseRemote: chooseRemote, onClear: clearDirectory }),
+				h(ProjectDirectoryPicker, { cwd, remote, busy, picking, overview: remoteOverview, onPickLocal: pickDirectory, onChooseRemote: chooseRemote, onClear: clearDirectory, error, onOpen: () => setError(null) }),
 				remote ? h("p", { className: "mp-create-note mp-remote-hint" }, "远程项目暂不支持，需先切回本地") : null,
 				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: isolated, disabled: !!remote || gitlabEnabled, onChange: e => setIsolated(e.target.checked) }), "每个任务用自己的工作副本（Git 项目）"),
 				h("label", { className: "mp-create-check" }, h("input", { type: "checkbox", checked: gitlabEnabled, disabled: !!remote, onChange: e => { setGitlabEnabled(e.target.checked); if (e.target.checked) setIsolated(true); } }), "交付时在 GitLab 提合并请求，验收后合并"),
@@ -6261,6 +6290,7 @@ body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.m
 .mp-closed{display:flex;flex-direction:column;gap:8px}
 /* create */
 .mp-create{display:flex;flex-direction:column;gap:12px}
+.mp4-index .mp-create{--fg:var(--mp4-fg);--fg-muted:var(--mp4-fg2);--fg-hint:var(--mp4-fg3);--canvas:var(--mp4-bg);--card:var(--mp4-bg);--hair:var(--mp4-hair2);--fill-medium:var(--mp4-hover);--danger-strong:var(--rx-red-11)}
 .mp-create label{display:flex;flex-direction:column;gap:8px;font-size:14px;font-weight:500;color:var(--fg-muted);line-height:24px}
 .mp-create label.mp-create-check{flex-direction:row;align-items:center;justify-content:flex-start;gap:8px}
 .mp-create label.mp-create-check input{flex:none;width:auto;margin:0;padding:0}
@@ -6272,6 +6302,18 @@ body[data-ds-dark-theme] :is(.mp-page,.mp-trace-dialog,.mp-observation-dialog,.m
 .mp-create .mp-dir-path{flex:1;min-width:0;box-sizing:border-box;min-height:32px;line-height:24px;font-weight:400;color:var(--fg);background:var(--card);border:.5px solid var(--hair);border-radius:8px;padding:4px 12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mp-create .mp-dir-path.mp-dir-empty{color:var(--fg-hint)}
 .mp-create .mp-dir-tabs{display:flex;gap:8px}
+.mp-create .mp-dir-trigger{display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;min-height:36px;padding:6px 12px;font:inherit;font-weight:400;text-align:left;color:var(--fg);background:var(--card);border:.5px solid var(--hair);border-radius:8px;cursor:pointer;outline:none}
+.mp-create .mp-dir-trigger:hover{border-color:var(--fg-muted)}
+.mp-create .mp-dir-trigger:focus-visible{box-shadow:0 0 0 3px var(--fill-medium)}
+.mp-create .mp-dir-trigger:disabled{opacity:.6;cursor:default}
+.mp-create .mp-dir-trigger-value{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp-create .mp-dir-trigger-value.mp-dir-empty{color:var(--fg-hint)}
+.mp-create .mp-dir-trigger-action{flex:none;font-size:14px;color:var(--fg-muted)}
+.mp-dir-dialog{box-sizing:border-box;width:min(680px,calc(100vw - 32px));max-width:none;max-height:min(640px,calc(100dvh - 48px));padding:0;border:.5px solid var(--hair);border-radius:12px;background:var(--canvas);color:var(--fg);box-shadow:0 20px 80px #0003}
+.mp-dir-dialog[open]{display:flex;flex-direction:column}
+.mp-dir-dialog::backdrop{background:#0005}
+.mp-dir-dialog-body{display:flex;flex-direction:column;gap:12px;padding:16px 20px;min-height:0;overflow:auto}
+.mp-dir-dialog-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 20px;border-top:.5px solid var(--hair)}
 .mp-create .mp-remote-pane{display:flex;flex-direction:column;gap:8px;min-width:0}
 .mp-create .mp-remote-chosen{display:flex;flex-direction:column;gap:4px;min-width:0}
 .mp-create .mp-remote-section{display:flex;flex-direction:column;gap:4px}

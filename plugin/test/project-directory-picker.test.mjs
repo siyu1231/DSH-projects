@@ -31,3 +31,11 @@ test('the create-project form no longer asks for a typed path', () => {
   assert.doesNotMatch(source, /setCwd\(e\.target\.value\)/)
   assert.match(source, /pickProjectDirectory\(shell\.workspace\)/)
 })
+
+test('the directory picker stays closed until its summary trigger opens a modal dialog', () => {
+  assert.match(source, /const \[open, setOpen\] = useState\(false\)/)
+  assert.match(source, /"aria-haspopup": "dialog", "aria-expanded": open/)
+  assert.match(source, /if \(dialog && !dialog\.open\) dialog\.showModal\(\)/)
+  assert.match(source, /open \? h\("dialog", \{ ref: dialogRef, className: "mp-dir-dialog"/)
+  assert.match(source, /h\("div", \{ className: "mp-dir-dialog-body" \},\s*showTabs \? tabs : null,\s*content,/)
+})
