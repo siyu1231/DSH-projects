@@ -2,13 +2,11 @@
 
 十分钟走完：装好 DSH-projects，捏一个自己的个人助理，把第一件事交给它，再验收交回来的结果。每一步都写了怎么开启、怎么用。
 
-> npm 上的 `preview.1` 还是上一版界面。想要图里这一版，用「想从源码装」那几行。
-
 ## 你需要什么
 
 | 必须 | 说明 |
 | --- | --- |
-| DeepSeek Harness 0.3.x（最低 0.3.0-rc.5） | DSH-projects 是它的一个插件，用的是它的 Web profile；只支持 0.3.x，不兼容 0.2.x。没装过的话：`npm install -g @deepseek-ai/dsh@0.3.0-rc.5`。在 0.3.0-rc.5 上测过。 |
+| DeepSeek Harness 0.4.x（最低 0.4.0-rc.1） | DSH-projects 是它的一个插件，用的是它的 Web profile；只支持 0.4.x，不兼容 0.3.x 及更早版本。没装过的话：`npm install -g @deepseek-ai/dsh@0.4.0-rc.1`。在 0.4.0-rc.1 上测过。升级真实 profile 前请先备份；旧数据升级与回退未验证。 |
 | Node 24.22.3 及以上的 24.x，或 26.13.1 及以上 | 跑插件和单测（`engines.node` 为 `^24.22.3 \|\| >=26.13.1`）。 |
 
 可选：
@@ -16,7 +14,7 @@
 - Claude Code 或 Codex 的命令行。装了，任务就能换给它们执行。
 - 飞书命令行（lark-cli）。装了并授权，助理能只读你的飞书消息。
 
-`container-node`、`postgres-lab`、设备桥（`ProjectDeviceBridge` / `DeviceDockerHost`）和远程节点是不保证可用的可选组件，默认不加载；0.3.x 没有适配和验证它们。没有从旧版本迁移数据的步骤。
+`container-node`、`postgres-lab`、设备桥（`ProjectDeviceBridge` / `DeviceDockerHost`）和远程节点是不保证可用的可选组件，默认不加载；0.4.x 没有适配和验证它们。没有从旧版本迁移数据的步骤。
 
 模型跟着你 DeepSeek Harness 的配置走。要接别的 OpenAI 兼容网关，照 `plugin/qa/provider-template.yml` 加到 profile 的 `cordis.patch.yml`。
 
@@ -24,15 +22,7 @@
 
 个人助理是你在 DSH-projects 里说话的对象：目标交给它，进展和要你拍板的事由它带回来。
 
-**装上。** 一行命令装好插件，再启动：
-
-```sh
-dsh plugin --profile web add deepseek-harness-projects-plugin@preview
-dsh --profile web        # 启动，在浏览器里打开它给的地址
-```
-
-<details>
-<summary>想从源码装</summary>
+**装上。** 目前只能从源码安装：npm 上的 `preview.1` / `@preview` 仍是只声明兼容 DSH `<0.3.0` 的旧版插件，不能配合 DSH 0.4.x 使用。等 npm 包重新发布后再改回一行安装。
 
 ```sh
 git clone https://github.com/hovocope135-tech/DSH-projects
@@ -40,8 +30,6 @@ cd DSH-projects/plugin
 dsh plugin --profile web add "$(pwd)"    # 把插件装进 DeepSeek Harness
 dsh --profile web
 ```
-
-</details>
 
 打开后，左侧会多出**个人助理**和**项目**。
 

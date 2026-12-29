@@ -28,3 +28,7 @@ test('the plugin only adds a switch between the original project sidebar and DSH
   assert.match(src, /if \(active === HOME_ID \|\| active === PANEL_ID\) shell\.showNav\?\.\(\);/, 'Mira panels still bring the project sidebar back')
   assert.match(src, /allTasks\(snap\)\.filter\(\(\{ t \}\) => !t\.resolved\)/, 'the original recent task list is unchanged')
 })
+
+test('the dock suggestions row never shrinks vertically in the composer stack', () => {
+  assert.match(src, /\.mp4-sugs\.mp4-dock-sugs\{[^}]*flex-shrink:0/)
+})

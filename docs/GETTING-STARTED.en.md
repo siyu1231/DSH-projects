@@ -2,13 +2,11 @@
 
 Ten minutes: install DSH-projects, make your own personal assistant, hand it a first job, and accept what comes back. Each step says how to turn the thing on and how to use it. The interface is in Chinese for now, so the names on screen are given in Chinese.
 
-> npm's `preview.1` is still the previous interface. For the version in the pictures, use the "Install from source" lines.
-
 ## What you need
 
 | Required | Notes |
 | --- | --- |
-| DeepSeek Harness 0.3.x (minimum 0.3.0-rc.5) | DSH-projects is a plugin for it and uses its Web profile; only 0.3.x is supported, not 0.2.x. If you don't have it: `npm install -g @deepseek-ai/dsh@0.3.0-rc.5`. Tested on 0.3.0-rc.5. |
+| DeepSeek Harness 0.4.x (minimum 0.4.0-rc.1) | DSH-projects is a plugin for it and uses its Web profile; only 0.4.x is supported, not 0.3.x or earlier. If you don't have it: `npm install -g @deepseek-ai/dsh@0.4.0-rc.1`. Tested on 0.4.0-rc.1. Back up a real profile before upgrading; upgrading old data and rolling back were not verified. |
 | Node 24.22.3 or later on the 24.x line, or 26.13.1 or later | Runs the plugin and the unit tests (`engines.node` is `^24.22.3 \|\| >=26.13.1`). |
 
 Optional:
@@ -16,7 +14,7 @@ Optional:
 - The Claude Code or Codex command line. With either installed, a task can be handed to it to execute.
 - The Feishu command line (lark-cli). Installed and authorised, it lets the assistant read your Feishu messages, read-only.
 
-`container-node`, `postgres-lab`, the device bridge (`ProjectDeviceBridge` / `DeviceDockerHost`) and remote nodes are optional components that are not guaranteed to work and are not loaded by default; 0.3.x has not adapted or verified them. There is no data migration from older versions.
+`container-node`, `postgres-lab`, the device bridge (`ProjectDeviceBridge` / `DeviceDockerHost`) and remote nodes are optional components that are not guaranteed to work and are not loaded by default; 0.4.x has not adapted or verified them. There is no data migration from older versions.
 
 The model follows your DeepSeek Harness configuration. To use another OpenAI-compatible gateway, add it to the profile's `cordis.patch.yml` after the pattern in `plugin/qa/provider-template.yml`.
 
@@ -24,15 +22,7 @@ The model follows your DeepSeek Harness configuration. To use another OpenAI-com
 
 The personal assistant is who you talk to in DSH-projects: you give it goals, and it brings back progress and the things that need your decision.
 
-**Install.** One command adds the plugin, the next starts it:
-
-```sh
-dsh plugin --profile web add deepseek-harness-projects-plugin@preview
-dsh --profile web        # start it and open the address it prints
-```
-
-<details>
-<summary>Install from source</summary>
+**Install.** For now, install from source: the npm `preview.1` / `@preview` package is still the old plugin and only declares support for DSH `<0.3.0`, so it cannot be used with DSH 0.4.x. Switch back to the one-line package install once a DSH 0.4.x-compatible package is published.
 
 ```sh
 git clone https://github.com/hovocope135-tech/DSH-projects
@@ -40,8 +30,6 @@ cd DSH-projects/plugin
 dsh plugin --profile web add "$(pwd)"    # add the plugin to DeepSeek Harness
 dsh --profile web
 ```
-
-</details>
 
 Once it opens, **个人助理** (personal assistant) and **项目** (projects) appear on the left.
 

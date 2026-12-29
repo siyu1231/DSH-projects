@@ -220,7 +220,7 @@ export async function settleShell(page, actions) {
     if (await page.evaluate("Boolean(document.querySelector('.mp4-studio-veil'))")) break;
     await sleep(200);
   }
-  await page.waitFor("Boolean(document.querySelector('[data-mira-entry]') && (document.querySelector('.mp-workspaces') || document.querySelector('.mp-workspace-rail')))", { timeoutMs: 45000, intervalMs: 250, description: 'plugin entry and workspace rail after first-run notice' });
+  await page.waitFor("Boolean(document.querySelector('[data-mira-entry]') && document.querySelector('.mp-workspaces, .mp-workspace-rail'))", { timeoutMs: 45000, intervalMs: 250, description: 'plugin entry and native workspace sidebar after first-run notice' });
   const skipDeadline = Date.now() + 12000;
   while (Date.now() < skipDeadline) {
     if (await hasVisibleNamed(page, '跳过')) { await page.clickText('跳过', { timeoutMs: 5000 }); if (actions) actions.push('ui:click:跳过'); await sleep(700); break; }

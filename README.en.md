@@ -31,17 +31,9 @@ Left: a common multi-agent product, where context, Skills and runtime are bound 
 
 ## Getting started
 
-> npm's `preview.1` is still the previous interface. For the version in the pictures, use the "Install from source" lines.
+> For now, install from source: the npm `preview.1` / `@preview` package is still the old plugin and only declares support for DSH `<0.3.0`, so it cannot be used with DSH 0.4.x. Switch back to the one-line package install once a DSH 0.4.x-compatible package is published.
 
-You need DeepSeek Harness 0.3.x (minimum `0.3.0-rc.5`, and only 0.3.x; `npm install -g @deepseek-ai/dsh@0.3.0-rc.5`, tested on 0.3.0-rc.5), Node 24.22.3 or later on the 24.x line (or 26.13.1 or later), and an API key for your model. The interface is in Chinese for now.
-
-```sh
-dsh plugin --profile web add deepseek-harness-projects-plugin@preview
-dsh --profile web        # start it and open the address it prints
-```
-
-<details>
-<summary>Install from source</summary>
+You need DeepSeek Harness 0.4.x (minimum `0.4.0-rc.1`, and only 0.4.x; `npm install -g @deepseek-ai/dsh@0.4.0-rc.1`, tested on 0.4.0-rc.1), Node 24.22.3 or later on the 24.x line (or 26.13.1 or later), and an API key for your model. The interface is in Chinese for now.
 
 ```sh
 git clone https://github.com/hovocope135-tech/DSH-projects
@@ -50,17 +42,15 @@ dsh plugin --profile web add "$(pwd)"    # add the plugin to DeepSeek Harness
 dsh --profile web
 ```
 
-</details>
-
 Detailed steps are in the [guide](docs/GETTING-STARTED.en.md).
 
 ### Compatibility and data
 
-- **DSH 0.3.x only**, minimum `0.3.0-rc.5` (`engines.dsh` is `^0.3.0-rc.5`). DSH 0.2.x is not supported, and there is no data migration from older versions.
+- **DSH 0.4.x only**, minimum `0.4.0-rc.1` (`engines.dsh` is `^0.4.0-rc.1`). DSH 0.3.x and earlier are not supported, and there is no data migration from older versions.
 - **Node**: `^24.22.3 || >=26.13.1`, i.e. Node 24.22.3 or later on the 24.x line, or 26.13.1 or later.
 - **Desktop and standalone Web share the same plugin code, but each deployment has its own data.** DSH Desktop and standalone Web (`dsh --profile web`) load the same plugin code; each deployment uses its own `DSH_HOME` / data directory, and the two should not share or point at one directory. Plugin data lives under `$DSH_HOME/mira-projects` by default (`~/.dsh/mira-projects` when `DSH_HOME` is unset), or wherever the plugin config `dataDir` points.
-- **Optional components are not guaranteed to work**: the `container-node` runtime, `postgres-lab` storage, the device bridge (`ProjectDeviceBridge` / `DeviceDockerHost`) and remote nodes. They were not adapted or verified for 0.3.x and are not loaded by default; treat them as unsupported experiments.
-- **Verification scope**: the real Web flow is verified against DSH 0.3.0-rc.5 in an isolated container; [docs/verify/ACCEPTANCE.md](docs/verify/ACCEPTANCE.md) is the final integrated result, taken only from a fresh isolated run on the final merged tip; the earlier pre-merge ticket #7 and #16 runs are per-ticket evidence only, not merged end-to-end results. The DSH Desktop shell itself was not actually launched, so desktop is covered only by shared code and unit tests; shell startup and profile loading carry a residual risk that has not been exercised in acceptance.
+- **Optional components are not guaranteed to work**: the `container-node` runtime, `postgres-lab` storage, the device bridge (`ProjectDeviceBridge` / `DeviceDockerHost`) and remote nodes. They were not adapted or verified for 0.4.x and are not loaded by default; treat them as unsupported experiments.
+- **Verification scope**: the real Web flow is verified against DSH 0.4.0-rc.1 in an isolated container; [docs/verify/BASELINE-0.4.0-rc.1.md](docs/verify/BASELINE-0.4.0-rc.1.md) records the upgrade run (40/40 steps passed), and the DSH 0.3.x [ACCEPTANCE.md](docs/verify/ACCEPTANCE.md) is kept as history. The DSH Desktop shell itself was not actually launched, so desktop is covered only by shared code and unit tests; shell startup and profile loading carry a residual risk that has not been exercised in acceptance. The upgrade ran on a fresh isolated profile; upgrading or rolling back real 0.3 profile data was not verified, so back up a real profile before upgrading.
 - **Real profiles are never installed or modified automatically.** The repository's isolated verification only touches its own disposable directories. Installing the plugin into a real Desktop or Web profile requires the user's explicit approval again: only back up and edit that profile's configuration, and never clear the profile directory or its data.
 
 ### 1. Set up your assistant

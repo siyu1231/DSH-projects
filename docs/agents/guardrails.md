@@ -21,7 +21,7 @@ npm run check
 
 Run one lane with `npm run check:lint`, `npm run check:verify`, `npm run check:plugin` or `npm run check:diff`; `node scripts/check.mjs lint plugin` also accepts a list. The runner refuses a Node version outside the engines range and reports every failing lane before exiting non-zero. `.github/workflows/ci.yml` runs the same gates on pushes and pull requests.
 
-These checks are the fast regression net, **not** DSH compatibility acceptance. Acceptance still requires a fresh full `node scripts/verify/verify.mjs` run as described in [docs/VERIFY.md](../VERIFY.md) and [the acceptance record](../verify/ACCEPTANCE.md).
+These checks are the fast regression net, **not** DSH compatibility acceptance. Acceptance still requires a fresh full `node scripts/verify/verify.mjs` run as described in [docs/VERIFY.md](../VERIFY.md), with the current [DSH 0.4.0-rc.1 upgrade baseline](../verify/BASELINE-0.4.0-rc.1.md) and the historical [DSH 0.3.x acceptance record](../verify/ACCEPTANCE.md).
 
 ### Plugin test scopes
 
@@ -32,7 +32,7 @@ npm --prefix plugin run test:unit              # same as `npm test` in plugin/: 
 npm --prefix plugin run test:legacy-device-bridge  # optional, unmigrated old bridge tests; not acceptance
 ```
 
-The legacy bridge tests need the old host API and are not expected to pass on DSH 0.3.x. They are listed explicitly rather than silently included in the regular suite.
+The legacy bridge tests need the old host API and are not expected to pass on DSH 0.4.x. They are listed explicitly rather than silently included in the regular suite.
 
 ## Safe cleanup and retained evidence
 

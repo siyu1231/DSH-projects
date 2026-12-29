@@ -22,7 +22,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const VERIFY_ROOT = path.join(REPO_ROOT, '.verify');
 const DEBUG_ROOT = path.join(VERIFY_ROOT, 'debug');
 
-const DSH_VERSION = '0.3.0-rc.5';
+const DSH_VERSION = '0.4.0-rc.1';
 const DSH_PACKAGE = '@deepseek-ai/dsh@' + DSH_VERSION;
 const NODE_VERSION = '24.22.3';
 const NODE_IMAGE_NAME = 'docker.m.daocloud.io/library/node';

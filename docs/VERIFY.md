@@ -1,11 +1,11 @@
-# Isolated Web verification lane (dsh-mira-projects on DSH 0.3.x)
+# Isolated Web verification lane (dsh-mira-projects on DSH 0.4.x)
 
 `scripts/verify/verify.mjs` is the available isolated Web verification entry point for the
-DSH 0.3.x upgrade. It boots a fresh, real DeepSeek Harness Web build (`@deepseek-ai/dsh@0.3.0-rc.5`)
+DSH 0.4.x upgrade. It boots a fresh, real DeepSeek Harness Web build (`@deepseek-ai/dsh@0.4.0-rc.1`)
 with the locally built `dsh-mira-projects` plugin installed into a disposable profile inside an
 unprivileged Linux container, without touching the developer's real DSH profile, home directory,
 plugins, or Docker resources. It drives the real headless Chromium Web UI with genuine mouse and
-keyboard input in a real DSH 0.3 session against the local deterministic model stub
+keyboard input in a real DSH 0.4 session against the local deterministic model stub
 (`mira-stub` / `mira-stub-model`); no external model or service is used.
 
 Coverage follows tickets #2–#16: the owner project/task/board flow, project conversation, Mira
@@ -34,7 +34,7 @@ E:\code\tools\node-v24.22.3-win-x64\node.exe scripts/verify/verify.mjs
 ```
 
 Every run prints its run id and ends with `PASS <run-id>` or `FAIL <run-id> ...`. A run takes
-several minutes on a cold npm cache because DSH 0.3.0-rc.5 is freshly installed inside the
+several minutes on a cold npm cache because DSH 0.4.0-rc.1 is freshly installed inside the
 run's own npm cache; a warm host Docker layer cache only speeds up image creation.
 
 ```powershell
@@ -48,18 +48,20 @@ E:\code\tools\node-v24.22.3-win-x64\node.exe scripts/cleanup.mjs run <run-id>
 # see docs/agents/guardrails.md for worktree/evidence/archive/temp targets and safety rules
 ```
 
-The committed baseline record of the first passing run is in
-[`docs/verify/BASELINE.md`](verify/BASELINE.md). The full run record and raw evidence stay
-in the gitignored `.verify/runs/<run-id>/` directory.
+The committed baseline record of the first passing run (DSH 0.3.0-rc.5) is in
+[`docs/verify/BASELINE.md`](verify/BASELINE.md); the DSH 0.4.0-rc.1 upgrade run is recorded in
+[`docs/verify/BASELINE-0.4.0-rc.1.md`](verify/BASELINE-0.4.0-rc.1.md). The full run record and raw
+evidence stay in the gitignored `.verify/runs/<run-id>/` directory.
 
-This is the available isolated Web verification entry for the DSH 0.3.x upgrade: acceptance
-evidence must come from a fresh run of this lane against a clean HEAD, never from starting DSH on
-the host. The committed final acceptance record is
-[`docs/verify/ACCEPTANCE.md`](verify/ACCEPTANCE.md); its status line records whether the final
-integrated run has passed. Alongside the lane, the Node 24 scoped unit tests (all existing and
-newly added tests on the final tip, excluding only the genuinely optional old device-bridge tests)
-and the lane self-tests are run in temp directories only; the exact commands, scope and results are
-recorded in the acceptance record.
+This is the available isolated Web verification entry for the DSH 0.4.x upgrade: acceptance
+evidence must come from a fresh full run of this lane against the candidate, never from starting DSH
+on the host. The committed final acceptance record
+[`docs/verify/ACCEPTANCE.md`](verify/ACCEPTANCE.md) is the historical DSH 0.3.x record; the
+DSH 0.4.0-rc.1 upgrade baseline is [`docs/verify/BASELINE-0.4.0-rc.1.md`](verify/BASELINE-0.4.0-rc.1.md).
+That upgrade run was made on uncommitted HEAD `c6a0052` plus the three-file upgrade diff, so it is
+not a clean-tip final acceptance. Alongside the lane, the Node 24 scoped unit tests and lane
+self-tests are run in temp directories only; the exact commands, scope and results are recorded in
+the applicable acceptance or baseline record.
 
 ## What a run does
 
@@ -68,9 +70,9 @@ recorded in the acceptance record.
 | `docker-preflight` | `docker version` must answer. The pinned base image `docker.m.daocloud.io/library/node@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530` must be present locally with the same digest/RepoDigest; it is pulled from the mirror if missing. | `run.json`, `logs/host.log`, `logs/docker-pull.log` (if pulled) |
 | `image-build` | Builds a per-run image tag `mira-verify-<run-id lowercase>-node24:local` from that digest with only LABELs added (`mira.verify.owned=true`, `mira.verify.run-id=<run-id>`). No Dockerfile syntax directive: BuildKit would try to fetch a frontend from the blocked default registry. | `harness/Dockerfile`, `logs/docker-build.log`, `images.run` |
 | `container-create` | Starts one container `mira-verify-<run-id>-web` with the isolation contract below, then validates `docker inspect` before anything else runs. | `evidence/docker-inspect-initial.json`, `isolation.observed.dockerInspectInitial` |
-| `npm-install` | Inside the container: fresh `npm install --prefix /verify/install` of `@deepseek-ai/dsh@0.3.0-rc.5` and `pnpm@10.34.10` from the mirror into the run directory. | `logs/npm-install.log`, `install/`, `npm-cache/`, `versions.dsh` |
+| `npm-install` | Inside the container: fresh `npm install --prefix /verify/install` of `@deepseek-ai/dsh@0.4.0-rc.1` and `pnpm@10.34.10` from the mirror into the run directory. | `logs/npm-install.log`, `install/`, `npm-cache/`, `versions.dsh` |
 | `plugin-install` | Copies the worktree plugin into the run directory and runs the real DSH CLI `dsh plugin --profile web add /verify/plugin` against the fresh, empty profile. The CLI must add the bundle to `dsh.profile.bundles` and install the package under the profile's `node_modules`. | `logs/plugin-install.log`, `plugin/`, `dsh-home/`, `run.json` (`versions.plugin`) |
-| `version-check` | `node --version` must be `v24.22.3`, DSH CLI must report `0.3.0-rc.5`. | `evidence/versions.json` |
+| `version-check` | `node --version` must be `v24.22.3`, DSH CLI must report `0.4.0-rc.1`. | `evidence/versions.json` |
 | `config-dump` | `dsh --profile web --patch /verify/config/verify.patch.yml --dump-config` must show `agent-default-model` → `mira-stub`/`mira-stub-model`, the `llm-pi-ai` `mira-stub` provider, and `session-telemetry-otel` mode `DISABLED`. | `evidence/dsh-config-dump.txt`, `evidence.configDump` |
 | `model-stub-probe` | In-container probe checks stub `/healthz`, `/v1/models`, byte-identical non-stream replies, and SSE streaming ending in `[DONE]`. | `evidence/model-stub-probe.json`, `logs/model-stub.log` |
 | `launch-runtime` | Host writes `runtime.json` (host port + container bridge IP); the in-container supervisor starts real `dsh --profile web --patch ... --host <bridge-ip> --port 3080 --no-open --public-url http://127.0.0.1:<host-port>/ --trusted-host 127.0.0.1:<host-port>`. | `runtime.json`, `logs/dsh-command.txt` |
@@ -80,9 +82,9 @@ recorded in the acceptance record.
 | `browser-render` | Starts a private headless Chromium profile under the run directory and navigates to the real DSH Web URL. Waits for the DSH shell plus the plugin's navigation entry; dismisses the DSH preview notice with a real click when present, skips the plugin's own first-run assistant setup with a real click when present, and presses the real sidebar entry for the plugin's Projects panel, then waits for its page frame. Checks the plugin style is applied, the plugin route hash is reached and no runtime exceptions or console errors were recorded, and captures a screenshot. | `evidence/browser-render.json`, `evidence/browser-profile.json`, `evidence/web-rendered.png`, retained `browser/` profile |
 | `owner-flow` | Reuses the authenticated launch URL in a fresh headless Chromium profile (`browser-owner/`) and drives the product like its owner, with real clicks and typed input through `scripts/verify/lib/browser-driver.mjs`: creates a project from the visible 新建项目 form; opens 项目设置, edits the project name and instructions, expands 做事说明, adds two workers (评审员, 测试员) with responsibilities and saves; opens 新建任务, enters title/description, picks priority P1 and assignee 评审员; opens the task, presses 编辑任务, edits title, description, status→待验收, priority→P0, assignee→测试员 and saves; switches to the native 看板 tab and verifies the same card sits in the 待验收 column with matching fields; changes status→等你处理 and assignee→评审员 from the board selects; switches back to 项目任务 and verifies the list grouping/row match; reloads the page and re-opens the project to verify list, edit-form prefill, board and settings all persisted. Every interaction is recorded, key screens are screenshotted, and server state is cross-checked over the authenticated `/api/mira-projects/state?project=<id>` route. | `evidence/owner-flow.json`, `evidence/owner-*.png`, `evidence/state-before-restart.json`, retained `browser-owner/` profile |
 | `project-chat` | In a fresh headless Chromium profile (`browser-chat/`) opens the project the owner flow created and reads the coordinator session id DSH bound for it. Types a real message into the native composer and presses Enter. The deterministic stub sees the project coordinator's offered plugin tools (`list_threads` among them) and the `# 项目协作` role prompt in the request, answers with an OpenAI-compatible streaming `tool_calls` delta for `list_threads {"state":"all"}`, and after DSH has really executed the plugin tool and sent the tool result back, streams the final reply `MIRA_CHAT_TOOL_OK` in delayed chunks. The step records DOM samples while the text is still partial / `data-streaming` is present, the `看了任务列表` tool card (state `ok`) and its expanded result (the real thread title returned by the plugin), screenshots, then asserts: the user message and assistant reply are persisted as project messages in order (`native: true`, human→`coordinator`, human seq < assistant seq); the state API still points at the same coordinator session; the stub log shows `tool_call` → `final_text` with the plugin's real result containing the thread title; the project store gained `tool.called list_threads ok` and mirrored messages without a new `session.bound`; the DSH session directory set is unchanged while the coordinator's `session.v4.jsonl.zstd` grew. After `page.reload()` the same session renders the same visible conversation text, flow order and tool cards, and the API chat is unchanged. | `evidence/project-chat.json`, `evidence/chat-*.png`, `logs/model-stub.log`, retained `browser-chat/` profile, DSH data in `dsh-home/` |
-| `mira-assistant` | In a fresh headless Chromium profile (`browser-mira/`) opens Mira's native DSH 0.3 hub conversation: streams a reply, runs the scripted `hub_about_remember` tool call with its result, shows the saved memory and renamed assistant look in personal settings, and proves later turns read the memory/look; history, memory and settings persist across a page reload. | `evidence/mira-assistant.json`, `evidence/mira-*.png`, `logs/model-stub.log`, DSH data in `dsh-home/` |
-| `background-jobs` | Runs all eight background workers through the DSH 0.3 side-call contract against the stub, including failure, cancel and retrigger; their outputs are visible in 待你决定 / 记忆 / 项目任务 / 项目设置 / workers / today views. | `evidence/background-jobs.json`, `evidence/background-*.png`, `logs/model-stub.log` |
-| `automations` | Creates project automations from the real Web UI/action API on the native DSH 0.3 schedule service: due occurrences wake the project coordinator (inbox read + mirrored reply), pause deletes the native plan and stays silent, and re-enable registers a fresh generation. | `evidence/automation.json`, `evidence/automation-*.png`, `logs/model-stub.log` |
+| `mira-assistant` | In a fresh headless Chromium profile (`browser-mira/`) opens Mira's native DSH 0.4 hub conversation: streams a reply, runs the scripted `hub_about_remember` tool call with its result, shows the saved memory and renamed assistant look in personal settings, and proves later turns read the memory/look; history, memory and settings persist across a page reload. | `evidence/mira-assistant.json`, `evidence/mira-*.png`, `logs/model-stub.log`, DSH data in `dsh-home/` |
+| `background-jobs` | Runs all eight background workers through the DSH 0.4 side-call contract against the stub, including failure, cancel and retrigger; their outputs are visible in 待你决定 / 记忆 / 项目任务 / 项目设置 / workers / today views. | `evidence/background-jobs.json`, `evidence/background-*.png`, `logs/model-stub.log` |
+| `automations` | Creates project automations from the real Web UI/action API on the native DSH 0.4 schedule service: due occurrences wake the project coordinator (inbox read + mirrored reply), pause deletes the native plan and stays silent, and re-enable registers a fresh generation. | `evidence/automation.json`, `evidence/automation-*.png`, `logs/model-stub.log` |
 | `web-restart` | Host writes `control/restart-request.json` to the in-container supervisor, which sends SIGTERM to the DSH Web child only (fallback SIGKILL after 8 s), waits for it to exit and spawns a brand-new `dsh --profile web ...` process in the same container with the same `/verify` data, profile and model stub, appending to `logs/dsh-web.log`. The step asserts a different PID, reads only the newly appended log bytes to get the new one-time launch URL, performs a fresh token→`HttpOnly` cookie exchange and checks the authenticated state API again. | `evidence/web-restart.json` (PIDs, exit, redacted URL/cookie flags), `control/restart-request.json`, `control/restart-status.json`, `logs/dsh-web.log`, `logs/container-main.log` |
 | `automation-after-restart` | After the full DSH Web restart, a fresh browser checks that active, completed and paused plans are reconciled; the pending periodic plan and a re-enabled one-shot still fire and wake the coordinator, and a final pause stops them. | `evidence/automation-after-restart.json`, `evidence/automation-restart-*.png` |
 | `owner-flow-after-restart` | Launches another fresh headless Chromium profile (`browser-restart/`) against the new launch URL, authenticates again, and verifies the project name/instructions/workers and task title/description/status/priority/assignee survived the full process restart on both list and board views. It then continues editing: opens the task, changes title, description, status, priority and assignee, saves, and asserts list, board and server views agree on the final values. | `evidence/owner-flow-after-restart.json`, `evidence/owner-restart-*.png`, `evidence/state-after-restart.json`, `evidence/state-final.json`, retained `browser-restart/` profile |
@@ -104,14 +106,15 @@ recorded in the acceptance record.
 | `startup-log-check` | Scans `logs/dsh-web.log` after render for error-level lines and plugin load, dependency resolution or service/registration/injection failures; also checks the DSH Web process is still running and the listening line is present. Stored lines are token-redacted. | `evidence/startup-log-check.json` |
 | `external-runners` | Configures Claude Code and Codex as members through the existing 「由谁执行」 setting with only local CLI stubs on `/verify/bin` in the container PATH: task handoff (instructions, role, workspace), run log/output in the task UI, retryable sign-in and failed-exit notices, a message queued while the runner works and delivered to the resumed session, replies written back, and persistence across full Web restarts. | `evidence/external-runners.json`, `evidence/external-*.png`, `evidence/external-restart-*.json`, `logs/external-cli-wrappers.json`, `logs/external-cli-stub.jsonl` |
 | `isolation-evidence` | Re-checks in-container env + `/proc/self/mountinfo` self-check and a final `docker inspect` before teardown. | `logs/container-env-isolation.json`, `logs/container-mountinfo.txt`, `logs/container-main.log`, `evidence/docker-inspect-final.json` |
-| `model-selection` | Ticket #7: lists the real DSH 0.3 model catalog and saves member effort; switches model mid-stream in the native session menu (next step used the alternate model), then switches model and effort `high` mid-stream (next step used think/high); verifies avatars, tags and task controls match actual requests, and that choices survive a page reload. | `evidence/model-selection.json`, `evidence/model-*.png`, `logs/model-stub.log`, `config/stub-script.json`, DSH data in `dsh-home/` |
+| `model-selection` | Ticket #7: lists the real DSH 0.4 model catalog and saves member effort; switches model mid-stream in the native session menu (next step used the alternate model), then switches model and effort `high` mid-stream (next step used think/high); verifies avatars, tags and task controls match actual requests, and that choices survive a page reload. | `evidence/model-selection.json`, `evidence/model-*.png`, `logs/model-stub.log`, `config/stub-script.json`, DSH data in `dsh-home/` |
 
-The merged lane now runs 40 steps, including the three shown above from tickets #7 and #16; their
-exact checks, screenshots and evidence paths are listed in `steps[]` and `artifacts` of each run
-record and, for the final integrated candidate, itemized in [`docs/verify/ACCEPTANCE.md`](verify/ACCEPTANCE.md).
-Acceptance evidence for the merged result comes only from a fresh run of this lane on the final
-merged clean tip. The earlier ticket #7 and #16 runs on their pre-merge branches are per-ticket
-evidence only and are not substituted for that merged end-to-end run.
+The lane now runs 40 steps. Their exact checks, screenshots and evidence paths are listed in `steps[]`
+and `artifacts` of each run record; the DSH 0.4.0-rc.1 upgrade run is itemized in
+[`docs/verify/BASELINE-0.4.0-rc.1.md`](verify/BASELINE-0.4.0-rc.1.md), and the historical DSH 0.3.x
+final acceptance is itemized in [`docs/verify/ACCEPTANCE.md`](verify/ACCEPTANCE.md). Acceptance
+evidence comes only from a fresh full run of this lane, never from earlier runs or a host-side smoke
+test. The upgrade run was made on the uncommitted upgrade working tree, not a committed clean tip; a
+clean-tip final acceptance remains to be recorded when these changes are committed.
 
 Finally the lane removes only the container and image it created (after verifying name, labels,
 run id, and image id), and keeps the entire run directory. If any step fails, the same owned
@@ -209,7 +212,16 @@ E:\code\tools\node-v24.22.3-win-x64\node.exe scripts/verify/verify.mjs
 Remove the environment variable afterwards. The failed run directory is kept like any other
 run; delete it explicitly with `cleanup.mjs <run-id>` if you do not want it.
 
-## Final acceptance record
+## Acceptance records
+
+### DSH 0.4.0-rc.1 upgrade baseline
+
+[`docs/verify/BASELINE-0.4.0-rc.1.md`](verify/BASELINE-0.4.0-rc.1.md) records the upgrade verification
+run `20261228T024831-44aefde3`: **PASS**, 40/40 steps in the isolated lane, on working tree HEAD
+`c6a0052a6786d2ea8cf8d53cbc0dbc7324b26fbb` plus the three-file upgrade diff (uncommitted). It is the
+current DSH 0.4.x baseline; strict clean-tip final acceptance for a committed merge candidate is not claimed.
+
+### DSH 0.3.x final acceptance record (historical)
 
 The committed final acceptance record is [`docs/verify/ACCEPTANCE.md`](verify/ACCEPTANCE.md).
 It now records the final review-remediation PASS run `20261226T130557-3f97fbdb` on frozen clean HEAD
@@ -294,14 +306,17 @@ acceptance. Use `scripts/cleanup.mjs` only for owned regenerable data. The repla
 (`scripts/verify/debug.test.mjs`) use temporary fixtures and fake Docker only. A real smoke on
 Node 24.22.3 / DSH 0.3.0-rc.5 covered `http-route-roundtrip` and `web-restart`; the browser-based
 supported steps reuse the full-lane scenarios but were not separately smoke-run through this
-restricted entry point.
+restricted entry point. The smoke was not repeated on DSH 0.4.0-rc.1; the 0.4.0-rc.1 upgrade run
+exercised the full lane, not this restricted entry point.
 
 ## Baseline for later tickets
 
-The first passing run's immutable summary lives in [`docs/verify/BASELINE.md`](verify/BASELINE.md):
+The first passing run's summary lives in [`docs/verify/BASELINE.md`](verify/BASELINE.md):
 run id, DSH/Node/npm versions, image digests, isolation configuration/observed checks, Web
 startup + HTTP result, and the evidence paths relative to `.verify/runs/<run-id>/`.
 Later tickets reuse this lane by copying their plugin under test into `plugin/` and its install
 artifacts into the same run, keeping the model stub `mira-stub`/`mira-stub-model` and the
 isolation contract untouched. Re-run `verify.mjs` after upgrading DSH/Node pins; the version
-checks fail closed instead of silently testing another version.
+checks fail closed instead of silently testing another version. The current DSH 0.4.0-rc.1 upgrade
+baseline is in [`docs/verify/BASELINE-0.4.0-rc.1.md`](verify/BASELINE-0.4.0-rc.1.md);
+`BASELINE.md` remains the historical DSH 0.3 first-pass record.

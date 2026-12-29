@@ -5,7 +5,7 @@ DSH-projects 里你主要打交道的是两样东西：个人助理 Tacit，和�
 
 ## 1. 装上
 
-需要 DeepSeek Harness 0.3.x（已用 0.3.0-rc.5 验证）和 Node 24.22.3 以上（或 26.13.1 以上）。没装过 DeepSeek Harness 的话，先 `npm install -g @deepseek-ai/dsh`。
+需要 DeepSeek Harness 0.4.x（已用 0.4.0-rc.1 验证）和 Node 24.22.3 以上（或 26.13.1 以上）。没装过 DeepSeek Harness 的话，先 `npm install -g @deepseek-ai/dsh`。
 
 ```
 git clone https://github.com/hovocope135-tech/DSH-projects
