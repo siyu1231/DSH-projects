@@ -80,11 +80,11 @@ test('remote projects submit shared mode without GitLab and local choices restor
 test('remote selection shows the remote machine and path alongside the local mirror', () => {
   assert.equal(remoteDirectoryText(null), null)
   assert.deepEqual(plain(remoteDirectoryText({ machineId: 'm1', machineName: '构建机', remotePath: '/srv/a', localMirror: 'C:\\mirror\\a' })), {
-    remote: '构建机 · /srv/a',
+    remote: '构建机：/srv/a',
     mirror: '本机镜像：C:\\mirror\\a',
   })
   assert.deepEqual(plain(remoteDirectoryText({ machineId: 'm2', remotePath: '/data', localMirror: '/mirror/b' })), {
-    remote: 'm2 · /data',
+    remote: 'm2：/data',
     mirror: '本机镜像：/mirror/b',
   })
 })
@@ -92,12 +92,12 @@ test('remote selection shows the remote machine and path alongside the local mir
 test('project directory display shows remote machine and path with mirror and falls back to local cwd', () => {
   const remote = { machineId: 'm1', machineName: '构建机', host: 'build.example', username: 'dev', remotePath: '/srv/a' }
   assert.deepEqual(plain(projectDirectoryText({ cwd: 'C:\\mirror\\a', remote })), {
-    primary: '构建机 · /srv/a',
+    primary: '构建机：/srv/a',
     mirror: '本机镜像：C:\\mirror\\a',
     remote: true,
   })
   assert.deepEqual(plain(projectDirectoryText({ cwd: '/mirror/b', remote: { machineId: 'm2', host: 'gpu.example', remotePath: '/data/b' } })), {
-    primary: 'gpu.example · /data/b',
+    primary: 'gpu.example：/data/b',
     mirror: '本机镜像：/mirror/b',
     remote: true,
   })
@@ -109,9 +109,24 @@ test('project directory display shows remote machine and path with mirror and fa
   assert.equal(projectDirectoryText(null), null)
 })
 
-test('project list and detail render the shared project directory display helper', () => {
+test('remote directory display copy avoids the interpunct separator', () => {
+  const remote = { machineId: 'm1', machineName: '构建机', remotePath: '/srv/a', localMirror: 'C:\\mirror\\a' }
+  const texts = [
+    remoteDirectoryText(remote).remote,
+    remoteDirectoryText(remote).mirror,
+    projectDirectoryText({ cwd: remote.localMirror, remote }).primary,
+    projectDirectoryText({ cwd: remote.localMirror, remote }).mirror,
+  ]
+  for (const text of texts) assert.equal(text.includes('·'), false, text)
+  assert.doesNotMatch(source, /\.primary \+ \([\w.]+\.mirror \? " · "/)
+  assert.match(source, /\.primary \+ \([\w.]+\.mirror \? "（" \+ [\w.]+\.mirror \+ "）" : ""\)/)
+})
+
+test('project list and detail render the shared project directory display helper while task view keeps the local workspace', () => {
   assert.match(source, /projectDirectoryText\(r\.p\)/)
-  assert.ok(source.split('projectDirectoryText(project)').length > 2, 'detail and task views use the same fallback')
+  assert.ok(source.split('projectDirectoryText(project)').length > 2, 'definition, detail and memory views use the same helper')
+  assert.match(source, /thread\.workspace\?\.branch \|\| project\.cwd \|\| "共享目录"/)
+  assert.doesNotMatch(source, /thread\.workspace\?\.branch \|\| \(directory \? directory\.primary/)
 })
 
 const paths = items => plain(items).map(item => item.path)

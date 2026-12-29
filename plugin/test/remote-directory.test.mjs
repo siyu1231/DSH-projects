@@ -37,11 +37,11 @@ function fakeRemote(mirrorDir) {
     },
     async pickRemoteWorkspace(args) {
       record('pickRemoteWorkspace', args)
-      return { machineId: args.machineId, remotePath: args.remotePath, localMirror: mirrorDir, title: '构建机 · /srv/a', workspace: { id: 'must-not-leak' }, status: { machineId: 'm1' } }
+      return { machineId: args.machineId, remotePath: args.remotePath, localMirror: mirrorDir, title: '构建机：/srv/a', workspace: { id: 'must-not-leak' }, status: { machineId: 'm1' } }
     },
     async listWorkspaceMirrors() {
       record('listWorkspaceMirrors')
-      return [{ localMirror: mirrorDir, remotePath: '/srv/a', host: MACHINE.host, port: 22, username: MACHINE.username, machineId: MACHINE.id, machineName: MACHINE.name, title: '构建机 · /srv/a', registered: false }]
+      return [{ localMirror: mirrorDir, remotePath: '/srv/a', host: MACHINE.host, port: 22, username: MACHINE.username, machineId: MACHINE.id, machineName: MACHINE.name, title: '构建机：/srv/a', registered: false }]
     },
   }
   return { api, calls }
@@ -82,6 +82,21 @@ test('remote directory actions stay unavailable unless dshRemote matches apiVers
     await fails(() => w.actions.remoteDirectoryBrowse({ machineId: 'm1', path: '/srv' }), /远程目录选择不可用/, label)
     await fails(() => w.actions.remoteDirectoryChoose({ machineId: 'm1', remotePath: '/srv/a' }), /远程目录选择不可用/, label)
     if (w.remote?.calls) assert.deepEqual(w.remote.calls, [], label + ' must not touch dshRemote')
+  }
+})
+
+test('remote directory overview degrades to unavailable when dshRemote calls fail or return unexpected shapes', async (t) => {
+  const cases = [
+    ['listMachines throws', mirror => { const r = fakeRemote(mirror); r.api.listMachines = () => { throw new Error('machines broken') }; return r }],
+    ['listMachines rejects', mirror => { const r = fakeRemote(mirror); r.api.listMachines = async () => { throw new Error('machines broken') }; return r }],
+    ['listRemoteProjects throws', mirror => { const r = fakeRemote(mirror); r.api.listRemoteProjects = () => { throw new Error('projects broken') }; return r }],
+    ['listRemoteProjects rejects', mirror => { const r = fakeRemote(mirror); r.api.listRemoteProjects = async () => { throw new Error('projects broken') }; return r }],
+    ['machines shape', mirror => { const r = fakeRemote(mirror); r.api.listMachines = async () => ({}); return r }],
+    ['recent projects shape', mirror => { const r = fakeRemote(mirror); r.api.listRemoteProjects = async () => null; return r }],
+  ]
+  for (const [label, make] of cases) {
+    const w = world(t, make)
+    assert.deepEqual(await w.actions.remoteDirectoryOverview(), { available: false }, label)
   }
 })
 
@@ -133,6 +148,41 @@ test('a mirror cwd only creates shared projects without GitLab and the project r
   const serialized = JSON.stringify(created)
   for (const leaked of [MACHINE.name, MACHINE.host, '/srv/a', 'password', 'passphrase']) {
     assert.equal(serialized.includes(leaked), false, 'project record must not leak ' + leaked)
+  }
+})
+
+test('project creation fails closed when the mirror lookup fails for non-shared or GitLab requests', async (t) => {
+  const brokenLookups = [
+    ['throws synchronously', () => { throw new Error('mirror store broken') }],
+    ['rejects', async () => { throw new Error('mirror store broken') }],
+  ]
+  for (const [label, broken] of brokenLookups) {
+    for (const target of ['mirror', 'local']) {
+      const w = world(t, mirror => fakeRemote(mirror))
+      const localDir = join(w.root, 'local')
+      mkdirSync(localDir)
+      const cwd = target === 'mirror' ? w.mirror : localDir
+      w.remote.api.listWorkspaceMirrors = broken
+      const rejected = [
+        ['auto', { workspaceMode: 'auto' }],
+        ['worktree', { workspaceMode: 'worktree' }],
+        ['default', {}],
+        ['gitlab', { workspaceMode: 'shared', gitlab: GITLAB }],
+      ]
+      for (const [mode, extra] of rejected) {
+        await fails(
+          () => w.actions.createProject({ name: '项目', cwd, ...extra }),
+          /无法确认项目目录是否为远程镜像，请稍后重试/,
+          `${label} ${target} ${mode}`,
+        )
+      }
+      assert.equal(w.store.projects.size, 0, `${label} ${target} must not create a project`)
+      const { projectId } = await w.actions.createProject({ name: '共享', cwd, workspaceMode: 'shared' })
+      const project = w.store.get(projectId)
+      assert.equal(project.cwd, cwd)
+      assert.equal(project.workspace.mode, 'shared')
+      assert.equal(project.gitlab, null)
+    }
   }
 })
 

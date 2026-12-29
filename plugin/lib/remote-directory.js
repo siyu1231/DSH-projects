@@ -36,11 +36,13 @@ export class RemoteDirectory {
   async overview() {
     const api = this.api()
     if (!api) return { available: false }
-    const [hosts, recentProjects] = await Promise.all([api.listMachines(), api.listRemoteProjects()])
-    return {
-      available: true,
-      machines: Array.isArray(hosts?.machines) ? hosts.machines : [],
-      recentProjects: Array.isArray(recentProjects) ? recentProjects : [],
+    try {
+      const [hosts, recentProjects] = await Promise.all([api.listMachines(), api.listRemoteProjects()])
+      if (!hosts || !Array.isArray(hosts.machines) || !Array.isArray(recentProjects)) return { available: false }
+      return { available: true, machines: hosts.machines, recentProjects }
+    } catch (error) {
+      this.warn(error)
+      return { available: false }
     }
   }
 
@@ -77,7 +79,7 @@ export class RemoteDirectory {
     }
   }
 
-  /** Resolve a cwd to its remote mirror synchronously when dshRemote is unavailable, otherwise as a Promise. */
+  /** Resolve a cwd to its remote mirror synchronously when dshRemote is unavailable, otherwise as a Promise; rejects when the mirror query fails. */
   mirrorFor(cwd) {
     const api = this.api()
     if (!api || typeof cwd !== 'string' || !cwd.trim()) return null
@@ -86,18 +88,18 @@ export class RemoteDirectory {
       pending = api.listWorkspaceMirrors()
     } catch (error) {
       this.warn(error)
-      return null
+      return Promise.reject(error)
     }
     return Promise.resolve(pending).then(
       mirrors => {
-        const found = (Array.isArray(mirrors) ? mirrors : []).find(mirror => mirror && samePath(mirror.localMirror, cwd))
+        if (!Array.isArray(mirrors)) throw new Error('远程镜像列表格式不正确')
+        const found = mirrors.find(mirror => mirror && typeof mirror.localMirror === 'string' && samePath(mirror.localMirror, cwd))
         return found ? remoteInfo(found) : null
       },
-      error => {
-        this.warn(error)
-        return null
-      },
-    )
+    ).catch(error => {
+      this.warn(error)
+      throw error
+    })
   }
 
   /** Resolve every project cwd from one live mirror listing; failures degrade to local paths. */
