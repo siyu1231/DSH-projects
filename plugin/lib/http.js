@@ -721,7 +721,10 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
             return json(op === 'grantDevice' ? devices.grant(projectId, input) : devices.revoke(projectId, input))
           }
           // v4: a project from the page starts with the project assistant and Mira only; executors are added per task.
-          case 'createProject': return json(actions.createProject({ ...body, members: STARTER_MEMBERS }))
+          case 'createProject': return json(await actions.createProject({ ...body, members: STARTER_MEMBERS }))
+          case 'remoteDirectoryOverview': return json(await actions.remoteDirectoryOverview())
+          case 'remoteDirectoryBrowse': return json(await actions.remoteDirectoryBrowse({ machineId: body.machineId, path: body.path }))
+          case 'remoteDirectoryChoose': return json(await actions.remoteDirectoryChoose({ machineId: body.machineId, remotePath: body.remotePath }))
           case 'configureProject': return json(await actions.configureProject(body))
           case 'deleteProject': return json(await actions.deleteProject(body))
           case 'restoreProject': return json(actions.restoreProject(body))
