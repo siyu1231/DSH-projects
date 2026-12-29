@@ -146,7 +146,7 @@ export class Actions {
     const raw = typeof cwd === 'string' && cwd.trim() ? cwd.trim() : undefined
     const folder = raw === '~' || raw?.startsWith('~/') ? join(homedir(), raw.slice(1)) : raw
     if (folder !== undefined && !(isAbsolute(folder) && statSync(folder, { throwIfNoEntry: false })?.isDirectory())) {
-      throw new Error('项目目录要填 DSH 所在电脑上一个已存在文件夹的绝对路径')
+      throw new Error('项目目录需要是 DSH 所在电脑上一个已存在文件夹的绝对路径')
     }
     if (!['auto', 'shared', 'worktree'].includes(workspaceMode)) throw new Error('workspaceMode 只能是 auto、shared 或 worktree')
     const repository = folder && workspaceMode !== 'shared' ? repositoryAt(folder) : null
