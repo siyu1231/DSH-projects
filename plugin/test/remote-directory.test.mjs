@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Actions } from '../lib/actions.js'
 import { Driver } from '../lib/driver.js'
+import { liveSnapshot } from '../lib/http.js'
 import { ProjectStore } from '../lib/store.js'
 
 const MACHINE = { id: 'm1', name: '构建机', host: 'build.example', username: 'dev' }
@@ -65,7 +66,7 @@ function world(t, makeRemote = () => undefined) {
   const driver = new Driver(ctx, store, content => ({ content }), { handoffMs: 30 })
   const actions = new Actions(store, driver)
   t.after(() => { driver.stop(); rmSync(root, { recursive: true, force: true }) })
-  return { root, mirror, store, actions, remote }
+  return { root, mirror, store, actions, remote, driver }
 }
 
 test('remote directory actions stay unavailable unless dshRemote matches apiVersion 1 and has every required method', async (t) => {
@@ -162,4 +163,73 @@ test('local creation stays synchronous without dshRemote and keeps its existing 
   const project = w.store.get(projectId)
   assert.equal(project.cwd, availableLocal)
   assert.equal(project.workspace.mode, 'shared')
+})
+
+test('project snapshots attach live mirror info to matching projects without persisting it', async (t) => {
+  const w = world(t, mirror => fakeRemote(mirror))
+  const { projectId } = await w.actions.createProject({ name: '远程共享', cwd: w.mirror, workspaceMode: 'shared' })
+  const localDir = join(w.root, 'local')
+  mkdirSync(localDir)
+  const local = await w.actions.createProject({ name: '本地共享', cwd: localDir, workspaceMode: 'shared' })
+  const read = async id => liveSnapshot(w.store, w.driver, id, undefined, undefined, undefined, w.actions.remoteDirectory)
+
+  const view = await read(projectId)
+  const expected = { machineId: 'm1', machineName: '构建机', host: 'build.example', username: 'dev', remotePath: '/srv/a' }
+  assert.deepEqual(view.project.remote, expected)
+  assert.equal(view.project.cwd, w.mirror)
+  const row = view.projects.find(p => p.id === projectId)
+  assert.equal(row.cwd, w.mirror)
+  assert.deepEqual(row.remote, expected)
+
+  const localView = await read(local.projectId)
+  assert.equal(localView.project.cwd, localDir)
+  assert.equal(localView.project.remote, null)
+  assert.equal(localView.projects.find(p => p.id === local.projectId).remote, null)
+  assert.equal(localView.projects.find(p => p.id === projectId).remote.remotePath, '/srv/a')
+
+  const stored = w.store.get(projectId)
+  assert.equal('remote' in stored, false)
+  assert.equal(JSON.stringify(stored.events).includes('构建机'), false)
+
+  const mirrors = w.remote.api.listWorkspaceMirrors
+  w.remote.api.listWorkspaceMirrors = async () => []
+  const removed = await read(projectId)
+  assert.equal(removed.project.remote, null)
+  assert.equal(removed.project.cwd, w.mirror)
+  assert.equal(removed.projects.find(p => p.id === projectId).remote, null)
+
+  w.remote.api.listWorkspaceMirrors = async () => [{ ...(await mirrors())[0], machineName: '新构建机', remotePath: '/srv/b' }]
+  const rebuilt = await read(projectId)
+  assert.deepEqual(rebuilt.project.remote, { ...expected, machineName: '新构建机', remotePath: '/srv/b' })
+  assert.equal(rebuilt.project.cwd, w.mirror)
+})
+
+test('project snapshots fall back to local cwd when dshRemote is unavailable or mirror lookup fails', async (t) => {
+  const plain = world(t)
+  const localDir = join(plain.root, 'local')
+  mkdirSync(localDir)
+  const created = plain.actions.createProject({ name: '本地共享', cwd: localDir, workspaceMode: 'shared' })
+  const plainView = await liveSnapshot(plain.store, plain.driver, created.projectId, undefined, undefined, undefined, plain.actions.remoteDirectory)
+  assert.equal(plainView.project.remote, null)
+  assert.equal(plainView.projects[0].remote, null)
+  assert.equal(plainView.project.cwd, localDir)
+  assert.equal(plainView.projects[0].cwd, localDir)
+
+  const warnings = []
+  const w = world(t, mirror => fakeRemote(mirror))
+  w.driver.ctx.logger.warn = (...args) => warnings.push(args)
+  const remote = await w.actions.createProject({ name: '远程共享', cwd: w.mirror, workspaceMode: 'shared' })
+  w.remote.api.listWorkspaceMirrors = async () => { throw new Error('mirror store gone') }
+  const failed = await liveSnapshot(w.store, w.driver, remote.projectId, undefined, undefined, undefined, w.actions.remoteDirectory)
+  assert.equal(failed.project.remote, null)
+  assert.equal(failed.project.cwd, w.mirror)
+  assert.equal(failed.projects[0].remote, null)
+  assert.equal(warnings.length, 1)
+
+  w.remote.api.listWorkspaceMirrors = async () => [{ localMirror: w.mirror, machineId: 'm1', machineName: '构建机', host: 'build.example', username: 'dev', remotePath: '/srv/a' }]
+  w.remote.api.apiVersion = 2
+  const unavailable = await liveSnapshot(w.store, w.driver, remote.projectId, undefined, undefined, undefined, w.actions.remoteDirectory)
+  assert.equal(unavailable.project.remote, null)
+  assert.equal(unavailable.project.cwd, w.mirror)
+  assert.equal(unavailable.projects[0].remote, null)
 })
