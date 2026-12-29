@@ -91,14 +91,7 @@ export class RemoteDirectory {
     return Promise.resolve(pending).then(
       mirrors => {
         const found = (Array.isArray(mirrors) ? mirrors : []).find(mirror => mirror && samePath(mirror.localMirror, cwd))
-        if (!found) return null
-        return {
-          machineId: found.machineId ?? null,
-          machineName: found.machineName || found.host || '',
-          host: found.host || '',
-          username: found.username || '',
-          remotePath: found.remotePath || '',
-        }
+        return found ? remoteInfo(found) : null
       },
       error => {
         this.warn(error)
@@ -107,11 +100,43 @@ export class RemoteDirectory {
     )
   }
 
+  /** Resolve every project cwd from one live mirror listing; failures degrade to local paths. */
+  async remotesFor(cwds) {
+    const result = new Map()
+    const api = this.api()
+    if (!api) return result
+    const wanted = [...new Set((Array.isArray(cwds) ? cwds : []).filter(cwd => typeof cwd === 'string' && cwd.trim()))]
+    if (!wanted.length) return result
+    let mirrors
+    try {
+      mirrors = await api.listWorkspaceMirrors()
+    } catch (error) {
+      this.warn(error)
+      return result
+    }
+    const list = Array.isArray(mirrors) ? mirrors : []
+    for (const cwd of wanted) {
+      const found = list.find(mirror => mirror && typeof mirror.localMirror === 'string' && samePath(mirror.localMirror, cwd))
+      if (found) result.set(cwd, remoteInfo(found))
+    }
+    return result
+  }
+
   warn(error) {
     try {
       this.ctx?.logger?.warn?.('mira-projects: could not read remote mirrors', error)
     } catch {
       // Logging must never block local project creation.
     }
+  }
+}
+
+function remoteInfo(found) {
+  return {
+    machineId: found.machineId ?? null,
+    machineName: found.machineName || found.host || '',
+    host: found.host || '',
+    username: found.username || '',
+    remotePath: found.remotePath || '',
   }
 }

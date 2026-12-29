@@ -10,7 +10,7 @@ let client
 runInNewContext(source, {
   window: { __ModuleLoader__: { load(definition) { client = definition.factory(() => ({})) } } },
 })
-const { remoteTabVisible, filterRemoteOverview, createProjectPayload, remoteDirectoryText } = client
+const { remoteTabVisible, filterRemoteOverview, createProjectPayload, remoteDirectoryText, projectDirectoryText } = client
 const plain = value => JSON.parse(JSON.stringify(value))
 
 test('remote tab is visible only when the overview reports an available dshRemote', () => {
@@ -87,6 +87,31 @@ test('remote selection shows the remote machine and path alongside the local mir
     remote: 'm2 · /data',
     mirror: '本机镜像：/mirror/b',
   })
+})
+
+test('project directory display shows remote machine and path with mirror and falls back to local cwd', () => {
+  const remote = { machineId: 'm1', machineName: '构建机', host: 'build.example', username: 'dev', remotePath: '/srv/a' }
+  assert.deepEqual(plain(projectDirectoryText({ cwd: 'C:\\mirror\\a', remote })), {
+    primary: '构建机 · /srv/a',
+    mirror: '本机镜像：C:\\mirror\\a',
+    remote: true,
+  })
+  assert.deepEqual(plain(projectDirectoryText({ cwd: '/mirror/b', remote: { machineId: 'm2', host: 'gpu.example', remotePath: '/data/b' } })), {
+    primary: 'gpu.example · /data/b',
+    mirror: '本机镜像：/mirror/b',
+    remote: true,
+  })
+  assert.deepEqual(plain(projectDirectoryText({ cwd: 'C:\\local', remote: null })), { primary: 'C:\\local', mirror: null, remote: false })
+  assert.deepEqual(plain(projectDirectoryText({ cwd: 'C:\\local' })), { primary: 'C:\\local', mirror: null, remote: false })
+  assert.deepEqual(plain(projectDirectoryText({ cwd: '/mirror/a', remote: { machineId: 'm1', remotePath: '' } })), { primary: '/mirror/a', mirror: null, remote: false })
+  assert.equal(projectDirectoryText({ cwd: '', remote }), null)
+  assert.equal(projectDirectoryText({}), null)
+  assert.equal(projectDirectoryText(null), null)
+})
+
+test('project list and detail render the shared project directory display helper', () => {
+  assert.match(source, /projectDirectoryText\(r\.p\)/)
+  assert.ok(source.split('projectDirectoryText(project)').length > 2, 'detail and task views use the same fallback')
 })
 
 const paths = items => plain(items).map(item => item.path)

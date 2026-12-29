@@ -941,6 +941,15 @@ window.__ModuleLoader__.load({
 			return { remote: (remote.machineName || remote.machineId) + " · " + remote.remotePath, mirror: "本机镜像：" + remote.localMirror };
 		}
 
+		function projectDirectoryText(project) {
+			if (!project || typeof project.cwd !== "string" || !project.cwd.trim()) return null;
+			const remote = project.remote;
+			if (remote && typeof remote.remotePath === "string" && remote.remotePath.trim()) {
+				return { primary: (remote.machineName || remote.host || remote.machineId || "远程") + " · " + remote.remotePath, mirror: "本机镜像：" + project.cwd, remote: true };
+			}
+			return { primary: project.cwd, mirror: null, remote: false };
+		}
+
 		function remotePathSuggestions(listing, input) {
 			const items = listing && Array.isArray(listing.items) ? listing.items.filter(item => item && item.type === "dir" && typeof item.path === "string" && item.path) : [];
 			if (!items.length) return [];
@@ -2878,14 +2887,15 @@ window.__ModuleLoader__.load({
 			return h("div", { className: "mp4-index" }, h("div", { className: "mp4-index-col" },
 				h("div", { className: "mp4-index-head" }, h("h1", null, "项目"),
 					h("button", { type: "button", className: "mp4-btn", onClick: onCreate }, h(Icon, { name: "plus", size: 14 }), "新项目")),
-				rows.length === 0 ? h("p", { className: "mp4-muted" }, "还没有项目。") : h("div", { className: "mp4-plist" }, rows.map(r => h("button", { key: r.p.id, type: "button", className: "mp4-prow", title: r.p.desc ? r.p.desc.replace(/^目标[:：]\s*/, "") : undefined, onClick: () => openProject(r.p.id) },
+				rows.length === 0 ? h("p", { className: "mp4-muted" }, "还没有项目。") : h("div", { className: "mp4-plist" }, rows.map(r => { const dir = projectDirectoryText(r.p); return h("button", { key: r.p.id, type: "button", className: "mp4-prow", title: r.p.desc ? r.p.desc.replace(/^目标[:：]\s*/, "") : undefined, onClick: () => openProject(r.p.id) },
 					h(ProjectMark, { p: r.p, size: 16, plain: true }),
 					h("span", { className: "mp4-prow-main" }, h("span", { className: "mp4-prow-name" }, r.p.name),
-						h("span", { className: "mp4-prow-desc" }, r.last ? [h(StatusIcon, { key: "s", status: taskStatus(r.last), size: 12 }), h("span", { key: "t", className: "mp4-ell" }, r.last.title), h("span", { key: "w", className: "mp4-prow-state" }, taskPill(r.last)[0])] : "还没有任务")),
+						h("span", { className: "mp4-prow-desc" }, r.last ? [h(StatusIcon, { key: "s", status: taskStatus(r.last), size: 12 }), h("span", { key: "t", className: "mp4-ell" }, r.last.title), h("span", { key: "w", className: "mp4-prow-state" }, taskPill(r.last)[0])] : "还没有任务"),
+						dir ? h("span", { className: "mp4-prow-dir", title: dir.primary + (dir.mirror ? " · " + dir.mirror : "") }, h("span", { className: "mp4-ell" }, dir.primary), dir.mirror ? h("span", { className: "mp4-prow-mirror" }, dir.mirror) : null) : null),
 					h("span", { className: "mp4-prow-meta" },
 						r.waiting ? h("span", { className: "mp4-prow-wait" }, h(StatusIcon, { status: "decision", size: 12 }), `${r.waiting} 待处理`) : null,
 						r.running ? h("span", null, h(StatusIcon, { status: "working", size: 12 }), `${r.running} 进行中`) : null,
-						h("span", { className: "mp4-time" }, r.time)))))));
+						h("span", { className: "mp4-time" }, r.time))); }))));
 		}
 
 		/** On, but no turn running and none queued: Claude Projects lists these as Idle. Only when the server says so. */
@@ -3181,7 +3191,8 @@ window.__ModuleLoader__.load({
 		function ProjectMemory({ project }) {
 			const memory = project.memory || {};
 			const list = items => (items || []).length ? (items || []).map((item, i) => h("div", { key: i, className: "mp4-li" }, item.text)) : h("p", { className: "mp4-muted" }, "没有");
-			const repo = project.gitlab ? `GitLab ${project.gitlab.project || project.gitlab.projectPath || ""}，${project.gitlab.targetBranch || project.gitlab.branch || "main"}` : project.repository ? `仓库快照 v${project.repository.revision}，${String(project.repository.commit || "").slice(0, 12)}` : project.cwd || "没有绑定仓库";
+			const directory = projectDirectoryText(project);
+			const repo = project.gitlab ? `GitLab ${project.gitlab.project || project.gitlab.projectPath || ""}，${project.gitlab.targetBranch || project.gitlab.branch || "main"}` : project.repository ? `仓库快照 v${project.repository.revision}，${String(project.repository.commit || "").slice(0, 12)}` : directory ? (directory.mirror ? directory.primary + " · " + directory.mirror : directory.primary) : "没有绑定仓库";
 			const notes = project.memoryNotes || [];
 			const empty = !(memory.decisions || []).length && !(memory.open_loops || []).length && !(memory.facts || []).length && !notes.length;
 			return h(React.Fragment, null,
@@ -3637,12 +3648,14 @@ window.__ModuleLoader__.load({
 				: active === "automations" ? h(AutomationPanel, { key: project.id, project, onClose: () => tabs.close("automations") })
 				: null;
 			const waiting = project.threads.filter(isWaiting).length, running = project.threads.filter(isRunning).length;
+			const directory = projectDirectoryText(project);
 			return h(SessionFrame, {
 				crumb: { label: "项目", onClick: navigateIndex }, title: project.name,
 				where: [waiting ? `${waiting} 待处理` : null, running ? `${running} 进行中` : null].filter(Boolean).join("，") || "项目对话",
 				menu: [["项目设置", () => { tabs.open("settings"); setPanelOpen(true); }], ["自动任务", () => { tabs.open("automations"); setPanelOpen(true); }], Array.isArray(project.files) ? ["共享文件", () => { tabs.open("files"); setPanelOpen(true); }] : null, ["新建项目", onCreate]],
 				scroll: reading, panelOpen, onShowPanel: () => setPanelOpen(true),
 				body: h(React.Fragment, null,
+					directory ? h("div", { className: "mp4-dir-line", title: directory.primary + (directory.mirror ? " · " + directory.mirror : "") }, h("span", { className: "mp4-mono mp4-ell" }, directory.primary), directory.mirror ? h("span", { className: "mp4-muted mp4-dir-mirror" }, directory.mirror) : null) : null,
 					project.workspace?.reason ? h("div", { className: "mp-notice" }, `本项目使用共享目录：${project.workspace.reason}`) : null,
 					project.chat.length === 0 ? h("div", { className: "mp4-empty" }, h("b", null, project.name), h("p", null, "在这里说需求、问进展。需要动手的事会开成任务，之后在任务里继续聊。")) : null,
 					h(Timeline, { rows: project.chat, project, onOpenThread: openThread, activeThreadId: peek, onAnswer: answer, showThreadLabel: true }),
@@ -4952,7 +4965,9 @@ window.__ModuleLoader__.load({
 			const acceptLabel = project.gitlab ? (mr?.status === "merge_error" ? "重试合并" : "验收通过并合并") : "验收通过";
 			const after = mr ? "验收后合并这个提交。" : branchTask ? "验收后改动提交在任务分支上，不合入主目录。" : "";
 			const openFiles = () => { try { shell.sidebar?.openTab("files", { revealIfOpened: true }); } catch (_e) { /* the panel is not ready */ } };
-			const workspace = h("div", { className: "mp4-meta-row" }, h("span", { className: "mp4-k" }, "工作区"), h("span", { className: "mp4-mono mp4-ell" }, thread.workspace?.branch || project.cwd || "共享目录"),
+			const directory = projectDirectoryText(project);
+			const workspace = h("div", { className: "mp4-meta-row" }, h("span", { className: "mp4-k" }, "工作区"), h("span", { className: "mp4-mono mp4-ell" }, thread.workspace?.branch || (directory ? directory.primary : "共享目录")),
+				!thread.workspace?.branch && directory?.mirror ? h("span", { className: "mp4-muted mp4-dir-mirror" }, directory.mirror) : null,
 				h("button", { type: "button", className: "mp4-link-btn mp4-files-link", onClick: openFiles }, "查看文件", h(Icon, { name: "chevron", size: 12 })));
 			if (!delivered) return h("div", { className: "mp4-tabpane" }, h(TaskBanner, { project, thread }),
 				h("p", { className: "mp4-muted mp4-note" }, "交付后，交付的文件、执行者的说明和检查结果都在这里。每一轮的逐文件改动，在对话里那一轮结尾的「改动文件」卡里打开。"), workspace);
@@ -6652,6 +6667,8 @@ html[data-mira-ball] .mp4-panel-body{margin-bottom:var(--mira-pet-room,112px);-w
 .mp4-prow{all:unset;box-sizing:border-box;cursor:pointer;display:grid;grid-template-columns:16px minmax(0,1fr) auto;column-gap:12px;align-items:start;padding:12px 8px;border-bottom:.5px solid var(--mp4-hair)}.mp4-prow:hover{background:var(--mp4-hover)}.mp4-prow .mp4-pmark{margin-top:4px}
 .mp4-prow-main{display:flex;flex-direction:column;gap:4px;min-width:0}.mp4-prow-name{font-size:14px;line-height:24px;font-weight:500;color:var(--mp4-fg)}
 .mp4-prow-desc{font-size:14px;line-height:24px;color:var(--mp4-fg3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mp4-prow-dir{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-prow-mirror,.mp4-dir-mirror{overflow-wrap:anywhere}
+.mp4-dir-line{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;min-width:0;padding:8px 12px;border:.5px solid var(--mp4-hair);border-radius:8px;color:var(--mp4-fg3)}.mp4-dir-line .mp4-ell{flex:1}
 .mp4-prow-meta{display:flex;align-items:center;gap:12px;font-size:14px;line-height:24px;color:var(--mp4-fg3);white-space:nowrap}.mp4-prow-meta>span{display:inline-flex;align-items:center;gap:4px}.mp4-prow-wait{color:var(--mp4-attn)}
 .mp4-time{font-variant-numeric:tabular-nums;font-size:14px;line-height:24px}
 .mp4-check-mark{display:inline-flex;align-items:center;justify-content:center;height:20px}.mp4-check-todo{width:8px;height:8px;border-radius:50%;box-shadow:inset 0 0 0 1px var(--mp4-fg3)}
@@ -7060,6 +7077,7 @@ button.mp-lead{cursor:pointer}button.mp-lead:hover{color:var(--dsw-alias-label-s
 		exports.filterRemoteOverview = filterRemoteOverview;
 		exports.createProjectPayload = createProjectPayload;
 		exports.remoteDirectoryText = remoteDirectoryText;
+		exports.projectDirectoryText = projectDirectoryText;
 		exports.remotePathSuggestions = remotePathSuggestions;
 		exports.remoteBrowseStatus = remoteBrowseStatus;
 		exports.createSingleFlight = createSingleFlight;

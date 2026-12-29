@@ -6,7 +6,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { ProjectStore } from '../store.js'
-import { snapshot } from '../http.js'
+import { liveSnapshot } from '../http.js'
+import { RemoteDirectory } from '../remote-directory.js'
 import { PostgresRuntime } from './postgres.js'
 import { ProjectControl } from './control.js'
 import { PostgresSessionHost } from './host.js'
@@ -83,7 +84,7 @@ export async function applyPostgresLab(ctx, config) {
       }, childrenOf: () => [], memberModel: () => null,
     }
     const deviceExecutions = await devices?.executionStates([...store.projects.values()])
-    const value=snapshot(store,driver,projectId,undefined,undefined,deviceExecutions)
+    const value=await liveSnapshot(store,driver,projectId,undefined,undefined,deviceExecutions,new RemoteDirectory(ctx))
     if(devices&&value.project)value.project.devices=await devices.snapshot(projectId)
     return respond({ ...value, runtime: { kind: 'postgres-lab', nativeExecution: false, containerized: false, hub: false } })
   } }), 'mira runtime: owner state')
