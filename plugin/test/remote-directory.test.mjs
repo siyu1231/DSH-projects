@@ -163,3 +163,44 @@ test('local creation stays synchronous without dshRemote and keeps its existing 
   assert.equal(project.cwd, availableLocal)
   assert.equal(project.workspace.mode, 'shared')
 })
+
+test('browsing addresses the requested machine explicitly and never switches the global current machine', async (t) => {
+  const w = world(t, mirror => {
+    const r = fakeRemote(mirror)
+    r.api.listMachines = async () => ({ machines: [MACHINE, { id: 'm2', name: '另一台', host: 'other.example', username: 'ops' }], currentId: 'm2' })
+    r.api.setCurrent = async id => { r.calls.push({ method: 'setCurrent', args: id }) }
+    const listDir = r.api.listDir
+    r.api.listDir = async args => {
+      if (!args || !args.machineId) throw new Error('必须显式指定主机')
+      return listDir(args)
+    }
+    return r
+  })
+  const dir = await w.actions.remoteDirectoryBrowse({ machineId: ' m1 ', path: '' })
+  assert.equal(dir.path, '')
+  assert.deepEqual(w.remote.calls.filter(c => c.method === 'listDir'), [{ method: 'listDir', args: { machineId: 'm1', path: '' } }])
+  assert.equal(w.remote.calls.some(c => c.method === 'setCurrent'), false)
+  await w.actions.remoteDirectoryBrowse({ machineId: 'm1' })
+  assert.deepEqual(w.remote.calls.filter(c => c.method === 'listDir').at(-1).args, { machineId: 'm1', path: '' })
+  await fails(() => w.actions.remoteDirectoryBrowse({ path: '/srv' }), /缺少远程主机/)
+  assert.equal(w.remote.calls.filter(c => c.method === 'listDir').length, 2)
+})
+
+test('browse failures keep the error message and a retry on the same machine succeeds', async (t) => {
+  let broken = true
+  const w = world(t, mirror => {
+    const r = fakeRemote(mirror)
+    r.api.listDir = async args => {
+      r.calls.push({ method: 'listDir', args })
+      if (broken) { const error = new Error('连接远程主机失败：认证被拒绝'); error.code = 'AUTH_FAILED'; throw error }
+      return { path: args.path, parent: '/', platform: 'posix', items: [], machine: MACHINE }
+    }
+    return r
+  })
+  await fails(() => w.actions.remoteDirectoryBrowse({ machineId: 'm1', path: '/srv' }), /连接远程主机失败：认证被拒绝/)
+  broken = false
+  const dir = await w.actions.remoteDirectoryBrowse({ machineId: 'm1', path: '/srv' })
+  assert.equal(dir.path, '/srv')
+  assert.deepEqual(dir.items, [])
+  assert.deepEqual(w.remote.calls.filter(c => c.method === 'listDir').map(c => c.args.machineId), ['m1', 'm1'])
+})
